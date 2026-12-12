@@ -40,9 +40,11 @@ rm -rf "$APP"
 mkdir -p "$APP"
 
 echo "[1/5] Collect sources (mode=$MODE, sdk=$SDK)"
+MODE_FLAGS=()
 if [ "$MODE" = "smoke" ]; then
-  OBJC_SOURCES=$(find "$ROOT/CineMonitor/App" -name '*.m' -print | sort)
+  OBJC_SOURCES="$ROOT/CineMonitor/App/main.m $ROOT/CineMonitor/App/AppDelegate.m"
   C_SOURCES=""
+  MODE_FLAGS+=("-DCM_SMOKE_ONLY=1")
 else
   OBJC_SOURCES=$(find "$ROOT/CineMonitor" -name '*.m' -print | sort)
   C_SOURCES=$(find "$ROOT/CineMonitor" -name '*.c' -print | sort)
@@ -85,6 +87,9 @@ COMMON_FLAGS=(
 )
 if [ ${#EXTRA_INCLUDES[@]} -gt 0 ]; then
   COMMON_FLAGS+=("${EXTRA_INCLUDES[@]}")
+fi
+if [ ${#MODE_FLAGS[@]} -gt 0 ]; then
+  COMMON_FLAGS+=("${MODE_FLAGS[@]}")
 fi
 
 idx=0

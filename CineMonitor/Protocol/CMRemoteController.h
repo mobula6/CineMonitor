@@ -1,0 +1,82 @@
+//
+//  CMRemoteController.h
+//  CineMonitor - Protocol Layer
+//
+//  Full Blackmagic Camera Remote Protocol v5.0 session controller.
+//  Manages WS signaling, SHA-256 challenge-response auth, WebRTC handoff,
+//  DataChannel Protobuf control, iOS write readback, clean disconnect, and
+//  exponential backoff auto-reconnect.
+//
+
+#import <Foundation/Foundation.h>
+#import "CMProtocolBridge.h"
+#import "CMCameraState.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class CMRemoteController;
+
+@protocol CMRemoteControllerDelegate <NSObject>
+- (void)remoteController:(CMRemoteController *)controller
+          didChangeState:(CMSessionState)state
+                  detail:(nullable NSString *)detail;
+- (void)remoteController:(CMRemoteController *)controller
+          didUpdateState:(CMCameraState *)cameraState
+              propertyId:(cm_pb_property_id_t)propertyId;
+@optional
+- (void)remoteController:(CMRemoteController *)controller
+     didReceiveErrorCode:(int32_t)errorCode
+                 message:(NSString *)message;
+@end
+
+@interface CMRemoteController : NSObject <CMWebRTCTransportDelegate>
+
+@property (nonatomic, weak, nullable) id<CMRemoteControllerDelegate> delegate;
+@property (nonatomic, strong, nullable) id<CMWebRTCTransport> webrtcTransport;
+
+@property (nonatomic, strong, readonly) CMCameraState *cameraState;
+@property (nonatomic, assign, readonly) CMSessionState sessionState;
+@property (nonatomic, assign) BOOL autoReconnect; // Default YES
+
+- (instancetype)initWithControllerName:(NSString *)controllerName NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+/// Connect to a Blackmagic Camera Remote Camera endpoint.
+/// Password (PIN) is supplied at runtime (from UI/Keychain), never hardcoded.
+- (void)connectToHost:(NSString *)host port:(uint16_t)port pin:(NSString *)pin;
+
+/// Cleanly disconnect (sends DisconnectEvent -> closes DataChannel -> closes PeerConnection)
+/// so the phone listener does not wedge for 20s.
+- (void)disconnectCleanly:(BOOL)clean;
+
+/// Request live preview stream (auto-prefers H.264 if advertised by phone for iOS 10 hardware decode).
+- (void)startPreviewWithFPS:(uint32_t)fps audioChannels:(uint32_t)audioChannels;
+- (void)stopPreview;
+
+/// Refresh all core camera properties.
+- (void)readAllProperties;
+
+#pragma mark - Camera Controls
+
+- (void)startRecordingWithDimScreen:(BOOL)dimScreen;
+- (void)stopRecording;
+- (void)pauseRecording;
+- (void)identifyCamera;
+
+- (void)setISO:(uint32_t)iso isAuto:(BOOL)isAuto;
+- (void)setShutterSpeedDenominator:(uint32_t)den isAuto:(BOOL)isAuto;
+- (void)setShutterAngle:(float)angleDegrees isAuto:(BOOL)isAuto;
+- (void)setWhiteBalanceKelvin:(uint32_t)kelvin isAuto:(BOOL)isAuto;
+- (void)setTint:(int32_t)tint isAuto:(BOOL)isAuto;
+- (void)setExposureCompensation:(float)stops;
+- (void)setFocusValue:(float)value isAuto:(BOOL)isAuto;
+- (void)tapFocusAtNormalizedPointX:(float)x y:(float)y;
+- (void)setZoomFactor:(float)zoomFactor;
+- (void)setActiveCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto;
+- (void)setFrameRateNum:(uint32_t)num den:(uint32_t)den;
+- (void)setStabilizationLevel:(int32_t)level;
+- (void)setTorchEnabled:(BOOL)enabled level:(uint32_t)level;
+
+@end
+
+NS_ASSUME_NONNULL_END

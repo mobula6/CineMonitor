@@ -1,0 +1,1400 @@
+//
+//  CMWebRTCEngine.m
+//  CineMonitor - Lightweight Receive-Only C99 WebRTC Engine for iOS 10.3.3 ARM64
+//
+
+#import "CMWebRTCEngine.h"
+#import "CMRTPDepacketizer.h"
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <stdlib.h>
+
+#if __has_include(<juice/juice.h>) && __has_include(<mbedtls/ssl.h>) && __has_include(<srtp2/srtp.h>) && __has_include(<usrsctp.h>)
+#define CM_HAS_WEBRTC_DEPS 1
+#include <juice/juice.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
+#include <mbedtls/x509_csr.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/timing.h>
+#include <mbedtls/error.h>
+#include <srtp2/srtp.h>
+#include <usrsctp.h>
+#else
+#define CM_HAS_WEBRTC_DEPS 0
+#endif
+
+// DCEP (Data Channel Establishment Protocol, RFC 8832) constants
+#define CM_SCTP_PPID_DCEP         50
+#define CM_SCTP_PPID_STRING       51
+#define CM_SCTP_PPID_BINARY       53
+#define CM_DCEP_DATA_CHANNEL_ACK  0x02
+#define CM_DCEP_DATA_CHANNEL_OPEN 0x03
+
+static uint64_t cm_webrtc_now_ms(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer / tb.denom) / 1000000ULL;
+}
+
+static NSString *cm_state_string(CMWebRTCState st) {
+    switch (st) {
+        case CMWebRTCStateIdle:          return @"new";
+        case CMWebRTCStateConnecting:    return @"connecting";
+        case CMWebRTCStateICEConnected:  return @"ice-connected";
+        case CMWebRTCStateDTLSConnected: return @"dtls-connected";
+        case CMWebRTCStateReady:         return @"connected";
+        case CMWebRTCStateDisconnected:  return @"disconnected";
+        case CMWebRTCStateFailed:        return @"failed";
+    }
+    return @"unknown";
+}
+
+/// Parsed subset of remote SDP Offer needed for Blackmagic Camera receive-only WebRTC.
+typedef struct {
+    BOOL hasApplication;
+    BOOL hasVideo;
+    BOOL hasAudio;
+
+    char remoteIceUfrag[128];
+    char remoteIcePwd[256];
+    char remoteFingerprint[128];
+    char remoteSetup[32];
+
+    char appMid[32];
+    int  sctpPort;
+
+    char videoMid[32];
+    int  videoH264PT;
+    int  videoH265PT;
+    char videoH264Fmtp[256];
+    char videoH265Fmtp[1024];
+
+    char audioMid[32];
+    int  audioOpusPT;
+    char audioOpusFmtp[256];
+} CMParsedSDP;
+
+static void cm_parse_offer_sdp(NSString *sdp, CMParsedSDP *out, NSMutableArray<NSString *> *inlineCandidates) {
+    memset(out, 0, sizeof(*out));
+    out->sctpPort    = 5000;
+    out->videoH264PT = -1;
+    out->videoH265PT = -1;
+    out->audioOpusPT = -1;
+    strncpy(out->appMid,   "application0", sizeof(out->appMid) - 1);
+    strncpy(out->videoMid, "video1",       sizeof(out->videoMid) - 1);
+    strncpy(out->audioMid, "audio2",       sizeof(out->audioMid) - 1);
+
+    enum { SEC_SESSION = 0, SEC_APP, SEC_VIDEO, SEC_AUDIO } section = SEC_SESSION;
+
+    NSArray<NSString *> *lines = [sdp componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *rawLine in lines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (line.length == 0) continue;
+
+        if ([line hasPrefix:@"m=application"]) {
+            section = SEC_APP;
+            out->hasApplication = YES;
+        } else if ([line hasPrefix:@"m=video"]) {
+            section = SEC_VIDEO;
+            out->hasVideo = YES;
+        } else if ([line hasPrefix:@"m=audio"]) {
+            section = SEC_AUDIO;
+            out->hasAudio = YES;
+        } else if ([line hasPrefix:@"a=ice-ufrag:"]) {
+            if (out->remoteIceUfrag[0] == '\0') {
+                strncpy(out->remoteIceUfrag, [line substringFromIndex:12].UTF8String, sizeof(out->remoteIceUfrag) - 1);
+            }
+        } else if ([line hasPrefix:@"a=ice-pwd:"]) {
+            if (out->remoteIcePwd[0] == '\0') {
+                strncpy(out->remoteIcePwd, [line substringFromIndex:10].UTF8String, sizeof(out->remoteIcePwd) - 1);
+            }
+        } else if ([line hasPrefix:@"a=fingerprint:sha-256 "]) {
+            if (out->remoteFingerprint[0] == '\0') {
+                strncpy(out->remoteFingerprint, [line substringFromIndex:22].UTF8String, sizeof(out->remoteFingerprint) - 1);
+            }
+        } else if ([line hasPrefix:@"a=setup:"]) {
+            if (out->remoteSetup[0] == '\0') {
+                strncpy(out->remoteSetup, [line substringFromIndex:8].UTF8String, sizeof(out->remoteSetup) - 1);
+            }
+        } else if ([line hasPrefix:@"a=candidate:"]) {
+            if (inlineCandidates) {
+                [inlineCandidates addObject:line];
+            }
+        } else if ([line hasPrefix:@"a=mid:"]) {
+            const char *midVal = [line substringFromIndex:6].UTF8String;
+            if (section == SEC_APP)        strncpy(out->appMid,   midVal, sizeof(out->appMid) - 1);
+            else if (section == SEC_VIDEO) strncpy(out->videoMid, midVal, sizeof(out->videoMid) - 1);
+            else if (section == SEC_AUDIO) strncpy(out->audioMid, midVal, sizeof(out->audioMid) - 1);
+        } else if (section == SEC_APP && [line hasPrefix:@"a=sctp-port:"]) {
+            out->sctpPort = [[line substringFromIndex:12] intValue];
+        } else if (section == SEC_VIDEO && [line hasPrefix:@"a=rtpmap:"]) {
+            NSString *rest = [line substringFromIndex:9];
+            NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
+            if (parts.count >= 2) {
+                int pt = parts[0].intValue;
+                NSString *codec = parts[1].uppercaseString;
+                if ([codec hasPrefix:@"H264/"] && out->videoH264PT < 0) {
+                    out->videoH264PT = pt;
+                } else if (([codec hasPrefix:@"H265/"] || [codec hasPrefix:@"HEVC/"]) && out->videoH265PT < 0) {
+                    out->videoH265PT = pt;
+                }
+            }
+        } else if (section == SEC_VIDEO && [line hasPrefix:@"a=fmtp:"]) {
+            NSString *rest = [line substringFromIndex:7];
+            NSRange sp = [rest rangeOfString:@" "];
+            if (sp.location != NSNotFound) {
+                int pt = [rest substringToIndex:sp.location].intValue;
+                NSString *params = [rest substringFromIndex:sp.location + 1];
+                if (pt == out->videoH264PT) {
+                    strncpy(out->videoH264Fmtp, params.UTF8String, sizeof(out->videoH264Fmtp) - 1);
+                } else if (pt == out->videoH265PT) {
+                    strncpy(out->videoH265Fmtp, params.UTF8String, sizeof(out->videoH265Fmtp) - 1);
+                }
+            }
+        } else if (section == SEC_AUDIO && [line hasPrefix:@"a=rtpmap:"]) {
+            NSString *rest = [line substringFromIndex:9];
+            NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
+            if (parts.count >= 2) {
+                int pt = parts[0].intValue;
+                if ([parts[1].lowercaseString hasPrefix:@"opus/"]) {
+                    out->audioOpusPT = pt;
+                }
+            }
+        } else if (section == SEC_AUDIO && [line hasPrefix:@"a=fmtp:"]) {
+            NSString *rest = [line substringFromIndex:7];
+            NSRange sp = [rest rangeOfString:@" "];
+            if (sp.location != NSNotFound) {
+                int pt = [rest substringToIndex:sp.location].intValue;
+                if (pt == out->audioOpusPT) {
+                    strncpy(out->audioOpusFmtp, [rest substringFromIndex:sp.location + 1].UTF8String,
+                            sizeof(out->audioOpusFmtp) - 1);
+                }
+            }
+        }
+    }
+}
+
+/// Extract Base64-encoded sprop-vps / sprop-sps / sprop-pps from H.265 fmtp string.
+static void cm_extract_hevc_sprop(const char *fmtp, CMH265Depacketizer *depack) {
+    if (!fmtp || fmtp[0] == '\0' || !depack) return;
+
+    NSString *str = [NSString stringWithUTF8String:fmtp];
+    NSArray<NSString *> *tokens = [str componentsSeparatedByString:@";"];
+    NSData *vps = nil, *sps = nil, *pps = nil;
+
+    for (NSString *rawTok in tokens) {
+        NSString *tok = [rawTok stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([tok hasPrefix:@"sprop-vps="]) {
+            vps = [[NSData alloc] initWithBase64EncodedString:[tok substringFromIndex:10] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        } else if ([tok hasPrefix:@"sprop-sps="]) {
+            sps = [[NSData alloc] initWithBase64EncodedString:[tok substringFromIndex:10] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        } else if ([tok hasPrefix:@"sprop-pps="]) {
+            pps = [[NSData alloc] initWithBase64EncodedString:[tok substringFromIndex:10] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        }
+    }
+
+    if (vps.length > 0 || sps.length > 0 || pps.length > 0) {
+        cm_h265_depack_set_sprop(depack,
+                                 (const uint8_t *)vps.bytes, vps.length,
+                                 (const uint8_t *)sps.bytes, sps.length,
+                                 (const uint8_t *)pps.bytes, pps.length);
+    }
+}
+
+#if CM_HAS_WEBRTC_DEPS
+
+#define CM_DTLS_QUEUE_CAP 32
+typedef struct {
+    uint8_t data[2048];
+    size_t  len;
+} CMDTLSPacket;
+
+typedef struct {
+    CMDTLSPacket items[CM_DTLS_QUEUE_CAP];
+    int head;
+    int tail;
+    int count;
+} CMDTLSQueue;
+
+static BOOL dtls_queue_push(CMDTLSQueue *q, const uint8_t *data, size_t len) {
+    if (q->count >= CM_DTLS_QUEUE_CAP || len > sizeof(q->items[0].data)) {
+        return NO;
+    }
+    memcpy(q->items[q->tail].data, data, len);
+    q->items[q->tail].len = len;
+    q->tail = (q->tail + 1) % CM_DTLS_QUEUE_CAP;
+    q->count++;
+    return YES;
+}
+
+static int dtls_queue_pop(CMDTLSQueue *q, uint8_t *out, size_t maxLen) {
+    if (q->count == 0) {
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    }
+    CMDTLSPacket *pkt = &q->items[q->head];
+    size_t n = (pkt->len < maxLen) ? pkt->len : maxLen;
+    memcpy(out, pkt->data, n);
+    q->head = (q->head + 1) % CM_DTLS_QUEUE_CAP;
+    q->count--;
+    return (int)n;
+}
+
+static int cm_usrsctp_global_refs = 0;
+
+#endif /* CM_HAS_WEBRTC_DEPS */
+
+@interface CMWebRTCEngine () {
+@public
+    dispatch_queue_t _mediaQueue;
+    dispatch_queue_t _decodeQueue;
+    dispatch_source_t _statsTimer;
+    _Atomic int32_t _pendingDecodeFrames;
+
+    CMH264Depacketizer *_h264Depack;
+    CMH265Depacketizer *_h265Depack;
+    CMOpusDepacketizer *_opusDepack;
+
+    NSString *_localFingerprint;
+    NSString *_localIceUfrag;
+    NSString *_localIcePwd;
+    NSString *_primaryAppMid;
+    uint64_t _sdpSessionId;
+    uint64_t _sdpAnswerVersion;
+
+    int _videoPayloadType;
+    int _audioPayloadType;
+    uint32_t _localSenderSSRC;
+    uint32_t _remoteVideoSSRC;
+    CMMediaVideoCodec _activeVideoCodec;
+
+    uint32_t _framesInWindow;
+    uint64_t _videoBytesInWindow;
+    uint64_t _audioBytesInWindow;
+    uint64_t _lastStatsMs;
+
+    // 1Hz diagnostic counters for live debugging
+    uint32_t _dbgUdpRtpRx;
+    uint32_t _dbgSrtpOk;
+    uint32_t _dbgSrtpFail;
+    int      _dbgLastSrtpErr;
+    uint32_t _dbgVideoRtpRx;
+    uint32_t _dbgAudioRtpRx;
+    int      _dbgLastPt;
+    uint32_t _dbgH265AuOut;
+    uint32_t _dbgHevcDecOk;
+    uint32_t _dbgCorruptDec;
+    int      _dbgSrtpProfile;
+    NSString *_dbgLogPath;
+
+    BOOL _dtlsConnected;
+    BOOL _isDTLSClient;
+    BOOL _dataChannelOpen;
+    uint16_t _signalingStreamId;
+    NSString *_signalingLabel;
+
+#if CM_HAS_WEBRTC_DEPS
+    juice_agent_t *_juice;
+
+    mbedtls_entropy_context _entropy;
+    mbedtls_ctr_drbg_context _ctrDrbg;
+    mbedtls_x509_crt _cert;
+    mbedtls_pk_context _pkey;
+    mbedtls_ssl_context _ssl;
+    mbedtls_ssl_config _sslConf;
+    mbedtls_timing_delay_context _timer;
+    CMDTLSQueue _dtlsRxQueue;
+    BOOL _mbedtlsInitialized;
+
+    uint8_t _srtpMasterSecret[48];
+    uint8_t _srtpRandBytes[64];
+    int     _srtpTlsPrfType;
+    BOOL    _srtpKeysExported;
+
+    srtp_t _srtpIn;
+    srtp_t _srtpOut;
+    BOOL   _srtpReady;
+
+    struct socket *_sctpSock;
+    BOOL _sctpRegistered;
+#endif
+}
+@property (nonatomic, readwrite) CMWebRTCState state;
+@property (nonatomic, readwrite) CMVideoDecoder *videoDecoder;
+@property (nonatomic, readwrite) CMAudioEngine *audioEngine;
+
+- (void)notifyStateChange:(CMWebRTCState)newState error:(nullable NSError *)error;
+- (void)onH264ParamSetsSPS:(const uint8_t *)sps spsLen:(size_t)spsLen
+                       PPS:(const uint8_t *)pps ppsLen:(size_t)ppsLen;
+- (void)onH264FrameAVCC:(const uint8_t *)avcc len:(size_t)len
+                  rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe;
+- (void)onH265FrameAnnexB:(const uint8_t *)annexb len:(size_t)len
+                    rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe;
+- (void)onRequestPLIForSSRC:(uint32_t)mediaSSRC;
+- (void)onOpusPacket:(const uint8_t *)data len:(size_t)len;
+#if CM_HAS_WEBRTC_DEPS
+- (void)stepDTLSHandshake;
+- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len;
+#endif
+@end
+
+// ============================================================================
+// C Callbacks bridging CMRTPDepacketizer -> CMWebRTCEngine
+// ============================================================================
+
+static void cm_on_h264_param_sets(void *ctx,
+                                  const uint8_t *sps, size_t sps_len,
+                                  const uint8_t *pps, size_t pps_len) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    [engine onH264ParamSetsSPS:sps spsLen:sps_len PPS:pps ppsLen:pps_len];
+}
+
+static void cm_on_h264_frame(void *ctx,
+                             const uint8_t *avcc_data,
+                             size_t avcc_len,
+                             uint32_t rtp_timestamp,
+                             bool is_keyframe) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    [engine onH264FrameAVCC:avcc_data len:avcc_len rtpTS:rtp_timestamp isKeyframe:is_keyframe ? YES : NO];
+}
+
+static void cm_on_h265_frame(void *ctx,
+                             const uint8_t *annexb_data,
+                             size_t annexb_len,
+                             uint32_t rtp_timestamp,
+                             bool is_keyframe) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    [engine onH265FrameAnnexB:annexb_data len:annexb_len rtpTS:rtp_timestamp isKeyframe:is_keyframe ? YES : NO];
+}
+
+static void cm_on_request_pli(void *ctx, uint32_t media_ssrc) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    [engine onRequestPLIForSSRC:media_ssrc];
+}
+
+static void cm_on_opus_packet(void *ctx,
+                              const uint8_t *opus_data,
+                              size_t opus_len,
+                              uint32_t rtp_timestamp,
+                              uint16_t seq) {
+    (void)rtp_timestamp;
+    (void)seq;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    [engine onOpusPacket:opus_data len:opus_len];
+}
+
+#if CM_HAS_WEBRTC_DEPS
+
+// ============================================================================
+// C Callbacks for libjuice / mbedtls 2.28.9 / usrsctp
+// ============================================================================
+
+static int cm_mbedtls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    if (!engine->_juice) {
+        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+    int rc = juice_send(engine->_juice, (const char *)buf, len);
+    return (rc == 0) ? (int)len : MBEDTLS_ERR_SSL_WANT_WRITE;
+}
+
+static int cm_mbedtls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ctx;
+    return dtls_queue_pop(&engine->_dtlsRxQueue, buf, len);
+}
+
+// Exact mbedtls 2.28.9 mbedtls_ssl_export_keys_ext_t signature
+static int cm_mbedtls_export_keys_ext_cb(void *p_expkey,
+                                         const unsigned char *ms,
+                                         const unsigned char *kb,
+                                         size_t maclen,
+                                         size_t keylen,
+                                         size_t ivlen,
+                                         const unsigned char client_random[32],
+                                         const unsigned char server_random[32],
+                                         mbedtls_tls_prf_types tls_prf_type) {
+    (void)kb;
+    (void)maclen;
+    (void)keylen;
+    (void)ivlen;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)p_expkey;
+    memcpy(engine->_srtpMasterSecret, ms, 48);
+    memcpy(engine->_srtpRandBytes, client_random, 32);
+    memcpy(engine->_srtpRandBytes + 32, server_random, 32);
+    engine->_srtpTlsPrfType = (int)tls_prf_type;
+    engine->_srtpKeysExported = YES;
+    return 0;
+}
+
+static int cm_usrsctp_send_cb(void *addr, void *buffer, size_t length, uint8_t tos, uint8_t set_df) {
+    (void)tos;
+    (void)set_df;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)addr;
+    if (!engine || !engine->_dtlsConnected) {
+        return 0;
+    }
+    int ret = mbedtls_ssl_write(&engine->_ssl, (const unsigned char *)buffer, length);
+    if (ret < 0) {
+        fprintf(stderr, "[MEDIA_DBG] mbedtls_ssl_write failed: ret=-0x%04x len=%zu\n", -ret, length);
+        if (engine->_dbgLogPath) {
+            NSString *line = [NSString stringWithFormat:@"[MEDIA_DBG] mbedtls_ssl_write failed: ret=-0x%04x len=%zu\n", -ret, length];
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:engine->_dbgLogPath];
+            if (fh) {
+                [fh seekToEndOfFile];
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            }
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int cm_usrsctp_recv_cb(struct socket *sock,
+                              union sctp_sockstore addr,
+                              void *data,
+                              size_t datalen,
+                              struct sctp_rcvinfo rcv,
+                              int flags,
+                              void *ulp_info) {
+    (void)sock;
+    (void)addr;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ulp_info;
+    if (!data || datalen == 0) {
+        free(data);
+        return 1;
+    }
+    if (flags & MSG_NOTIFICATION) {
+        free(data);
+        return 1;
+    }
+
+    uint32_t ppid = ntohl(rcv.rcv_ppid);
+    uint16_t streamId = rcv.rcv_sid;
+    const uint8_t *bytes = (const uint8_t *)data;
+
+    if (ppid == CM_SCTP_PPID_DCEP && datalen >= 1) {
+        uint8_t msgType = bytes[0];
+        if (msgType == CM_DCEP_DATA_CHANNEL_OPEN && datalen >= 12) {
+            uint16_t labelLen = (uint16_t)((bytes[8] << 8) | bytes[9]);
+            NSString *label = @"signaling-channel";
+            if (12 + labelLen <= datalen && labelLen > 0) {
+                label = [[NSString alloc] initWithBytes:bytes + 12 length:labelLen encoding:NSUTF8StringEncoding] ?: @"signaling-channel";
+            }
+            engine->_signalingStreamId = streamId;
+            engine->_signalingLabel = label;
+
+            uint8_t ack = CM_DCEP_DATA_CHANNEL_ACK;
+            struct sctp_sndinfo snd = {0};
+            snd.snd_sid  = streamId;
+            snd.snd_ppid = htonl(CM_SCTP_PPID_DCEP);
+            usrsctp_sendv(engine->_sctpSock, &ack, 1, NULL, 0,
+                          &snd, sizeof(snd), SCTP_SENDV_SNDINFO, 0);
+
+            engine->_dataChannelOpen = YES;
+            [engine notifyStateChange:CMWebRTCStateReady error:nil];
+
+            CMDataChannelStateHandler dcHandler = engine.dataChannelStateHandler;
+            if (dcHandler) dcHandler(label, YES);
+            id<CMWebRTCTransportDelegate> del = engine.transportDelegate;
+            if (del) [del webrtcTransportDidOpenDataChannel:engine];
+        }
+    } else if (ppid == CM_SCTP_PPID_BINARY || ppid == CM_SCTP_PPID_STRING) {
+        NSData *payload = [NSData dataWithBytes:bytes length:datalen];
+        BOOL isBinary = (ppid == CM_SCTP_PPID_BINARY);
+
+        CMDataChannelMessageHandler msgHandler = engine.dataChannelMessageHandler;
+        if (msgHandler) msgHandler(payload, isBinary);
+        id<CMWebRTCTransportDelegate> del = engine.transportDelegate;
+        if (del) [del webrtcTransport:engine didReceiveDataChannelData:payload];
+    }
+
+    free(data);
+    return 1;
+}
+
+static void cm_juice_state_cb(juice_agent_t *agent, juice_state_t state, void *user_ptr) {
+    (void)agent;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)user_ptr;
+    dispatch_async(engine->_mediaQueue, ^{
+        if (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) {
+            if (engine.state < CMWebRTCStateICEConnected) {
+                [engine notifyStateChange:CMWebRTCStateICEConnected error:nil];
+            }
+            if (!engine->_dtlsConnected) {
+                [engine stepDTLSHandshake];
+            }
+        } else if (state == JUICE_STATE_DISCONNECTED || state == JUICE_STATE_FAILED) {
+            CMWebRTCState newSt = (state == JUICE_STATE_FAILED) ? CMWebRTCStateFailed : CMWebRTCStateDisconnected;
+            [engine notifyStateChange:newSt error:nil];
+        }
+    });
+}
+
+static void cm_juice_candidate_cb(juice_agent_t *agent, const char *sdp, void *user_ptr) {
+    (void)agent;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)user_ptr;
+    NSString *cand = [NSString stringWithUTF8String:sdp];
+    if (cand.length == 0) return;
+
+    NSString *mid = engine->_primaryAppMid ?: @"application0";
+    CMICECandidateHandler handler = engine.iceCandidateHandler;
+    if (handler) handler(cand, mid, 0);
+
+    id<CMWebRTCTransportDelegate> del = engine.transportDelegate;
+    if (del) [del webrtcTransport:engine didGatherICECandidate:cand sdpMid:mid sdpMLineIndex:0];
+}
+
+static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size, void *user_ptr) {
+    (void)agent;
+    if (!data || size == 0) return;
+    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)user_ptr;
+    NSData *pkt = [NSData dataWithBytes:data length:size];
+    dispatch_async(engine->_mediaQueue, ^{
+        [engine handleIncomingUDPPacket:(const uint8_t *)pkt.bytes length:pkt.length];
+    });
+}
+
+#endif /* CM_HAS_WEBRTC_DEPS */
+
+@implementation CMWebRTCEngine
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _mediaQueue = dispatch_queue_create("com.cinemonitor.webrtc.media", DISPATCH_QUEUE_SERIAL);
+        _decodeQueue = dispatch_queue_create("com.cinemonitor.webrtc.decode", DISPATCH_QUEUE_SERIAL);
+        atomic_init(&_pendingDecodeFrames, 0);
+        _videoDecoder = [[CMVideoDecoder alloc] init];
+        __weak typeof(self) weakSelf = self;
+        _videoDecoder.corruptFrameHandler = ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s) return;
+            s->_dbgCorruptDec++;
+            dispatch_async(s->_mediaQueue, ^{
+                [s requestKeyFrame];
+            });
+        };
+        _audioEngine  = [[CMAudioEngine alloc] initWithSampleRate:48000.0 channels:2];
+        _state = CMWebRTCStateIdle;
+        _videoPayloadType = -1;
+        _audioPayloadType = -1;
+        _localSenderSSRC  = arc4random();
+        _sdpSessionId     = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
+        _sdpAnswerVersion = 1;
+        _activeVideoCodec = CMMediaVideoCodecUnknown;
+        _primaryAppMid    = @"application0";
+        _dbgLastPt        = -1;
+
+        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        if (docs.count > 0) {
+            _dbgLogPath = [docs.firstObject stringByAppendingPathComponent:@"cinemonitor_media_dbg.log"];
+            [@"" writeToFile:_dbgLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+
+        _h264Depack = cm_h264_depack_create((__bridge void *)self,
+                                            cm_on_h264_frame,
+                                            cm_on_h264_param_sets,
+                                            cm_on_request_pli);
+        _h265Depack = cm_h265_depack_create((__bridge void *)self,
+                                            cm_on_h265_frame,
+                                            cm_on_request_pli);
+        _opusDepack = cm_opus_depack_create((__bridge void *)self, cm_on_opus_packet);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self closePeerConnection];
+    cm_h264_depack_destroy(_h264Depack);
+    cm_h265_depack_destroy(_h265Depack);
+    cm_opus_depack_destroy(_opusDepack);
+}
+
+- (void)setVideoFrameHandler:(CMVideoFrameHandler)videoFrameHandler {
+    _videoFrameHandler = [videoFrameHandler copy];
+    _videoDecoder.frameHandler = _videoFrameHandler;
+}
+
+- (void)setYuv420pFrameHandler:(CMYUV420PFrameHandler)yuv420pFrameHandler {
+    _yuv420pFrameHandler = [yuv420pFrameHandler copy];
+    _videoDecoder.yuv420pFrameHandler = _yuv420pFrameHandler;
+}
+
+- (void)setAudioLevelsHandler:(CMAudioLevelsHandler)audioLevelsHandler {
+    _audioLevelsHandler = [audioLevelsHandler copy];
+    _audioEngine.levelsHandler = _audioLevelsHandler;
+}
+
+- (void)setAudioMuted:(BOOL)muted {
+    _audioEngine.muted = muted;
+}
+
+- (void)notifyStateChange:(CMWebRTCState)newState error:(nullable NSError *)error {
+    self.state = newState;
+    CMWebRTCStateHandler stHandler = self.stateHandler;
+    if (stHandler) stHandler(newState, error);
+    id<CMWebRTCTransportDelegate> del = self.transportDelegate;
+    if (del) [del webrtcTransport:self didChangeConnectionState:cm_state_string(newState)];
+}
+
+// ============================================================================
+// CMWebRTCTransport Conformance
+// ============================================================================
+
+- (BOOL)preparePeerConnectionWithError:(NSError * _Nullable * _Nullable)error {
+    _localIceUfrag = [NSString stringWithFormat:@"cm%08x", arc4random()];
+    _localIcePwd   = [NSString stringWithFormat:@"%08x%08x%08x", arc4random(), arc4random(), arc4random()];
+    _localFingerprint = @"00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
+
+#if CM_HAS_WEBRTC_DEPS
+    srtp_init();
+    if (cm_usrsctp_global_refs == 0) {
+        usrsctp_init(0, cm_usrsctp_send_cb, NULL);
+        usrsctp_sysctl_set_sctp_ecn_enable(0);
+    }
+    cm_usrsctp_global_refs++;
+
+    if (![self setupSelfSignedRSACertificateWithError:error]) {
+        return NO;
+    }
+
+    juice_config_t jcfg;
+    memset(&jcfg, 0, sizeof(jcfg));
+    jcfg.concurrency_mode   = JUICE_CONCURRENCY_MODE_POLL;
+    jcfg.cb_state_changed   = cm_juice_state_cb;
+    jcfg.cb_candidate       = cm_juice_candidate_cb;
+    jcfg.cb_recv            = cm_juice_recv_cb;
+    jcfg.user_ptr           = (__bridge void *)self;
+
+    _juice = juice_create(&jcfg);
+    if (!_juice) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"CMWebRTCEngine" code:-10
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to create libjuice ICE agent"}];
+        }
+        return NO;
+    }
+
+    char localDesc[2048] = {0};
+    if (juice_get_local_description(_juice, localDesc, sizeof(localDesc)) == 0) {
+        NSString *ld = [NSString stringWithUTF8String:localDesc];
+        for (NSString *line in [ld componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            if ([line hasPrefix:@"a=ice-ufrag:"]) _localIceUfrag = [line substringFromIndex:12];
+            if ([line hasPrefix:@"a=ice-pwd:"])   _localIcePwd   = [line substringFromIndex:10];
+        }
+    }
+#else
+    (void)error;
+#endif
+
+    [self startStatsTimer];
+    return YES;
+}
+
+- (void)handleRemoteSDPOffer:(NSString *)sdpOffer
+         forSubordinateMsgId:(uint64_t)subordinateMsgId {
+    NSError *err = nil;
+    NSString *answer = [self handleRemoteOfferSDP:sdpOffer error:&err];
+    if (answer.length > 0) {
+        id<CMWebRTCTransportDelegate> del = self.transportDelegate;
+        if (del) {
+            [del webrtcTransport:self didCreateSDPAnswer:answer forSubordinateMsgId:subordinateMsgId];
+        }
+    } else if (err) {
+        [self notifyStateChange:CMWebRTCStateFailed error:err];
+    }
+}
+
+- (void)addRemoteICECandidate:(NSString *)candidateSDP
+                       sdpMid:(nullable NSString *)sdpMid
+                sdpMLineIndex:(int)sdpMLineIndex {
+    (void)sdpMid;
+    (void)sdpMLineIndex;
+#if CM_HAS_WEBRTC_DEPS
+    if (_juice && candidateSDP.length > 0) {
+        juice_add_remote_candidate(_juice, candidateSDP.UTF8String);
+    }
+#else
+    (void)candidateSDP;
+#endif
+}
+
+- (void)setRemoteICEGatheringDone {
+#if CM_HAS_WEBRTC_DEPS
+    if (_juice) {
+        juice_set_remote_gathering_done(_juice);
+    }
+#endif
+}
+
+- (BOOL)sendDataChannelData:(NSData *)data {
+    return [self sendDataChannelData:data isBinary:YES];
+}
+
+- (BOOL)sendDataChannelData:(NSData *)data isBinary:(BOOL)isBinary {
+#if CM_HAS_WEBRTC_DEPS
+    if (!_dataChannelOpen || !_sctpSock || data.length == 0) {
+        return NO;
+    }
+    struct sctp_sndinfo snd = {0};
+    snd.snd_sid  = _signalingStreamId;
+    snd.snd_ppid = htonl(isBinary ? CM_SCTP_PPID_BINARY : CM_SCTP_PPID_STRING);
+    ssize_t sent = usrsctp_sendv(_sctpSock, data.bytes, data.length,
+                                 NULL, 0, &snd, sizeof(snd),
+                                 SCTP_SENDV_SNDINFO, 0);
+    return (sent == (ssize_t)data.length);
+#else
+    (void)data;
+    (void)isBinary;
+    return NO;
+#endif
+}
+
+- (void)closeDataChannel {
+    BOOL wasOpen = _dataChannelOpen;
+    _dataChannelOpen = NO;
+#if CM_HAS_WEBRTC_DEPS
+    if (_sctpSock) {
+        usrsctp_close(_sctpSock);
+        _sctpSock = NULL;
+    }
+#endif
+    if (wasOpen) {
+        CMDataChannelStateHandler dcHandler = self.dataChannelStateHandler;
+        if (dcHandler) dcHandler(_signalingLabel ?: @"signaling-channel", NO);
+        id<CMWebRTCTransportDelegate> del = self.transportDelegate;
+        if (del) [del webrtcTransportDidCloseDataChannel:self];
+    }
+}
+
+- (void)closePeerConnection {
+    if (_statsTimer) {
+        dispatch_source_cancel(_statsTimer);
+        _statsTimer = nil;
+    }
+
+    [self closeDataChannel];
+    [_audioEngine stop];
+    if (_decodeQueue) {
+        dispatch_sync(_decodeQueue, ^{
+            [self->_videoDecoder invalidate];
+        });
+    } else {
+        [_videoDecoder invalidate];
+    }
+
+#if CM_HAS_WEBRTC_DEPS
+    if (_sctpRegistered) {
+        usrsctp_deregister_address((__bridge void *)self);
+        _sctpRegistered = NO;
+    }
+    if (_srtpIn) {
+        srtp_dealloc(_srtpIn);
+        _srtpIn = NULL;
+    }
+    if (_srtpOut) {
+        srtp_dealloc(_srtpOut);
+        _srtpOut = NULL;
+    }
+    _srtpReady = NO;
+
+    if (_mbedtlsInitialized) {
+        mbedtls_ssl_free(&_ssl);
+        mbedtls_ssl_config_free(&_sslConf);
+        mbedtls_x509_crt_free(&_cert);
+        mbedtls_pk_free(&_pkey);
+        mbedtls_ctr_drbg_free(&_ctrDrbg);
+        mbedtls_entropy_free(&_entropy);
+        _mbedtlsInitialized = NO;
+    }
+    if (_juice) {
+        juice_destroy(_juice);
+        _juice = NULL;
+    }
+    if (cm_usrsctp_global_refs > 0) {
+        cm_usrsctp_global_refs--;
+        if (cm_usrsctp_global_refs == 0) {
+            usrsctp_finish();
+        }
+    }
+#endif
+
+    _dtlsConnected = NO;
+    [self notifyStateChange:CMWebRTCStateDisconnected error:nil];
+}
+
+// ============================================================================
+// SDP Offer Handling & Answer Generation
+// ============================================================================
+
+- (nullable NSString *)handleRemoteOfferSDP:(NSString *)offerSDP
+                                      error:(NSError * _Nullable * _Nullable)error {
+    if (offerSDP.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"CMWebRTCEngine" code:-20
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Empty remote Offer SDP"}];
+        }
+        return nil;
+    }
+
+    CMParsedSDP parsed;
+    NSMutableArray<NSString *> *inlineCandidates = [NSMutableArray array];
+    cm_parse_offer_sdp(offerSDP, &parsed, inlineCandidates);
+
+    // 1. Handle Blackmagic Camera's initial empty SDP Offer (zero m= sections)
+    if (!parsed.hasApplication && !parsed.hasVideo && !parsed.hasAudio) {
+        return @"v=0\r\n"
+               @"o=- 1 0 IN IP4 0.0.0.0\r\n"
+               @"s=-\r\n"
+               @"t=0 0\r\n"
+               @"a=group:BUNDLE\r\n";
+    }
+
+    if (parsed.hasApplication) {
+        _primaryAppMid = [NSString stringWithUTF8String:parsed.appMid];
+    }
+
+    // 2. Negotiate video codec (prefer H.264 if offered, otherwise H.265/HEVC for iPhone 13)
+    int chosenVideoPT = -1;
+    NSString *chosenVideoCodecName = @"H265";
+    if (parsed.hasVideo) {
+        if (parsed.videoH264PT >= 0) {
+            chosenVideoPT = parsed.videoH264PT;
+            chosenVideoCodecName = @"H264";
+            _activeVideoCodec = CMMediaVideoCodecH264;
+            cm_h264_depack_reset(_h264Depack);
+        } else if (parsed.videoH265PT >= 0) {
+            chosenVideoPT = parsed.videoH265PT;
+            chosenVideoCodecName = @"H265";
+            _activeVideoCodec = CMMediaVideoCodecHEVC;
+            cm_h265_depack_reset(_h265Depack);
+            cm_extract_hevc_sprop(parsed.videoH265Fmtp, _h265Depack);
+            [_videoDecoder configureHEVC];
+        }
+        _videoPayloadType = chosenVideoPT;
+    }
+
+    // 3. Negotiate audio codec (Opus 48kHz stereo with stereo=1;sprop-stereo=1)
+    if (parsed.hasAudio && parsed.audioOpusPT >= 0) {
+        _audioPayloadType = parsed.audioOpusPT;
+        [_audioEngine startWithError:nil];
+    }
+
+    BOOL remoteIsActiveOnly = (strcmp(parsed.remoteSetup, "active") == 0);
+    if (!_dtlsConnected) {
+        _isDTLSClient = !remoteIsActiveOnly;
+    }
+    NSString *localSetup = _isDTLSClient ? @"active" : @"passive";
+
+#if CM_HAS_WEBRTC_DEPS
+    // Establish ICE + DTLS once; reuse existing BUNDLE transport on secondary WebRtcSdpRequest
+    if (!_dtlsConnected && _juice) {
+        NSMutableString *remoteIceDesc = [NSMutableString stringWithFormat:
+                                          @"a=ice-ufrag:%s\r\na=ice-pwd:%s\r\n",
+                                          parsed.remoteIceUfrag, parsed.remoteIcePwd];
+        juice_set_remote_description(_juice, remoteIceDesc.UTF8String);
+        for (NSString *cand in inlineCandidates) {
+            juice_add_remote_candidate(_juice, cand.UTF8String);
+        }
+        [self configureDTLSSessionAsClient:_isDTLSClient];
+        juice_gather_candidates(_juice);
+        [self notifyStateChange:CMWebRTCStateConnecting error:nil];
+    }
+#endif
+
+    // 4. Build SDP Answer matching Blackmagic Camera BUNDLE + rtcp-mux expectations
+    // Session version MUST increment on every renegotiation Offer (RFC 3264 / GStreamer webrtcbin).
+    _sdpAnswerVersion++;
+
+    NSMutableArray<NSString *> *bundleMids = [NSMutableArray array];
+    if (parsed.hasApplication) [bundleMids addObject:[NSString stringWithUTF8String:parsed.appMid]];
+    if (parsed.hasVideo && chosenVideoPT >= 0) [bundleMids addObject:[NSString stringWithUTF8String:parsed.videoMid]];
+    if (parsed.hasAudio && parsed.audioOpusPT >= 0) [bundleMids addObject:[NSString stringWithUTF8String:parsed.audioMid]];
+
+    NSMutableString *ans = [NSMutableString string];
+    [ans appendString:@"v=0\r\n"];
+    [ans appendFormat:@"o=- %llu %llu IN IP4 127.0.0.1\r\n",
+     (unsigned long long)_sdpSessionId, (unsigned long long)_sdpAnswerVersion];
+    [ans appendString:@"s=-\r\n"];
+    [ans appendString:@"t=0 0\r\n"];
+    [ans appendFormat:@"a=group:BUNDLE %@\r\n", [bundleMids componentsJoinedByString:@" "]];
+    [ans appendString:@"a=msid-semantic: WMS\r\n"];
+
+    if (parsed.hasApplication) {
+        [ans appendString:@"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"];
+        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+        [ans appendFormat:@"a=mid:%s\r\n", parsed.appMid];
+        [ans appendFormat:@"a=sctp-port:%d\r\n", parsed.sctpPort];
+        [ans appendString:@"a=max-message-size:262144\r\n"];
+    }
+
+    if (parsed.hasVideo && chosenVideoPT >= 0) {
+        [ans appendFormat:@"m=video 9 UDP/TLS/RTP/SAVPF %d\r\n", chosenVideoPT];
+        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+        [ans appendFormat:@"a=mid:%s\r\n", parsed.videoMid];
+        [ans appendString:@"a=recvonly\r\n"];
+        [ans appendString:@"a=rtcp-mux\r\n"];
+        [ans appendFormat:@"a=rtpmap:%d %@/90000\r\n", chosenVideoPT, chosenVideoCodecName];
+        if ([chosenVideoCodecName isEqualToString:@"H264"] && parsed.videoH264Fmtp[0] != '\0') {
+            [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenVideoPT, parsed.videoH264Fmtp];
+        } else if ([chosenVideoCodecName isEqualToString:@"H265"] && parsed.videoH265Fmtp[0] != '\0') {
+            [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenVideoPT, parsed.videoH265Fmtp];
+        }
+        [ans appendFormat:@"a=rtcp-fb:%d nack pli\r\n", chosenVideoPT];
+    }
+
+    if (parsed.hasAudio && parsed.audioOpusPT >= 0) {
+        [ans appendFormat:@"m=audio 9 UDP/TLS/RTP/SAVPF %d\r\n", parsed.audioOpusPT];
+        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+        [ans appendFormat:@"a=mid:%s\r\n", parsed.audioMid];
+        [ans appendString:@"a=recvonly\r\n"];
+        [ans appendString:@"a=rtcp-mux\r\n"];
+        [ans appendFormat:@"a=rtpmap:%d opus/48000/2\r\n", parsed.audioOpusPT];
+        [ans appendFormat:@"a=fmtp:%d minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n", parsed.audioOpusPT];
+    }
+
+    if (_dbgLogPath) {
+        NSString *sdpLog = [NSString stringWithFormat:@"[SDP_NEGOT v=%llu videoPT=%d audioPT=%d codec=%ld]\n--- OFFER ---\n%@\n--- ANSWER ---\n%@\n",
+                            (unsigned long long)_sdpAnswerVersion, _videoPayloadType, _audioPayloadType,
+                            (long)_activeVideoCodec, offerSDP, ans];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:_dbgLogPath];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:[sdpLog dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    }
+
+    return ans;
+}
+
+- (void)requestKeyFrame {
+    if (_remoteVideoSSRC != 0) {
+        [self onRequestPLIForSSRC:_remoteVideoSSRC];
+    }
+}
+
+// ============================================================================
+// Internal Depacketizer Callbacks
+// ============================================================================
+
+- (void)onH264ParamSetsSPS:(const uint8_t *)sps spsLen:(size_t)spsLen
+                       PPS:(const uint8_t *)pps ppsLen:(size_t)ppsLen {
+    [_videoDecoder configureH264WithSPS:sps spsLength:spsLen PPS:pps ppsLength:ppsLen];
+}
+
+- (void)onH264FrameAVCC:(const uint8_t *)avcc len:(size_t)len
+                  rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe {
+    uint64_t ptsUs = ((uint64_t)rtpTS * 1000000ULL) / 90000ULL;
+    if ([_videoDecoder decodeH264AVCCData:avcc length:len ptsUs:ptsUs isKeyframe:isKeyframe]) {
+        _framesInWindow++;
+    }
+}
+
+- (void)onH265FrameAnnexB:(const uint8_t *)annexb len:(size_t)len
+                    rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe {
+    _dbgH265AuOut++;
+    // Drop non-keyframe if decode queue already has >=2 frames queued (live-first backpressure)
+    int32_t pending = atomic_load_explicit(&_pendingDecodeFrames, memory_order_relaxed);
+    if (pending >= 2 && !isKeyframe) {
+        return;
+    }
+    NSData *auCopy = [NSData dataWithBytes:annexb length:len];
+    uint64_t ptsUs = ((uint64_t)rtpTS * 1000000ULL) / 90000ULL;
+    atomic_fetch_add_explicit(&_pendingDecodeFrames, 1, memory_order_relaxed);
+    dispatch_async(_decodeQueue, ^{
+        BOOL ok = [self->_videoDecoder decodeHEVCAnnexBData:(const uint8_t *)auCopy.bytes
+                                                     length:auCopy.length
+                                                      ptsUs:ptsUs
+                                                 isKeyframe:isKeyframe];
+        atomic_fetch_sub_explicit(&self->_pendingDecodeFrames, 1, memory_order_relaxed);
+        if (ok) {
+            self->_framesInWindow++;
+            self->_dbgHevcDecOk++;
+        }
+    });
+}
+
+- (void)onRequestPLIForSSRC:(uint32_t)mediaSSRC {
+#if CM_HAS_WEBRTC_DEPS
+    if (!_srtpReady || !_srtpOut || !_juice) {
+        return;
+    }
+    uint8_t rtcpBuf[64];
+    int len = (int)cm_rtcp_build_pli(rtcpBuf, sizeof(rtcpBuf), _localSenderSSRC, mediaSSRC);
+    if (len > 0 && srtp_protect_rtcp(_srtpOut, rtcpBuf, &len) == srtp_err_status_ok) {
+        juice_send(_juice, (const char *)rtcpBuf, (size_t)len);
+    }
+#else
+    (void)mediaSSRC;
+#endif
+}
+
+- (void)onOpusPacket:(const uint8_t *)data len:(size_t)len {
+    [_audioEngine pushOpusPacket:data length:len];
+}
+
+// ============================================================================
+// Telemetry Timer (1Hz)
+// ============================================================================
+
+- (void)startStatsTimer {
+    if (_statsTimer) return;
+    _lastStatsMs = cm_webrtc_now_ms();
+    _statsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _mediaQueue);
+    dispatch_source_set_timer(_statsTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                              1 * NSEC_PER_SEC,
+                              100 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_statsTimer, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        uint64_t nowMs = cm_webrtc_now_ms();
+        double dtSec = (double)(nowMs - strongSelf->_lastStatsMs) / 1000.0;
+        if (dtSec < 0.1) dtSec = 1.0;
+
+        uint32_t pktsRx = 0, pktsLost = 0, dropped = 0, plis = 0;
+        if (strongSelf->_activeVideoCodec == CMMediaVideoCodecHEVC) {
+            cm_h265_depack_get_stats(strongSelf->_h265Depack, &pktsRx, &pktsLost, &dropped, &plis);
+        } else {
+            cm_h264_depack_get_stats(strongSelf->_h264Depack, &pktsRx, &pktsLost, &dropped, &plis);
+        }
+
+        CMMediaStats st = {0};
+        st.videoFps          = (double)strongSelf->_framesInWindow / dtSec;
+        st.videoBitrateKbps  = ((double)strongSelf->_videoBytesInWindow * 8.0) / (dtSec * 1000.0);
+        st.audioBitrateKbps  = ((double)strongSelf->_audioBytesInWindow * 8.0) / (dtSec * 1000.0);
+        st.packetLossPercent = (pktsRx + pktsLost > 0) ? (100.0 * pktsLost / (pktsRx + pktsLost)) : 0.0;
+        st.videoWidth        = strongSelf->_videoDecoder.videoWidth;
+        st.videoHeight       = strongSelf->_videoDecoder.videoHeight;
+        st.droppedFrames     = dropped;
+        st.pliCount          = plis;
+        st.audioBufferMs     = strongSelf->_audioEngine.currentBufferMs;
+        st.activeVideoCodec  = strongSelf->_activeVideoCodec;
+
+        strongSelf->_framesInWindow = 0;
+        strongSelf->_videoBytesInWindow = 0;
+        strongSelf->_audioBytesInWindow = 0;
+        strongSelf->_lastStatsMs = nowMs;
+
+        CMMediaStatsHandler handler = strongSelf.statsHandler;
+        if (handler) handler(st);
+
+        // 1Hz diagnostic line for live debugging (stderr + Documents/cinemonitor_media_dbg.log)
+        int srtpReady = 0, srtpKeys = 0;
+#if CM_HAS_WEBRTC_DEPS
+        srtpReady = strongSelf->_srtpReady ? 1 : 0;
+        srtpKeys  = strongSelf->_srtpKeysExported ? 1 : 0;
+#endif
+        NSString *dbgLine = [NSString stringWithFormat:
+                             @"[MEDIA_DBG] dtls=%d srtpReady=%d srtpKeys=%d srtpProf=%d udpRtpRx=%u srtpOk=%u srtpFail=%u lastSrtpErr=%d vPt=%d aPt=%d lastPt=%d vRtp=%u aRtp=%u h265Au=%u hevcDec=%u corruptDec=%u\n",
+                             strongSelf->_dtlsConnected ? 1 : 0,
+                             srtpReady, srtpKeys, strongSelf->_dbgSrtpProfile,
+                             strongSelf->_dbgUdpRtpRx, strongSelf->_dbgSrtpOk,
+                             strongSelf->_dbgSrtpFail, strongSelf->_dbgLastSrtpErr,
+                             strongSelf->_videoPayloadType, strongSelf->_audioPayloadType,
+                             strongSelf->_dbgLastPt, strongSelf->_dbgVideoRtpRx,
+                             strongSelf->_dbgAudioRtpRx, strongSelf->_dbgH265AuOut,
+                             strongSelf->_dbgHevcDecOk, strongSelf->_dbgCorruptDec];
+        fprintf(stderr, "%s", dbgLine.UTF8String);
+        if (strongSelf->_dbgLogPath) {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:strongSelf->_dbgLogPath];
+            if (fh) {
+                [fh seekToEndOfFile];
+                [fh writeData:[dbgLine dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            }
+        }
+    });
+    dispatch_resume(_statsTimer);
+}
+
+#if CM_HAS_WEBRTC_DEPS
+
+// ============================================================================
+// DTLS 1.2 (mbedtls 2.28.9) / SRTP / SCTP Implementation
+// ============================================================================
+
+- (BOOL)setupSelfSignedRSACertificateWithError:(NSError * _Nullable * _Nullable)error {
+    mbedtls_entropy_init(&_entropy);
+    mbedtls_ctr_drbg_init(&_ctrDrbg);
+    mbedtls_x509_crt_init(&_cert);
+    mbedtls_pk_init(&_pkey);
+    mbedtls_ssl_init(&_ssl);
+    mbedtls_ssl_config_init(&_sslConf);
+    _mbedtlsInitialized = YES;
+
+    NSMutableString *fp = nil;
+    const char *pers = "cinemonitor_dtls";
+    int ret = mbedtls_ctr_drbg_seed(&_ctrDrbg, mbedtls_entropy_func, &_entropy,
+                                    (const unsigned char *)pers, strlen(pers));
+    if (ret != 0) goto fail;
+
+    ret = mbedtls_pk_setup(&_pkey, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
+    if (ret != 0) goto fail;
+    ret = mbedtls_rsa_gen_key(mbedtls_pk_rsa(_pkey), mbedtls_ctr_drbg_random, &_ctrDrbg, 2048, 65537);
+    if (ret != 0) goto fail;
+
+    mbedtls_x509write_cert crt;
+    mbedtls_x509write_crt_init(&crt);
+    mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_crt_set_subject_key(&crt, &_pkey);
+    mbedtls_x509write_crt_set_issuer_key(&crt, &_pkey);
+    mbedtls_x509write_crt_set_subject_name(&crt, "CN=CineMonitor");
+    mbedtls_x509write_crt_set_issuer_name(&crt, "CN=CineMonitor");
+    mbedtls_mpi serial;
+    mbedtls_mpi_init(&serial);
+    mbedtls_mpi_read_string(&serial, 10, "1");
+    mbedtls_x509write_crt_set_serial(&crt, &serial);
+    mbedtls_x509write_crt_set_validity(&crt, "20200101000000", "20351231235959");
+
+    unsigned char derBuf[2048];
+    int derLen = mbedtls_x509write_crt_der(&crt, derBuf, sizeof(derBuf),
+                                           mbedtls_ctr_drbg_random, &_ctrDrbg);
+    mbedtls_mpi_free(&serial);
+    mbedtls_x509write_crt_free(&crt);
+    if (derLen <= 0) {
+        ret = derLen;
+        goto fail;
+    }
+
+    const unsigned char *derStart = derBuf + sizeof(derBuf) - derLen;
+    ret = mbedtls_x509_crt_parse_der(&_cert, derStart, (size_t)derLen);
+    if (ret != 0) goto fail;
+
+    unsigned char hash[32];
+    mbedtls_sha256_ret(derStart, (size_t)derLen, hash, 0);
+    fp = [NSMutableString stringWithCapacity:96];
+    for (int i = 0; i < 32; i++) {
+        [fp appendFormat:(i == 0) ? @"%02X" : @":%02X", hash[i]];
+    }
+    _localFingerprint = fp;
+    return YES;
+
+fail:
+    if (error) {
+        *error = [NSError errorWithDomain:@"CMWebRTCEngine.mbedtls" code:ret userInfo:nil];
+    }
+    return NO;
+}
+
+- (void)configureDTLSSessionAsClient:(BOOL)isClient {
+    int endpoint = isClient ? MBEDTLS_SSL_IS_CLIENT : MBEDTLS_SSL_IS_SERVER;
+    mbedtls_ssl_config_defaults(&_sslConf, endpoint,
+                                MBEDTLS_SSL_TRANSPORT_DATAGRAM,
+                                MBEDTLS_SSL_PRESET_DEFAULT);
+    mbedtls_ssl_conf_authmode(&_sslConf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+    mbedtls_ssl_conf_rng(&_sslConf, mbedtls_ctr_drbg_random, &_ctrDrbg);
+    mbedtls_ssl_conf_own_cert(&_sslConf, &_cert, &_pkey);
+
+    static const mbedtls_ecp_group_id curves[] = {
+        MBEDTLS_ECP_DP_CURVE25519,
+        MBEDTLS_ECP_DP_SECP256R1,
+        MBEDTLS_ECP_DP_SECP384R1,
+        MBEDTLS_ECP_DP_NONE
+    };
+    mbedtls_ssl_conf_curves(&_sslConf, curves);
+
+    static const mbedtls_ssl_srtp_profile srtpProfiles[] = {
+        MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
+        MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32,
+        MBEDTLS_TLS_SRTP_UNSET
+    };
+    mbedtls_ssl_conf_dtls_srtp_protection_profiles(&_sslConf, srtpProfiles);
+    mbedtls_ssl_conf_export_keys_ext_cb(&_sslConf, cm_mbedtls_export_keys_ext_cb, (__bridge void *)self);
+
+    mbedtls_ssl_setup(&_ssl, &_sslConf);
+    mbedtls_ssl_set_mtu(&_ssl, 1380);
+    mbedtls_ssl_set_bio(&_ssl, (__bridge void *)self,
+                        cm_mbedtls_bio_send, cm_mbedtls_bio_recv, NULL);
+    mbedtls_ssl_set_timer_cb(&_ssl, &_timer,
+                             mbedtls_timing_set_delay, mbedtls_timing_get_delay);
+}
+
+- (void)stepDTLSHandshake {
+    int ret = mbedtls_ssl_handshake(&_ssl);
+    if (ret == 0) {
+        _dtlsConnected = YES;
+        [self notifyStateChange:CMWebRTCStateDTLSConnected error:nil];
+        [self initSRTPFromDTLS];
+        [self initSCTPOverDTLS];
+    } else if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+        [self notifyStateChange:CMWebRTCStateFailed
+                          error:[NSError errorWithDomain:@"CMWebRTCEngine.DTLS" code:ret userInfo:nil]];
+    }
+}
+
+- (void)initSRTPFromDTLS {
+    if (!_srtpKeysExported || _srtpReady) return;
+
+    mbedtls_dtls_srtp_info srtpInfo;
+    memset(&srtpInfo, 0, sizeof(srtpInfo));
+    mbedtls_ssl_get_dtls_srtp_negotiation_result(&_ssl, &srtpInfo);
+    _dbgSrtpProfile = (int)srtpInfo.chosen_dtls_srtp_profile;
+
+    uint8_t keyMat[60] = {0};
+    int ret = mbedtls_ssl_tls_prf((mbedtls_tls_prf_types)_srtpTlsPrfType,
+                                  _srtpMasterSecret, sizeof(_srtpMasterSecret),
+                                  "EXTRACTOR-dtls_srtp",
+                                  _srtpRandBytes, sizeof(_srtpRandBytes),
+                                  keyMat, sizeof(keyMat));
+    if (ret != 0) return;
+
+    uint8_t clientKey[30], serverKey[30];
+    memcpy(clientKey,      keyMat,      16);
+    memcpy(clientKey + 16, keyMat + 32, 14);
+    memcpy(serverKey,      keyMat + 16, 16);
+    memcpy(serverKey + 16, keyMat + 46, 14);
+
+    srtp_policy_t inPol, outPol;
+    memset(&inPol,  0, sizeof(inPol));
+    memset(&outPol, 0, sizeof(outPol));
+    if (srtpInfo.chosen_dtls_srtp_profile == MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32) {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_32(&inPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtcp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_32(&outPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&outPol.rtcp);
+    } else {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtcp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&outPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&outPol.rtcp);
+    }
+    inPol.ssrc.type = ssrc_any_inbound;
+    inPol.key       = _isDTLSClient ? serverKey : clientKey;
+
+    outPol.ssrc.type = ssrc_any_outbound;
+    outPol.key       = _isDTLSClient ? clientKey : serverKey;
+
+    if (srtp_create(&_srtpIn, &inPol) == srtp_err_status_ok &&
+        srtp_create(&_srtpOut, &outPol) == srtp_err_status_ok) {
+        _srtpReady = YES;
+    }
+}
+
+- (void)initSCTPOverDTLS {
+    if (_sctpSock) return;
+    usrsctp_register_address((__bridge void *)self);
+    _sctpRegistered = YES;
+
+    _sctpSock = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP,
+                               cm_usrsctp_recv_cb, NULL, 0, (__bridge void *)self);
+    if (!_sctpSock) return;
+
+    usrsctp_set_non_blocking(_sctpSock, 1);
+
+    // Cap SCTP segment size to 1000B so large DataChannel messages (e.g. ~1220B SDP Answer)
+    // always fragment cleanly below the 1380B DTLS MTU without MBEDTLS_ERR_SSL_BAD_INPUT_DATA.
+    struct sctp_assoc_value maxseg = {0};
+    maxseg.assoc_id    = SCTP_FUTURE_ASSOC;
+    maxseg.assoc_value = 1000;
+    usrsctp_setsockopt(_sctpSock, IPPROTO_SCTP, SCTP_MAXSEG, &maxseg, sizeof(maxseg));
+
+    uint32_t nodelay = 1;
+    usrsctp_setsockopt(_sctpSock, IPPROTO_SCTP, SCTP_NODELAY, &nodelay, sizeof(nodelay));
+
+    struct sockaddr_conn sconn = {0};
+    sconn.sconn_family = AF_CONN;
+    sconn.sconn_port   = htons(5000);
+    sconn.sconn_addr   = (__bridge void *)self;
+    usrsctp_bind(_sctpSock, (struct sockaddr *)&sconn, sizeof(sconn));
+
+    if (_isDTLSClient) {
+        usrsctp_connect(_sctpSock, (struct sockaddr *)&sconn, sizeof(sconn));
+    } else {
+        usrsctp_listen(_sctpSock, 1);
+    }
+}
+
+- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len {
+    if (len < 1) return;
+    uint8_t b0 = data[0];
+
+    // RFC 7983 Demultiplexing: [20..63] -> DTLS, [128..191] -> RTP/RTCP
+    if (b0 >= 20 && b0 <= 63) {
+        dtls_queue_push(&_dtlsRxQueue, data, len);
+        if (!_dtlsConnected) {
+            [self stepDTLSHandshake];
+        } else {
+            uint8_t plain[4096];
+            int n = mbedtls_ssl_read(&_ssl, plain, sizeof(plain));
+            if (n > 0 && _sctpSock) {
+                usrsctp_conninput((__bridge void *)self, plain, (size_t)n, 0);
+            }
+        }
+        return;
+    }
+
+    if (b0 >= 128 && b0 <= 191 && len >= 12) {
+        _dbgUdpRtpRx++;
+        if (!_srtpReady || !_srtpIn) return;
+
+        uint8_t mutableBuf[2048];
+        if (len > sizeof(mutableBuf)) return;
+        memcpy(mutableBuf, data, len);
+        int pktLen = (int)len;
+
+        // RFC 5761: RTCP packet types are 192..223 in byte 1 (do NOT mask marker bit 0x80)
+        if (mutableBuf[1] >= 192 && mutableBuf[1] <= 223) {
+            srtp_unprotect_rtcp(_srtpIn, mutableBuf, &pktLen);
+            return;
+        }
+
+        srtp_err_status_t srtpErr = srtp_unprotect(_srtpIn, mutableBuf, &pktLen);
+        if (srtpErr != srtp_err_status_ok || pktLen < 12) {
+            _dbgSrtpFail++;
+            _dbgLastSrtpErr = (int)srtpErr;
+            return;
+        }
+        _dbgSrtpOk++;
+
+        CMRTPHeader hdr;
+        if (!cm_rtp_parse_header(mutableBuf, (size_t)pktLen, &hdr)) {
+            return;
+        }
+        _dbgLastPt = (int)hdr.payload_type;
+
+        if (hdr.payload_type == _videoPayloadType) {
+            _dbgVideoRtpRx++;
+            _remoteVideoSSRC = hdr.ssrc;
+            _videoBytesInWindow += (uint64_t)pktLen;
+            if (_activeVideoCodec == CMMediaVideoCodecHEVC) {
+                cm_h265_depack_push_rtp(_h265Depack, mutableBuf, (size_t)pktLen, cm_webrtc_now_ms());
+            } else if (_activeVideoCodec == CMMediaVideoCodecH264) {
+                cm_h264_depack_push_rtp(_h264Depack, mutableBuf, (size_t)pktLen, cm_webrtc_now_ms());
+            }
+        } else if (hdr.payload_type == _audioPayloadType) {
+            _dbgAudioRtpRx++;
+            _audioBytesInWindow += (uint64_t)pktLen;
+            cm_opus_depack_push_rtp(_opusDepack, mutableBuf, (size_t)pktLen);
+        }
+    }
+}
+
+#endif /* CM_HAS_WEBRTC_DEPS */
+
+@end

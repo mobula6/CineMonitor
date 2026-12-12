@@ -1,0 +1,62 @@
+//
+//  CMWebRTCEngine.h
+//  CineMonitor - Lightweight Receive-Only C99 WebRTC Engine for iOS 10.3.3 ARM64
+//
+//  Conforms directly to Protocol/CMProtocolBridge.h's CMWebRTCTransport protocol.
+//  Stack:
+//  - ICE:          libjuice v1.5.2 (C99)
+//  - DTLS-SRTP:    mbedtls 2.28.9 LTS (C99, RSA + X25519/P-256/P-384)
+//  - SRTP/SRTCP:   Cisco libsrtp 2.6.0 (C99)
+//  - DataChannel:  usrsctp 0.9.5.0 (C99, DCEP "signaling-channel")
+//  - Media:        RFC 7798 H.265 -> FFmpeg NEON YUV420P (iPhone 13 default)
+//                  RFC 6184 H.264 -> VideoToolbox NV12
+//                  RFC 7587 Opus  -> libopus + AudioUnit RemoteIO + vDSP metering
+//
+
+#import <Foundation/Foundation.h>
+#import "CMMediaTypes.h"
+#import "CMVideoDecoder.h"
+#import "CMAudioEngine.h"
+#import "../Protocol/CMProtocolBridge.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface CMWebRTCEngine : NSObject <CMWebRTCTransport>
+
+@property (nonatomic, weak, nullable) id<CMWebRTCTransportDelegate> transportDelegate;
+@property (nonatomic, readonly) CMWebRTCState state;
+@property (nonatomic, readonly) CMVideoDecoder *videoDecoder;
+@property (nonatomic, readonly) CMAudioEngine *audioEngine;
+
+/// NV12 zero-copy CVPixelBuffer callback (VideoToolbox H.264).
+@property (nonatomic, copy, nullable) CMVideoFrameHandler videoFrameHandler;
+
+/// YUV420P 3-plane callback (FFmpeg HEVC ARM64 NEON, zero swscale).
+@property (nonatomic, copy, nullable) CMYUV420PFrameHandler yuv420pFrameHandler;
+
+@property (nonatomic, copy, nullable) CMAudioLevelsHandler audioLevelsHandler;
+@property (nonatomic, copy, nullable) CMMediaStatsHandler statsHandler;
+@property (nonatomic, copy, nullable) CMDataChannelMessageHandler dataChannelMessageHandler;
+@property (nonatomic, copy, nullable) CMDataChannelStateHandler dataChannelStateHandler;
+@property (nonatomic, copy, nullable) CMICECandidateHandler iceCandidateHandler;
+@property (nonatomic, copy, nullable) CMWebRTCStateHandler stateHandler;
+
+/// Synchronous helper (also invoked by CMWebRTCTransport's handleRemoteSDPOffer:forSubordinateMsgId:).
+- (nullable NSString *)handleRemoteOfferSDP:(NSString *)offerSDP
+                                      error:(NSError * _Nullable * _Nullable)error;
+
+/// Signal that remote ICE gathering is complete.
+- (void)setRemoteICEGatheringDone;
+
+/// Send a Protobuf binary (or text) message over the open DataChannel ("signaling-channel").
+- (BOOL)sendDataChannelData:(NSData *)data isBinary:(BOOL)isBinary;
+
+/// Request an immediate keyframe (RTCP PLI) from the camera.
+- (void)requestKeyFrame;
+
+/// Mute or unmute monitor audio playback (level metering remains active).
+- (void)setAudioMuted:(BOOL)muted;
+
+@end
+
+NS_ASSUME_NONNULL_END

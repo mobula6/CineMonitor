@@ -50,13 +50,17 @@ fi
 
 EXTRA_INCLUDES=()
 EXTRA_LIBS=()
-if [ "$MODE" != "smoke" ] && [ -d "$ROOT/third_party/include" ]; then
-  EXTRA_INCLUDES+=("-I" "$ROOT/third_party/include")
+TP_PREFIX="$ROOT/third_party/ios-arm64"
+if [ "$MODE" != "smoke" ] && [ -d "$TP_PREFIX/include" ]; then
+  EXTRA_INCLUDES+=("-I" "$TP_PREFIX/include")
 fi
-if [ "$MODE" != "smoke" ] && [ -d "$ROOT/third_party/lib" ]; then
-  while IFS= read -r lib; do
-    [ -n "$lib" ] && EXTRA_LIBS+=("$lib")
-  done < <(find "$ROOT/third_party/lib" -name '*.a' -print | sort)
+if [ "$MODE" != "smoke" ] && [ -d "$TP_PREFIX/lib" ]; then
+  # Deterministic link order for WebRTC + Opus static libs (dependents before dependencies)
+  for libname in libjuice-static.a libjuice.a libusrsctp.a libsrtp2.a libmbedtls.a libmbedx509.a libmbedcrypto.a libopus.a; do
+    if [ -f "$TP_PREFIX/lib/$libname" ]; then
+      EXTRA_LIBS+=("$TP_PREFIX/lib/$libname")
+    fi
+  done
 fi
 
 echo "[2/5] Compile ARM64 iOS 10.3.3 binary"

@@ -8,11 +8,12 @@ build/
 linkmap.txt
 compile.log
 
-# Third-party downloaded sources & build intermediates (keep scripts/configs)
+# Third-party downloaded sources & compiled static libs (reproducible via scripts/build_deps.sh)
 third_party/src/
 third_party/build/
 third_party/lib/
 third_party/include/
+third_party/ios-arm64/
 
 # Local secrets & runtime configs (never commit PINs, tokens, certs, keys)
 .env

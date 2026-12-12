@@ -308,6 +308,28 @@ static double CMCurrentProcessCPUPercent(void) {
             self.previewRequestedForCurrentSession = YES;
             [self logLine:@"[SESSION] Connected -> requesting 30fps stereo preview stream"];
             [controller startPreviewWithFPS:30 audioChannels:2];
+
+            if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_CTRL"] isEqualToString:@"1"]) {
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (!s) return;
+                    CMCameraState *st = s.remoteController.cameraState;
+                    [s logLine:[NSString stringWithFormat:@"[CTRL_TEST] before: iso=%u(auto=%d) wb=%uK(auto=%d) lens=%@ zoom=%.2f",
+                                st.iso, st.isoAuto, st.whiteBalanceKelvin, st.whiteBalanceAuto, st.activeCameraId ?: @"", st.zoomFactor]];
+                    [s.remoteController setWhiteBalanceKelvin:5600 isAuto:NO];
+                    [s logLine:@"[CTRL_TEST] sent setWhiteBalanceKelvin:5600 isAuto:NO"];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        CMCameraState *st2 = s.remoteController.cameraState;
+                        [s logLine:[NSString stringWithFormat:@"[CTRL_TEST] after_wb5600: wb=%uK(auto=%d)",
+                                    st2.whiteBalanceKelvin, st2.whiteBalanceAuto]];
+                        [s.remoteController setWhiteBalanceKelvin:5600 isAuto:YES];
+                        [s logLine:@"[CTRL_TEST] restored WB Auto"];
+                    });
+                });
+            }
         }
     }
 

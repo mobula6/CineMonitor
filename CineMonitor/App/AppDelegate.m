@@ -151,7 +151,7 @@ static NSString *const kCMSmokeMetalSource =
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(self.sigtermSource, ^{
         [weakSelf.sessionCoordinator shutdownCleanly];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             exit(0);
         });

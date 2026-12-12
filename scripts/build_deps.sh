@@ -151,5 +151,59 @@ fetch_and_extract "opus-1.5.2" \
   cmake --install build-ios
 )
 
+echo "=== [6/6] FFmpeg 6.1.2 (LGPL 2.1+, HEVC decoder/parser + ARM64 NEON only) ==="
+FF_TAR="$SRC_CACHE/ffmpeg-6.1.2.tar.xz"
+if [ ! -f "$FF_TAR" ]; then
+  echo "  -> Downloading ffmpeg-6.1.2..."
+  curl -fL --retry 3 -o "$FF_TAR" "https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz"
+fi
+rm -rf "$SRC_CACHE/ffmpeg-6.1.2"
+tar -xf "$FF_TAR" -C "$SRC_CACHE"
+(
+  cd "$SRC_CACHE/ffmpeg-6.1.2"
+  ./configure \
+    --prefix="$PREFIX" \
+    --enable-cross-compile \
+    --target-os=darwin \
+    --arch=arm64 \
+    --cc="${CC}" \
+    --as="${CC}" \
+    --ar="${AR}" \
+    --ranlib="${RANLIB}" \
+    --strip="$(xcrun --find strip)" \
+    --extra-cflags="${COMMON_CFLAGS}" \
+    --extra-ldflags="${COMMON_LDFLAGS}" \
+    --disable-everything \
+    --disable-programs \
+    --disable-doc \
+    --disable-debug \
+    --disable-autodetect \
+    --disable-iconv \
+    --disable-avformat \
+    --disable-avdevice \
+    --disable-avfilter \
+    --disable-swscale \
+    --disable-swresample \
+    --disable-postproc \
+    --disable-network \
+    --disable-videotoolbox \
+    --disable-audiotoolbox \
+    --disable-coreimage \
+    --disable-appkit \
+    --disable-avfoundation \
+    --disable-securetransport \
+    --disable-metal \
+    --enable-static \
+    --disable-shared \
+    --enable-pic \
+    --enable-pthreads \
+    --enable-neon \
+    --enable-asm \
+    --enable-decoder=hevc \
+    --enable-parser=hevc
+  make -j"$JOBS"
+  make install
+)
+
 echo "=== BUILD COMPLETE ==="
 ls -lh "$PREFIX/lib/"*.a

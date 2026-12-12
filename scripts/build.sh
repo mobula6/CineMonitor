@@ -55,12 +55,13 @@ if [ "$MODE" != "smoke" ] && [ -d "$TP_PREFIX/include" ]; then
   EXTRA_INCLUDES+=("-I" "$TP_PREFIX/include")
 fi
 if [ "$MODE" != "smoke" ] && [ -d "$TP_PREFIX/lib" ]; then
-  # Deterministic link order for WebRTC + Opus static libs (dependents before dependencies)
-  for libname in libjuice-static.a libjuice.a libusrsctp.a libsrtp2.a libmbedtls.a libmbedx509.a libmbedcrypto.a libopus.a; do
+  # Deterministic link order for WebRTC + Opus + FFmpeg HEVC static libs (dependents before dependencies)
+  for libname in libjuice-static.a libjuice.a libusrsctp.a libsrtp2.a libmbedtls.a libmbedx509.a libmbedcrypto.a libopus.a libavcodec.a libavutil.a; do
     if [ -f "$TP_PREFIX/lib/$libname" ]; then
       EXTRA_LIBS+=("$TP_PREFIX/lib/$libname")
     fi
   done
+  EXTRA_LIBS+=("-liconv" "-lz")
 fi
 
 echo "[2/5] Compile ARM64 iOS 10.3.3 binary"

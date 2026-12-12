@@ -1,0 +1,31 @@
+# Build outputs & artifacts
+build/
+*.ipa
+*.deb
+*.dSYM/
+*.o
+*.a
+linkmap.txt
+compile.log
+
+# Third-party downloaded sources & build intermediates (keep scripts/configs)
+third_party/src/
+third_party/build/
+third_party/lib/
+third_party/include/
+
+# Local secrets & runtime configs (never commit PINs, tokens, certs, keys)
+.env
+.env.*
+*.pem
+*.p12
+*.mobileprovision
+*secret*
+*password*
+
+# macOS & IDE noise
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

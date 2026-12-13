@@ -656,12 +656,12 @@
     t.bitrateMbps = bitrateMbps;
     t.receivedFPS = fps;
 
-    // Frame rate & resolution
+    // Frame rate & resolution (use CMCameraState formattedShootingFrameRate for exact 23.976/29.97/59.94)
     double camFPS = state.frameRate;
     if (camFPS > 0.1) {
         _cachedFPS = camFPS;
-        t.fpsText = (fabs(camFPS - round(camFPS)) < 0.01)
-            ? [NSString stringWithFormat:@"%.0f", camFPS]
+        t.fpsText = state.formattedShootingFrameRate.length
+            ? state.formattedShootingFrameRate
             : [NSString stringWithFormat:@"%.2f", camFPS];
     } else {
         t.fpsText = @"--";
@@ -752,6 +752,36 @@
     if (_lastCameraState && !_parameterWheelView.hidden && _parameterWheelView.activeSlot == CMTopParamSlotLens) {
         [_parameterWheelView syncLensStateFromCamera:_lastCameraState isLensLocked:_isLensLocked];
     }
+}
+
+- (void)syncProfileSegmentToProfile:(CMPreviewProfile)profile {
+    if (profile == CMPreviewProfile1080p24) _qsProfileSegment.selectedSegmentIndex = 0;
+    else if (profile == CMPreviewProfile1080p60) _qsProfileSegment.selectedSegmentIndex = 2;
+    else _qsProfileSegment.selectedSegmentIndex = 1;
+}
+
+- (void)notifyDidBeginSwitchingPreviewProfile:(CMPreviewProfile)targetProfile {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self->_scopeOverlayView setSwitchingPreviewFPS:YES];
+        self->_qsProfileSegment.enabled = NO;
+    });
+}
+
+- (void)notifyDidCompleteSwitchingPreviewProfile:(CMPreviewProfile)activeProfile
+                                         success:(BOOL)success
+                                          reason:(nullable NSString *)reason {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self->_scopeOverlayView setSwitchingPreviewFPS:NO];
+        self->_qsProfileSegment.enabled = YES;
+        self->_preferredPreviewProfile = activeProfile;
+        [self syncProfileSegmentToProfile:activeProfile];
+        if (success) {
+            [self savePersistedPreferences];
+        } else {
+            NSString *msg = [NSString stringWithFormat:CML(@"toast.preview_switch_failed"), reason.length ? reason : @"--"];
+            [self showNonBlockingToast:msg isError:YES];
+        }
+    });
 }
 
 - (void)updateTelemetry:(CMCameraHUDTelemetry *)telemetry {
@@ -1051,7 +1081,34 @@
         default: break;
     }
     _topBarView.activeSlot = slot;
-    if (slot == CMTopParamSlotLens && _lastCameraState && _lastCameraState.availableLenses.count > 0) {
+    if (slot == CMTopParamSlotFPS) {
+        NSArray<CMShootingFrameRateOption *> *opts = (_lastCameraState && _lastCameraState.availableShootingFrameRates.count > 0)
+            ? _lastCameraState.availableShootingFrameRates
+            : @[
+                [[CMShootingFrameRateOption alloc] initWithNum:24000 den:1001],
+                [[CMShootingFrameRateOption alloc] initWithNum:24 den:1],
+                [[CMShootingFrameRateOption alloc] initWithNum:25 den:1],
+                [[CMShootingFrameRateOption alloc] initWithNum:30000 den:1001],
+                [[CMShootingFrameRateOption alloc] initWithNum:30 den:1],
+                [[CMShootingFrameRateOption alloc] initWithNum:50 den:1],
+                [[CMShootingFrameRateOption alloc] initWithNum:60000 den:1001],
+                [[CMShootingFrameRateOption alloc] initWithNum:60 den:1]
+            ];
+        [_parameterWheelView configureForDiscreteFPSWithOptions:opts
+                                                     currentNum:(_lastCameraState ? _lastCameraState.fpsNum : 24)
+                                                     currentDen:(_lastCameraState ? _lastCameraState.fpsDen : 1)
+                                                    isRecording:(_lastCameraState ? _lastCameraState.isRecording : NO)];
+    } else if (slot == CMTopParamSlotShutter) {
+        CMShutterDisplayMode mode = _lastCameraState ? _lastCameraState.shutterDisplayMode : CMShutterDisplayModeAngle;
+        uint32_t speedDen = (_lastCameraState && _lastCameraState.shutterSpeedDen > 0) ? _lastCameraState.shutterSpeedDen : 48;
+        float angle = (_lastCameraState && _lastCameraState.shutterAngle > 0.1f) ? _lastCameraState.shutterAngle : (float)_cachedShutterAngle;
+        [_parameterWheelView configureForShutterWithMode:mode
+                                                speedDen:speedDen
+                                                   angle:angle
+                                                  isAuto:isAuto
+                                      availableSpeedDens:(_lastCameraState ? _lastCameraState.availableShutterSpeedDens : @[])
+                                         availableAngles:(_lastCameraState ? _lastCameraState.availableShutterAngles : @[])];
+    } else if (slot == CMTopParamSlotLens && _lastCameraState && _lastCameraState.availableLenses.count > 0) {
         NSArray<NSNumber *> *stops = _lastCameraState.isFrontCameraActive
             ? @[@1.0]
             : (_lastCameraState.rearOpticalZoomStops ?: @[@0.5, @1.0]);
@@ -1087,8 +1144,11 @@
     CMPreviewProfile profile = CMPreviewProfile1080p30;
     if (seg.selectedSegmentIndex == 0) profile = CMPreviewProfile1080p24;
     else if (seg.selectedSegmentIndex == 2) profile = CMPreviewProfile1080p60;
-    _preferredPreviewProfile = profile;
-    [self savePersistedPreferences];
+    // Do NOT persist yet when connected — wait for notifyDidCompleteSwitchingPreviewProfile:success:YES
+    if (!_isConnectedToCamera) {
+        _preferredPreviewProfile = profile;
+        [self savePersistedPreferences];
+    }
     if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectPreviewProfile:)]) {
         [self.controlDelegate monitorViewController:self didSelectPreviewProfile:profile];
     }
@@ -1204,6 +1264,31 @@
         [self.controlDelegate monitorViewController:self didEndZoomInteractionWithFinalZoom:globalZoom];
     } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
         [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShootingFPSNum:(uint32_t)num den:(uint32_t)den {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectShootingFPSNum:den:)]) {
+        [self.controlDelegate monitorViewController:self didSelectShootingFPSNum:num den:den];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didChangeShutterDisplayMode:(CMShutterDisplayMode)mode {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didChangeShutterDisplayMode:)]) {
+        [self.controlDelegate monitorViewController:self didChangeShutterDisplayMode:mode];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShutterSpeedDen:(uint32_t)den {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectShutterSpeedDen:)]) {
+        [self.controlDelegate monitorViewController:self didSelectShutterSpeedDen:den];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShutterAngle:(float)angleDegrees {
+    _cachedShutterAngle = angleDegrees;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectShutterAngle:)]) {
+        [self.controlDelegate monitorViewController:self didSelectShutterAngle:angleDegrees];
     }
 }
 

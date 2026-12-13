@@ -94,11 +94,11 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _perfLogFile = fopen(logPath.UTF8String, "w");
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.1 session coordinator initialized\n");
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.2 session coordinator initialized\n");
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.4.1 initialized"];
+                                        message:@"CineMonitor v0.4.2 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
@@ -131,6 +131,13 @@ static NSString *CMSessionStateName(CMSessionState state) {
         strongSelf.intervalPushCount++;
         strongSelf.lastVideoWidth = width;
         strongSelf.lastVideoHeight = height;
+    };
+
+    _webrtcEngine.previewStreamRecoveredHandler = ^(uint32_t width, uint32_t height) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf logLine:[NSString stringWithFormat:@"[PREVIEW_RECOVERED] res=%ux%u", width, height]];
+        [strongSelf.remoteController notifyPreviewStreamRecovered];
     };
 
     // 2. VideoToolbox H.264 NV12 zero-copy CVPixelBuffer path
@@ -387,6 +394,8 @@ static NSString *CMSessionStateName(CMSessionState state) {
 
             if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_LENS_ZOOM"] isEqualToString:@"1"]) {
                 [self scheduleLensAndZoomVerification];
+            } else if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_V042"] isEqualToString:@"1"]) {
+                [self scheduleV042Verification];
             }
         }
     }
@@ -457,6 +466,34 @@ static NSString *CMSessionStateName(CMSessionState state) {
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelError category:@"Record" message:msg];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.monitorViewController showNonBlockingToast:reason isError:YES];
+        [self refreshHUD];
+    });
+}
+
+- (void)remoteController:(CMRemoteController *)controller
+didBeginSwitchingPreviewProfile:(CMPreviewProfile)targetProfile {
+    NSString *msg = [NSString stringWithFormat:@"[PREVIEW_SWITCH_BEGIN] targetProfile=%ld", (long)targetProfile];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo category:@"Preview" message:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.monitorViewController notifyDidBeginSwitchingPreviewProfile:targetProfile];
+    });
+}
+
+- (void)remoteController:(CMRemoteController *)controller
+didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
+                 success:(BOOL)success
+                  reason:(nullable NSString *)reason {
+    NSString *msg = [NSString stringWithFormat:@"[PREVIEW_SWITCH_DONE] effectiveProfile=%ld success=%d reason=%@",
+                     (long)effectiveProfile, success ? 1 : 0, reason ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:success ? CMDiagLogLevelInfo : CMDiagLogLevelWarn
+                                       category:@"Preview"
+                                        message:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.monitorViewController notifyDidCompleteSwitchingPreviewProfile:effectiveProfile
+                                                                     success:success
+                                                                      reason:reason];
         [self refreshHUD];
     });
 }
@@ -721,6 +758,133 @@ static NSString *CMSessionStateName(CMSessionState state) {
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile {
     [self.remoteController applyPreviewProfile:profile];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShootingFPSNum:(uint32_t)num den:(uint32_t)den {
+    [self.remoteController setFrameRateNum:num den:den];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeShutterDisplayMode:(CMShutterDisplayMode)mode {
+    [self.remoteController setShutterDisplayMode:mode];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterSpeedDen:(uint32_t)den {
+    [self.remoteController setShutterSpeedDenominator:den isAuto:NO];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterAngle:(float)angleDegrees {
+    [self.remoteController setShutterAngle:angleDegrees isAuto:NO];
+}
+
+- (void)scheduleV042Verification {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        CMCameraState *st = s.remoteController.cameraState;
+        uint32_t origFpsNum = st.fpsNum ?: 60;
+        uint32_t origFpsDen = st.fpsDen ?: 1;
+        BOOL origShutterAuto = st.shutterAuto;
+        uint32_t origShutterDen = st.shutterSpeedDen ?: 60;
+        CMShutterDisplayMode origShutterMode = st.shutterDisplayMode;
+
+        NSMutableArray<NSString *> *fpsLabels = [NSMutableArray array];
+        for (CMShootingFrameRateOption *opt in st.availableShootingFrameRates) {
+            [fpsLabels addObject:opt.displayLabel];
+        }
+        [s logLine:[NSString stringWithFormat:@"[V042_INIT] origFPS=%u/%u availFPS=[%@] origShutter=%@(auto=%d,mode=%ld) activeCam=%@ zoom=%.2fx",
+                    origFpsNum, origFpsDen, [fpsLabels componentsJoinedByString:@","],
+                    st.formattedShutter ?: @"", origShutterAuto ? 1 : 0, (long)origShutterMode,
+                    st.activeCameraId ?: @"", st.zoomFactor]];
+
+        // Phase 1: Preview FPS hot-switch 30P -> 60P -> 30P -> 24P -> 30P
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s logLine:@"[V042_STEP] Switching preview profile -> 60P"];
+            [s.remoteController applyPreviewProfile:CMPreviewProfile1080p60];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s logLine:[NSString stringWithFormat:@"[V042_60P_CHECK] profile=%ld stats_fps=%.1f dec_avg=%.2fms",
+                        (long)s.remoteController.previewProfile, s.latestStats.videoFps, s.latestStats.pipeline.hevcDecodeAvgMs]];
+            [s logLine:@"[V042_STEP] Switching preview profile -> 30P"];
+            [s.remoteController applyPreviewProfile:CMPreviewProfileAutoCap30];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s logLine:[NSString stringWithFormat:@"[V042_30P_CHECK] profile=%ld stats_fps=%.1f",
+                        (long)s.remoteController.previewProfile, s.latestStats.videoFps]];
+            [s logLine:@"[V042_STEP] Switching preview profile -> 24P"];
+            [s.remoteController applyPreviewProfile:CMPreviewProfile1080p24];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(17 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s logLine:[NSString stringWithFormat:@"[V042_24P_CHECK] profile=%ld stats_fps=%.1f",
+                        (long)s.remoteController.previewProfile, s.latestStats.videoFps]];
+            [s logLine:@"[V042_STEP] Switching preview profile -> 30P"];
+            [s.remoteController applyPreviewProfile:CMPreviewProfileAutoCap30];
+        });
+
+        // Phase 2: Fast Lens24mm -> Lens13mm down-switch & return (0.55x -> 1.0x)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController jumpToGlobalZoom:0.55f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_ZOOM_DOWN] target=0.55x -> actual=%.2fx active=%@ writeFails=%ld",
+                        c.zoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
+            [s.remoteController jumpToGlobalZoom:1.0f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_ZOOM_UP] target=1.00x -> actual=%.2fx active=%@ writeFails=%ld",
+                        c.zoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
+        });
+
+        // Phase 3: Shutter Angle <-> Speed dual-mode + restore
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController setShutterDisplayMode:CMShutterDisplayModeAngle];
+            [s.remoteController setShutterAngle:180.0f isAuto:NO];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(29 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_SHUTTER_ANGLE] target=180deg -> formatted=%@ speedDen=%u angle=%.1f auto=%d",
+                        c.formattedShutter ?: @"", c.shutterSpeedDen, c.shutterAngle, c.shutterAuto ? 1 : 0]];
+            [s.remoteController setShutterDisplayMode:CMShutterDisplayModeSpeed];
+            [s.remoteController setShutterSpeedDenominator:120 isAuto:NO];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(31 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_SHUTTER_SPEED] target=1/120 -> formatted=%@ speedDen=%u angle=%.1f auto=%d",
+                        c.formattedShutter ?: @"", c.shutterSpeedDen, c.shutterAngle, c.shutterAuto ? 1 : 0]];
+            // Restore original shutter
+            [s.remoteController setShutterDisplayMode:origShutterMode];
+            [s.remoteController setShutterSpeedDenominator:origShutterDen isAuto:origShutterAuto];
+        });
+
+        // Phase 4: Discrete Shooting FPS switch + restore
+        uint32_t testFps = (origFpsNum == 30 && origFpsDen == 1) ? 24 : 30;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController setFrameRateNum:testFps den:1];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(34 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_SHOOT_FPS] target=%u -> actual=%u/%u formatted=%@",
+                        testFps, c.fpsNum, c.fpsDen, c.formattedShootingFrameRate ?: @""]];
+            // Restore original shooting FPS
+            [s.remoteController setFrameRateNum:origFpsNum den:origFpsDen];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(36 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *c = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[V042_RESTORED] fps=%u/%u shutter=%@(auto=%d) active=%@ zoom=%.2fx totalWriteFails=%ld",
+                        c.fpsNum, c.fpsDen, c.formattedShutter ?: @"", c.shutterAuto ? 1 : 0,
+                        c.activeCameraId ?: @"", c.zoomFactor, (long)s.writeFailCount]];
+            NSString *panel = [NSProcessInfo processInfo].environment[@"CM_DEBUG_OPEN_PANEL"];
+            if ([panel isEqualToString:@"fps"] && [s.monitorViewController respondsToSelector:@selector(topBarView:didSelectParamSlot:)]) {
+                [(id<CMTopBarViewDelegate>)s.monitorViewController topBarView:(CMTopBarView *)[NSNull null]
+                                                           didSelectParamSlot:CMTopParamSlotFPS];
+            } else if ([panel isEqualToString:@"shutter"] && [s.monitorViewController respondsToSelector:@selector(topBarView:didSelectParamSlot:)]) {
+                [(id<CMTopBarViewDelegate>)s.monitorViewController topBarView:(CMTopBarView *)[NSNull null]
+                                                           didSelectParamSlot:CMTopParamSlotShutter];
+            }
+        });
+    });
 }
 
 @end

@@ -41,6 +41,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) CMICECandidateHandler iceCandidateHandler;
 @property (nonatomic, copy, nullable) CMWebRTCStateHandler stateHandler;
 
+/// Fired once when the first clean video frame decodes after a preview renegotiation (24P/30P/60P switch).
+@property (nonatomic, copy, nullable) void (^previewStreamRecoveredHandler)(uint32_t width, uint32_t height);
+
+/// Prepare media pipeline (depacketizer, inbound SRTP replay window, decoder buffers) for an
+/// upcoming mid-session preview renegotiation without disconnecting the DataChannel or clearing
+/// the last rendered Metal frame.
+- (void)prepareForPreviewRenegotiation;
+
 /// Synchronous helper (also invoked by CMWebRTCTransport's handleRemoteSDPOffer:forSubordinateMsgId:).
 - (nullable NSString *)handleRemoteOfferSDP:(NSString *)offerSDP
                                       error:(NSError * _Nullable * _Nullable)error;

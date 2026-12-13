@@ -233,6 +233,8 @@ typedef struct {
     int32_t tint_min, tint_max;
     uint32_t iso_min, iso_max;
     cm_pb_rational_t fps_min, fps_max;
+    cm_pb_rational_t fps_values[16];
+    size_t fps_value_count;
     cm_pb_rational_t shutter_min, shutter_max;
     float ev_min, ev_max;
     float focus_min, focus_max;

@@ -6,6 +6,31 @@
 #import "CMCameraState.h"
 #import <QuartzCore/QuartzCore.h>
 
+static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutter_display_mode";
+
+@implementation CMShootingFrameRateOption
+
+- (instancetype)initWithNum:(uint32_t)num den:(uint32_t)den {
+    self = [super init];
+    if (self) {
+        _num = num;
+        _den = den ? den : 1;
+        _value = (double)_num / (double)_den;
+        if (_den == 1001 && _num == 24000) _displayLabel = @"23.976";
+        else if (_den == 1001 && _num == 30000) _displayLabel = @"29.97";
+        else if (_den == 1001 && _num == 60000) _displayLabel = @"59.94";
+        else if (_den == 1) _displayLabel = [NSString stringWithFormat:@"%u", (unsigned)_num];
+        else _displayLabel = [NSString stringWithFormat:@"%.2f", _value];
+    }
+    return self;
+}
+
+@end
+
+@interface CMCameraState ()
+@property (nonatomic, copy) NSArray<CMShootingFrameRateOption *> *protocolFrameRates;
+@end
+
 @implementation CMCameraLens
 
 - (BOOL)isAutoLens {
@@ -119,8 +144,16 @@
         _supportedVideoCodecs = @[];
         _availableLenses = @[];
         _availableLUTs = @[];
+        _protocolFrameRates = @[];
         _fpsNum = 30;
         _fpsDen = 1;
+        _fpsMinNum = 24;
+        _fpsMaxNum = 60;
+        _shutterMinDen = 24;
+        _shutterMaxDen = 8000;
+        NSInteger savedShutterMode = [[NSUserDefaults standardUserDefaults] integerForKey:kShutterDisplayModeDefaultsKey];
+        _shutterDisplayMode = (savedShutterMode == CMShutterDisplayModeAngle) ? CMShutterDisplayModeAngle : CMShutterDisplayModeSpeed;
+        _shutterIsAngle = (_shutterDisplayMode == CMShutterDisplayModeAngle);
         _isoMin = 32;
         _isoMax = 6400;
         _wbMin = 2500;
@@ -140,6 +173,86 @@
 - (double)frameRate {
     if (self.fpsDen == 0) return 30.0;
     return (double)self.fpsNum / (double)self.fpsDen;
+}
+
+- (void)setShutterDisplayMode:(CMShutterDisplayMode)shutterDisplayMode {
+    _shutterDisplayMode = shutterDisplayMode;
+    _shutterIsAngle = (shutterDisplayMode == CMShutterDisplayModeAngle);
+    [[NSUserDefaults standardUserDefaults] setInteger:shutterDisplayMode forKey:kShutterDisplayModeDefaultsKey];
+}
+
+- (uint32_t)shutterSpeedDenominatorForAngle:(float)angleDegrees {
+    double fps = MAX(self.frameRate, 1.0);
+    double ang = MAX(1.0, MIN(360.0, (double)angleDegrees));
+    // Exposure = angle / (360 * actualShootingFPS) => den = 360 * fps / angle
+    uint32_t den = (uint32_t)llround((360.0 * fps) / ang);
+    uint32_t minD = self.shutterMinDen > 0 ? self.shutterMinDen : (uint32_t)llround(fps);
+    uint32_t maxD = self.shutterMaxDen > 0 ? self.shutterMaxDen : 8000;
+    if (minD > maxD) { uint32_t t = minD; minD = maxD; maxD = t; }
+    return MAX(minD, MIN(maxD, den));
+}
+
+- (float)shutterAngleForSpeedDenominator:(uint32_t)den {
+    if (den == 0) return 180.0f;
+    double fps = MAX(self.frameRate, 1.0);
+    double ang = (360.0 * fps) / (double)den;
+    return (float)MAX(1.0, MIN(360.0, ang));
+}
+
+- (NSArray<NSNumber *> *)availableShutterSpeedDens {
+    static const uint32_t kStdDens[] = {24, 25, 30, 48, 50, 60, 96, 100, 120, 180, 200, 240, 250, 500, 1000, 2000, 4000, 8000};
+    double fps = MAX(self.frameRate, 1.0);
+    uint32_t lo = self.shutterMaxDen > 0 ? MIN(self.shutterMinDen ?: (uint32_t)llround(fps), self.shutterMaxDen) : (uint32_t)llround(fps);
+    uint32_t hi = self.shutterMaxDen > 0 ? MAX(self.shutterMinDen ?: 8000, self.shutterMaxDen) : 8000;
+    lo = MAX(lo, (uint32_t)floor(fps));
+    NSMutableArray<NSNumber *> *res = [NSMutableArray array];
+    size_t n = sizeof(kStdDens) / sizeof(kStdDens[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (kStdDens[i] >= lo && kStdDens[i] <= hi) {
+            [res addObject:@(kStdDens[i])];
+        }
+    }
+    return res;
+}
+
+- (NSArray<NSNumber *> *)availableShutterAngles {
+    static const float kStdAngles[] = {11.2f, 22.5f, 45.0f, 90.0f, 120.0f, 144.0f, 172.8f, 180.0f, 270.0f, 360.0f};
+    double fps = MAX(self.frameRate, 1.0);
+    uint32_t maxD = self.shutterMaxDen > 0 ? MAX(self.shutterMinDen ?: 8000, self.shutterMaxDen) : 8000;
+    NSMutableArray<NSNumber *> *res = [NSMutableArray array];
+    size_t n = sizeof(kStdAngles) / sizeof(kStdAngles[0]);
+    for (size_t i = 0; i < n; i++) {
+        double neededDen = (360.0 * fps) / (double)kStdAngles[i];
+        if (neededDen <= (double)maxD + 1.0 && kStdAngles[i] <= 360.0f) {
+            [res addObject:@(kStdAngles[i])];
+        }
+    }
+    return res;
+}
+
+- (NSArray<CMShootingFrameRateOption *> *)availableShootingFrameRates {
+    if (self.protocolFrameRates.count > 0) {
+        return self.protocolFrameRates;
+    }
+    static const struct { uint32_t num; uint32_t den; } kStdRates[] = {
+        {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {50, 1}, {60000, 1001}, {60, 1}
+    };
+    double lo = (self.fpsMinNum > 0) ? (double)self.fpsMinNum : 23.0;
+    double hi = (self.fpsMaxNum > 0) ? (double)self.fpsMaxNum : 60.0;
+    NSMutableArray<CMShootingFrameRateOption *> *out = [NSMutableArray array];
+    size_t n = sizeof(kStdRates) / sizeof(kStdRates[0]);
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)kStdRates[i].num / (double)kStdRates[i].den;
+        if (v >= lo - 0.1 && v <= hi + 0.1) {
+            [out addObject:[[CMShootingFrameRateOption alloc] initWithNum:kStdRates[i].num den:kStdRates[i].den]];
+        }
+    }
+    return out;
+}
+
+- (NSString *)formattedShootingFrameRate {
+    CMShootingFrameRateOption *opt = [[CMShootingFrameRateOption alloc] initWithNum:(self.fpsNum ?: 30) den:(self.fpsDen ?: 1)];
+    return opt.displayLabel;
 }
 
 - (NSInteger)batteryPercentInt {
@@ -275,13 +388,16 @@
 
         case CM_PB_PROP_CAM_SHUTTER:
             self.shutterAuto = (prop->shutter_metering == CM_PB_METERING_AUTO);
-            if (prop->has_shutter_angle && prop->shutter_angle > 0.0f) {
-                self.shutterIsAngle = YES;
-                self.shutterAngle = prop->shutter_angle;
-            }
             if (prop->has_shutter_speed && prop->shutter_speed.den > 0) {
-                self.shutterIsAngle = NO;
                 self.shutterSpeedDen = prop->shutter_speed.den;
+            }
+            if (prop->has_shutter_angle && prop->shutter_angle > 0.0f) {
+                self.shutterAngle = prop->shutter_angle;
+            } else if (prop->has_shutter_speed && prop->shutter_speed.den > 0) {
+                self.shutterAngle = [self shutterAngleForSpeedDenominator:prop->shutter_speed.den];
+            }
+            if (!prop->has_shutter_speed && prop->has_shutter_angle && prop->shutter_angle > 0.0f) {
+                self.shutterSpeedDen = [self shutterSpeedDenominatorForAngle:prop->shutter_angle];
             }
             break;
 
@@ -414,8 +530,18 @@
             break;
 
         case CM_PB_PROP_CAM_FRAME_RATE_RANGE:
-            if (prop->fps_min.num > 0) self.fpsMinNum = prop->fps_min.num;
-            if (prop->fps_max.num > 0) self.fpsMaxNum = prop->fps_max.num;
+            if (prop->fps_min.num > 0) self.fpsMinNum = prop->fps_min.num / (prop->fps_min.den ?: 1);
+            if (prop->fps_max.num > 0) self.fpsMaxNum = prop->fps_max.num / (prop->fps_max.den ?: 1);
+            if (prop->fps_value_count > 0) {
+                NSMutableArray<CMShootingFrameRateOption *> *list = [NSMutableArray arrayWithCapacity:prop->fps_value_count];
+                for (size_t i = 0; i < prop->fps_value_count; i++) {
+                    if (prop->fps_values[i].num > 0) {
+                        [list addObject:[[CMShootingFrameRateOption alloc] initWithNum:prop->fps_values[i].num
+                                                                                   den:(prop->fps_values[i].den ?: 1)]];
+                    }
+                }
+                self.protocolFrameRates = list;
+            }
             break;
 
         case CM_PB_PROP_CAM_SHUTTER_RANGE:
@@ -505,14 +631,20 @@
 }
 
 - (NSString *)formattedShutter {
-    if (self.shutterAuto) return @"AUTO";
-    if (self.shutterIsAngle && self.shutterAngle > 0.0f) {
-        return [NSString stringWithFormat:@"%.0f°", self.shutterAngle];
+    if (self.shutterDisplayMode == CMShutterDisplayModeAngle) {
+        float ang = (self.shutterAngle > 0.0f) ? self.shutterAngle : [self shutterAngleForSpeedDenominator:self.shutterSpeedDen];
+        NSString *val = (fabsf(ang - roundf(ang)) < 0.05f)
+            ? [NSString stringWithFormat:@"%.0f°", ang]
+            : [NSString stringWithFormat:@"%.1f°", ang];
+        return self.shutterAuto ? [NSString stringWithFormat:@"A %@", val] : val;
     }
-    if (self.shutterSpeedDen > 0) {
-        return [NSString stringWithFormat:@"1/%u", (unsigned)self.shutterSpeedDen];
+    uint32_t den = self.shutterSpeedDen > 0 ? self.shutterSpeedDen : [self shutterSpeedDenominatorForAngle:self.shutterAngle];
+    if (den > 0) {
+        return self.shutterAuto
+            ? [NSString stringWithFormat:@"A 1/%u", (unsigned)den]
+            : [NSString stringWithFormat:@"1/%u", (unsigned)den];
     }
-    return @"--";
+    return self.shutterAuto ? @"AUTO" : @"--";
 }
 
 - (NSString *)formattedRemainingStorage {

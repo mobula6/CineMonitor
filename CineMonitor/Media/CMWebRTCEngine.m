@@ -58,57 +58,79 @@ static NSString *cm_state_string(CMWebRTCState st) {
     return @"unknown";
 }
 
-/// Parsed subset of remote SDP Offer needed for Blackmagic Camera receive-only WebRTC.
-typedef struct {
-    BOOL hasApplication;
-    BOOL hasVideo;
-    BOOL hasAudio;
+#define CM_MAX_SDP_SECTIONS 32
 
+typedef enum {
+    CMSDPSectionApp = 0,
+    CMSDPSectionVideo,
+    CMSDPSectionAudio,
+    CMSDPSectionOther
+} CMSDPSectionKind;
+
+typedef struct {
+    CMSDPSectionKind kind;
+    char mediaName[32];   // "application", "video", "audio"
+    char proto[64];       // e.g. "UDP/TLS/RTP/SAVPF" or "UDP/DTLS/SCTP"
+    char mid[48];
+    int  port;
+    BOOL bundleOnly;
+    BOOL inactive;
+    int  sctpPort;
+    int  firstPT;
+    int  h264PT;
+    int  h265PT;
+    char h264Fmtp[256];
+    char h265Fmtp[1024];
+    int  opusPT;
+    char opusFmtp[256];
+} CMParsedMediaSection;
+
+/// Parsed remote SDP Offer preserving EXACT Unified Plan m= section count and order (RFC 3264).
+typedef struct {
     char remoteIceUfrag[128];
     char remoteIcePwd[256];
     char remoteFingerprint[128];
     char remoteSetup[32];
 
-    char appMid[32];
-    int  sctpPort;
-
-    char videoMid[32];
-    int  videoH264PT;
-    int  videoH265PT;
-    char videoH264Fmtp[256];
-    char videoH265Fmtp[1024];
-
-    char audioMid[32];
-    int  audioOpusPT;
-    char audioOpusFmtp[256];
+    int sectionCount;
+    CMParsedMediaSection sections[CM_MAX_SDP_SECTIONS];
 } CMParsedSDP;
 
 static void cm_parse_offer_sdp(NSString *sdp, CMParsedSDP *out, NSMutableArray<NSString *> *inlineCandidates) {
     memset(out, 0, sizeof(*out));
-    out->sctpPort    = 5000;
-    out->videoH264PT = -1;
-    out->videoH265PT = -1;
-    out->audioOpusPT = -1;
-    strncpy(out->appMid,   "application0", sizeof(out->appMid) - 1);
-    strncpy(out->videoMid, "video1",       sizeof(out->videoMid) - 1);
-    strncpy(out->audioMid, "audio2",       sizeof(out->audioMid) - 1);
-
-    enum { SEC_SESSION = 0, SEC_APP, SEC_VIDEO, SEC_AUDIO } section = SEC_SESSION;
+    int curIdx = -1;
 
     NSArray<NSString *> *lines = [sdp componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     for (NSString *rawLine in lines) {
         NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (line.length == 0) continue;
 
-        if ([line hasPrefix:@"m=application"]) {
-            section = SEC_APP;
-            out->hasApplication = YES;
-        } else if ([line hasPrefix:@"m=video"]) {
-            section = SEC_VIDEO;
-            out->hasVideo = YES;
-        } else if ([line hasPrefix:@"m=audio"]) {
-            section = SEC_AUDIO;
-            out->hasAudio = YES;
+        if ([line hasPrefix:@"m="]) {
+            if (out->sectionCount >= CM_MAX_SDP_SECTIONS) {
+                curIdx = -1;
+                continue;
+            }
+            curIdx = out->sectionCount++;
+            CMParsedMediaSection *sec = &out->sections[curIdx];
+            memset(sec, 0, sizeof(*sec));
+            sec->sctpPort = 5000;
+            sec->h264PT   = -1;
+            sec->h265PT   = -1;
+            sec->opusPT   = -1;
+            sec->firstPT  = -1;
+
+            NSArray<NSString *> *parts = [[line substringFromIndex:2] componentsSeparatedByString:@" "];
+            if (parts.count >= 1) {
+                strncpy(sec->mediaName, parts[0].UTF8String, sizeof(sec->mediaName) - 1);
+                if ([parts[0] isEqualToString:@"application"])      sec->kind = CMSDPSectionApp;
+                else if ([parts[0] isEqualToString:@"video"])       sec->kind = CMSDPSectionVideo;
+                else if ([parts[0] isEqualToString:@"audio"])       sec->kind = CMSDPSectionAudio;
+                else                                                sec->kind = CMSDPSectionOther;
+            }
+            if (parts.count >= 2) sec->port = parts[1].intValue;
+            if (parts.count >= 3) strncpy(sec->proto, parts[2].UTF8String, sizeof(sec->proto) - 1);
+            if (parts.count >= 4) sec->firstPT = parts[3].intValue;
+            snprintf(sec->mid, sizeof(sec->mid), "%d", curIdx);
         } else if ([line hasPrefix:@"a=ice-ufrag:"]) {
             if (out->remoteIceUfrag[0] == '\0') {
                 strncpy(out->remoteIceUfrag, [line substringFromIndex:12].UTF8String, sizeof(out->remoteIceUfrag) - 1);
@@ -129,54 +151,58 @@ static void cm_parse_offer_sdp(NSString *sdp, CMParsedSDP *out, NSMutableArray<N
             if (inlineCandidates) {
                 [inlineCandidates addObject:line];
             }
-        } else if ([line hasPrefix:@"a=mid:"]) {
-            const char *midVal = [line substringFromIndex:6].UTF8String;
-            if (section == SEC_APP)        strncpy(out->appMid,   midVal, sizeof(out->appMid) - 1);
-            else if (section == SEC_VIDEO) strncpy(out->videoMid, midVal, sizeof(out->videoMid) - 1);
-            else if (section == SEC_AUDIO) strncpy(out->audioMid, midVal, sizeof(out->audioMid) - 1);
-        } else if (section == SEC_APP && [line hasPrefix:@"a=sctp-port:"]) {
-            out->sctpPort = [[line substringFromIndex:12] intValue];
-        } else if (section == SEC_VIDEO && [line hasPrefix:@"a=rtpmap:"]) {
-            NSString *rest = [line substringFromIndex:9];
-            NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
-            if (parts.count >= 2) {
-                int pt = parts[0].intValue;
-                NSString *codec = parts[1].uppercaseString;
-                if ([codec hasPrefix:@"H264/"] && out->videoH264PT < 0) {
-                    out->videoH264PT = pt;
-                } else if (([codec hasPrefix:@"H265/"] || [codec hasPrefix:@"HEVC/"]) && out->videoH265PT < 0) {
-                    out->videoH265PT = pt;
+        } else if (curIdx >= 0) {
+            CMParsedMediaSection *sec = &out->sections[curIdx];
+            if ([line isEqualToString:@"a=bundle-only"]) {
+                sec->bundleOnly = YES;
+            } else if ([line isEqualToString:@"a=inactive"]) {
+                sec->inactive = YES;
+            } else if ([line hasPrefix:@"a=mid:"]) {
+                strncpy(sec->mid, [line substringFromIndex:6].UTF8String, sizeof(sec->mid) - 1);
+            } else if (sec->kind == CMSDPSectionApp && [line hasPrefix:@"a=sctp-port:"]) {
+                sec->sctpPort = [[line substringFromIndex:12] intValue];
+            } else if (sec->kind == CMSDPSectionVideo && [line hasPrefix:@"a=rtpmap:"]) {
+                NSString *rest = [line substringFromIndex:9];
+                NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
+                if (parts.count >= 2) {
+                    int pt = parts[0].intValue;
+                    NSString *codec = parts[1].uppercaseString;
+                    if ([codec hasPrefix:@"H264/"] && sec->h264PT < 0) {
+                        sec->h264PT = pt;
+                    } else if (([codec hasPrefix:@"H265/"] || [codec hasPrefix:@"HEVC/"]) && sec->h265PT < 0) {
+                        sec->h265PT = pt;
+                    }
                 }
-            }
-        } else if (section == SEC_VIDEO && [line hasPrefix:@"a=fmtp:"]) {
-            NSString *rest = [line substringFromIndex:7];
-            NSRange sp = [rest rangeOfString:@" "];
-            if (sp.location != NSNotFound) {
-                int pt = [rest substringToIndex:sp.location].intValue;
-                NSString *params = [rest substringFromIndex:sp.location + 1];
-                if (pt == out->videoH264PT) {
-                    strncpy(out->videoH264Fmtp, params.UTF8String, sizeof(out->videoH264Fmtp) - 1);
-                } else if (pt == out->videoH265PT) {
-                    strncpy(out->videoH265Fmtp, params.UTF8String, sizeof(out->videoH265Fmtp) - 1);
+            } else if (sec->kind == CMSDPSectionVideo && [line hasPrefix:@"a=fmtp:"]) {
+                NSString *rest = [line substringFromIndex:7];
+                NSRange sp = [rest rangeOfString:@" "];
+                if (sp.location != NSNotFound) {
+                    int pt = [rest substringToIndex:sp.location].intValue;
+                    NSString *params = [rest substringFromIndex:sp.location + 1];
+                    if (pt == sec->h264PT) {
+                        strncpy(sec->h264Fmtp, params.UTF8String, sizeof(sec->h264Fmtp) - 1);
+                    } else if (pt == sec->h265PT) {
+                        strncpy(sec->h265Fmtp, params.UTF8String, sizeof(sec->h265Fmtp) - 1);
+                    }
                 }
-            }
-        } else if (section == SEC_AUDIO && [line hasPrefix:@"a=rtpmap:"]) {
-            NSString *rest = [line substringFromIndex:9];
-            NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
-            if (parts.count >= 2) {
-                int pt = parts[0].intValue;
-                if ([parts[1].lowercaseString hasPrefix:@"opus/"]) {
-                    out->audioOpusPT = pt;
+            } else if (sec->kind == CMSDPSectionAudio && [line hasPrefix:@"a=rtpmap:"]) {
+                NSString *rest = [line substringFromIndex:9];
+                NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
+                if (parts.count >= 2) {
+                    int pt = parts[0].intValue;
+                    if ([parts[1].lowercaseString hasPrefix:@"opus/"]) {
+                        sec->opusPT = pt;
+                    }
                 }
-            }
-        } else if (section == SEC_AUDIO && [line hasPrefix:@"a=fmtp:"]) {
-            NSString *rest = [line substringFromIndex:7];
-            NSRange sp = [rest rangeOfString:@" "];
-            if (sp.location != NSNotFound) {
-                int pt = [rest substringToIndex:sp.location].intValue;
-                if (pt == out->audioOpusPT) {
-                    strncpy(out->audioOpusFmtp, [rest substringFromIndex:sp.location + 1].UTF8String,
-                            sizeof(out->audioOpusFmtp) - 1);
+            } else if (sec->kind == CMSDPSectionAudio && [line hasPrefix:@"a=fmtp:"]) {
+                NSString *rest = [line substringFromIndex:7];
+                NSRange sp = [rest rangeOfString:@" "];
+                if (sp.location != NSNotFound) {
+                    int pt = [rest substringToIndex:sp.location].intValue;
+                    if (pt == sec->opusPT) {
+                        strncpy(sec->opusFmtp, [rest substringFromIndex:sp.location + 1].UTF8String,
+                                sizeof(sec->opusFmtp) - 1);
+                    }
                 }
             }
         }
@@ -258,6 +284,9 @@ static int cm_usrsctp_global_refs = 0;
     dispatch_queue_t _decodeQueue;
     dispatch_source_t _statsTimer;
     _Atomic int32_t _pendingDecodeFrames;
+    _Atomic bool    _awaitingRenegotiationFrame;
+    BOOL            _renegotiationNeedsPLI;
+    uint64_t        _lastRenegotiationMs;
 
     CMH264Depacketizer *_h264Depack;
     CMH265Depacketizer *_h265Depack;
@@ -321,9 +350,11 @@ static int cm_usrsctp_global_refs = 0;
     int     _srtpTlsPrfType;
     BOOL    _srtpKeysExported;
 
-    srtp_t _srtpIn;
-    srtp_t _srtpOut;
-    BOOL   _srtpReady;
+    srtp_t  _srtpIn;
+    srtp_t  _srtpOut;
+    uint8_t _srtpInKey[30];
+    int     _srtpInProfile;
+    BOOL    _srtpReady;
 
     struct socket *_sctpSock;
     BOOL _sctpRegistered;
@@ -344,6 +375,7 @@ static int cm_usrsctp_global_refs = 0;
 - (void)onOpusPacket:(const uint8_t *)data len:(size_t)len;
 #if CM_HAS_WEBRTC_DEPS
 - (void)stepDTLSHandshake;
+- (void)resetInboundSRTPForRenegotiation;
 - (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len;
 #endif
 @end
@@ -567,17 +599,21 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
 
 #endif /* CM_HAS_WEBRTC_DEPS */
 
+static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
+
 @implementation CMWebRTCEngine
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _mediaQueue = dispatch_queue_create("com.cinemonitor.webrtc.media", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_mediaQueue, kCMMediaQueueKey, kCMMediaQueueKey, NULL);
         dispatch_queue_attr_t decAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                QOS_CLASS_USER_INTERACTIVE,
                                                                                0);
         _decodeQueue = dispatch_queue_create("com.cinemonitor.webrtc.decode", decAttr);
         atomic_init(&_pendingDecodeFrames, 0);
+        atomic_init(&_awaitingRenegotiationFrame, false);
         _videoDecoder = [[CMVideoDecoder alloc] init];
         __weak typeof(self) weakSelf = self;
         _videoDecoder.corruptFrameHandler = ^{
@@ -866,6 +902,33 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     [self notifyStateChange:CMWebRTCStateDisconnected error:nil];
 }
 
+- (void)runOnMediaQueueSync:(dispatch_block_t)block {
+    if (!block) return;
+    if (dispatch_get_specific(kCMMediaQueueKey) == kCMMediaQueueKey) {
+        block();
+    } else {
+        dispatch_sync(_mediaQueue, block);
+    }
+}
+
+- (void)prepareForPreviewRenegotiation {
+    [self runOnMediaQueueSync:^{
+        uint64_t nowMs = cm_webrtc_now_ms();
+        self->_lastRenegotiationMs = nowMs;
+        self->_remoteVideoSSRC = 0;
+        self->_renegotiationNeedsPLI = YES;
+        atomic_store_explicit(&self->_awaitingRenegotiationFrame, true, memory_order_relaxed);
+        cm_h265_depack_reset_for_renegotiation(self->_h265Depack, nowMs);
+        cm_h264_depack_reset(self->_h264Depack);
+#if CM_HAS_WEBRTC_DEPS
+        [self resetInboundSRTPForRenegotiation];
+#endif
+        dispatch_async(self->_decodeQueue, ^{
+            [self->_videoDecoder reset];
+        });
+    }];
+}
+
 // ============================================================================
 // SDP Offer Handling & Answer Generation
 // ============================================================================
@@ -885,7 +948,7 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     cm_parse_offer_sdp(offerSDP, &parsed, inlineCandidates);
 
     // 1. Handle Blackmagic Camera's initial empty SDP Offer (zero m= sections)
-    if (!parsed.hasApplication && !parsed.hasVideo && !parsed.hasAudio) {
+    if (parsed.sectionCount == 0) {
         return @"v=0\r\n"
                @"o=- 1 0 IN IP4 0.0.0.0\r\n"
                @"s=-\r\n"
@@ -893,35 +956,66 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
                @"a=group:BUNDLE\r\n";
     }
 
-    if (parsed.hasApplication) {
-        _primaryAppMid = [NSString stringWithUTF8String:parsed.appMid];
-    }
-
-    // 2. Negotiate video codec (prefer H.264 if offered, otherwise H.265/HEVC for iPhone 13)
-    int chosenVideoPT = -1;
-    NSString *chosenVideoCodecName = @"H265";
-    if (parsed.hasVideo) {
-        if (parsed.videoH264PT >= 0) {
-            chosenVideoPT = parsed.videoH264PT;
-            chosenVideoCodecName = @"H264";
-            _activeVideoCodec = CMMediaVideoCodecH264;
-            cm_h264_depack_reset(_h264Depack);
-        } else if (parsed.videoH265PT >= 0) {
-            chosenVideoPT = parsed.videoH265PT;
-            chosenVideoCodecName = @"H265";
-            _activeVideoCodec = CMMediaVideoCodecHEVC;
-            cm_h265_depack_reset(_h265Depack);
-            cm_extract_hevc_sprop(parsed.videoH265Fmtp, _h265Depack);
-            [_videoDecoder configureHEVC];
+    // Locate the active application, video, and audio sections (Unified Plan may accumulate
+    // multiple rejected m=video 0 / m=audio 0 sections across 30P -> 60P -> 24P switches).
+    int activeVideoIdx = -1;
+    int activeAudioIdx = -1;
+    for (int i = 0; i < parsed.sectionCount; i++) {
+        CMParsedMediaSection *sec = &parsed.sections[i];
+        BOOL rejected = sec->inactive || (sec->port == 0 && !sec->bundleOnly);
+        if (sec->kind == CMSDPSectionApp && !rejected) {
+            _primaryAppMid = [NSString stringWithUTF8String:sec->mid];
+        } else if (sec->kind == CMSDPSectionVideo && !rejected && (sec->h264PT >= 0 || sec->h265PT >= 0)) {
+            activeVideoIdx = i;
+        } else if (sec->kind == CMSDPSectionAudio && !rejected && sec->opusPT >= 0) {
+            activeAudioIdx = i;
         }
-        _videoPayloadType = chosenVideoPT;
     }
 
-    // 3. Negotiate audio codec (Opus 48kHz stereo with stereo=1;sprop-stereo=1)
-    if (parsed.hasAudio && parsed.audioOpusPT >= 0) {
-        _audioPayloadType = parsed.audioOpusPT;
-        [_audioEngine startWithError:nil];
-    }
+    // 2. Update media pipeline state on _mediaQueue (thread-safe, preserves DataChannel & last Metal frame)
+    [self runOnMediaQueueSync:^{
+        uint64_t nowMs = cm_webrtc_now_ms();
+        BOOL isRenegotiation = self->_dtlsConnected;
+        if (activeVideoIdx >= 0) {
+            CMParsedMediaSection *vsec = &parsed.sections[activeVideoIdx];
+            self->_lastRenegotiationMs = nowMs;
+            self->_remoteVideoSSRC = 0;
+            self->_renegotiationNeedsPLI = YES;
+            atomic_store_explicit(&self->_awaitingRenegotiationFrame, true, memory_order_relaxed);
+            if (vsec->h264PT >= 0) {
+                self->_videoPayloadType = vsec->h264PT;
+                self->_activeVideoCodec = CMMediaVideoCodecH264;
+                cm_h264_depack_reset(self->_h264Depack);
+            } else if (vsec->h265PT >= 0) {
+                self->_videoPayloadType = vsec->h265PT;
+                self->_activeVideoCodec = CMMediaVideoCodecHEVC;
+                cm_h265_depack_reset_for_renegotiation(self->_h265Depack, nowMs);
+                cm_extract_hevc_sprop(vsec->h265Fmtp, self->_h265Depack);
+                dispatch_async(self->_decodeQueue, ^{
+                    [self->_videoDecoder configureHEVC];
+                    [self->_videoDecoder reset];
+                });
+            }
+#if CM_HAS_WEBRTC_DEPS
+            if (isRenegotiation) {
+                [self resetInboundSRTPForRenegotiation];
+            }
+#endif
+        } else if (isRenegotiation) {
+            self->_videoPayloadType = -1;
+            cm_h265_depack_reset_for_renegotiation(self->_h265Depack, nowMs);
+            dispatch_async(self->_decodeQueue, ^{
+                [self->_videoDecoder reset];
+            });
+        }
+
+        if (activeAudioIdx >= 0) {
+            self->_audioPayloadType = parsed.sections[activeAudioIdx].opusPT;
+            [self->_audioEngine startWithError:nil];
+        } else if (isRenegotiation) {
+            self->_audioPayloadType = -1;
+        }
+    }];
 
     BOOL remoteIsActiveOnly = (strcmp(parsed.remoteSetup, "active") == 0);
     if (!_dtlsConnected) {
@@ -930,7 +1024,6 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     NSString *localSetup = _isDTLSClient ? @"active" : @"passive";
 
 #if CM_HAS_WEBRTC_DEPS
-    // Establish ICE + DTLS once; reuse existing BUNDLE transport on secondary WebRtcSdpRequest
     if (!_dtlsConnected && _juice) {
         NSMutableString *remoteIceDesc = [NSMutableString stringWithFormat:
                                           @"a=ice-ufrag:%s\r\na=ice-pwd:%s\r\n",
@@ -945,14 +1038,20 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     }
 #endif
 
-    // 4. Build SDP Answer matching Blackmagic Camera BUNDLE + rtcp-mux expectations
-    // Session version MUST increment on every renegotiation Offer (RFC 3264 / GStreamer webrtcbin).
+    // 4. Build RFC 3264 Unified Plan SDP Answer matching EXACT m= count and order of the Offer!
     _sdpAnswerVersion++;
 
     NSMutableArray<NSString *> *bundleMids = [NSMutableArray array];
-    if (parsed.hasApplication) [bundleMids addObject:[NSString stringWithUTF8String:parsed.appMid]];
-    if (parsed.hasVideo && chosenVideoPT >= 0) [bundleMids addObject:[NSString stringWithUTF8String:parsed.videoMid]];
-    if (parsed.hasAudio && parsed.audioOpusPT >= 0) [bundleMids addObject:[NSString stringWithUTF8String:parsed.audioMid]];
+    for (int i = 0; i < parsed.sectionCount; i++) {
+        CMParsedMediaSection *sec = &parsed.sections[i];
+        BOOL rejected = sec->inactive || (sec->port == 0 && !sec->bundleOnly);
+        if (rejected) continue;
+        if (sec->kind == CMSDPSectionApp ||
+            (sec->kind == CMSDPSectionVideo && (sec->h264PT >= 0 || sec->h265PT >= 0)) ||
+            (sec->kind == CMSDPSectionAudio && sec->opusPT >= 0)) {
+            [bundleMids addObject:[NSString stringWithUTF8String:sec->mid]];
+        }
+    }
 
     NSMutableString *ans = [NSMutableString string];
     [ans appendString:@"v=0\r\n"];
@@ -960,52 +1059,90 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
      (unsigned long long)_sdpSessionId, (unsigned long long)_sdpAnswerVersion];
     [ans appendString:@"s=-\r\n"];
     [ans appendString:@"t=0 0\r\n"];
-    [ans appendFormat:@"a=group:BUNDLE %@\r\n", [bundleMids componentsJoinedByString:@" "]];
+    if (bundleMids.count > 0) {
+        [ans appendFormat:@"a=group:BUNDLE %@\r\n", [bundleMids componentsJoinedByString:@" "]];
+    }
     [ans appendString:@"a=msid-semantic: WMS\r\n"];
 
-    if (parsed.hasApplication) {
-        [ans appendString:@"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"];
-        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
-        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
-        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
-        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
-        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
-        [ans appendFormat:@"a=mid:%s\r\n", parsed.appMid];
-        [ans appendFormat:@"a=sctp-port:%d\r\n", parsed.sctpPort];
-        [ans appendString:@"a=max-message-size:262144\r\n"];
-    }
+    for (int i = 0; i < parsed.sectionCount; i++) {
+        CMParsedMediaSection *sec = &parsed.sections[i];
+        BOOL rejected = sec->inactive || (sec->port == 0 && !sec->bundleOnly);
 
-    if (parsed.hasVideo && chosenVideoPT >= 0) {
-        [ans appendFormat:@"m=video 9 UDP/TLS/RTP/SAVPF %d\r\n", chosenVideoPT];
-        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
-        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
-        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
-        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
-        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
-        [ans appendFormat:@"a=mid:%s\r\n", parsed.videoMid];
-        [ans appendString:@"a=recvonly\r\n"];
-        [ans appendString:@"a=rtcp-mux\r\n"];
-        [ans appendFormat:@"a=rtpmap:%d %@/90000\r\n", chosenVideoPT, chosenVideoCodecName];
-        if ([chosenVideoCodecName isEqualToString:@"H264"] && parsed.videoH264Fmtp[0] != '\0') {
-            [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenVideoPT, parsed.videoH264Fmtp];
-        } else if ([chosenVideoCodecName isEqualToString:@"H265"] && parsed.videoH265Fmtp[0] != '\0') {
-            [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenVideoPT, parsed.videoH265Fmtp];
+        if (sec->kind == CMSDPSectionApp) {
+            if (rejected) {
+                [ans appendFormat:@"m=application 0 %s webrtc-datachannel\r\n",
+                 sec->proto[0] ? sec->proto : "UDP/DTLS/SCTP"];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendString:@"a=inactive\r\n"];
+            } else {
+                [ans appendString:@"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+                [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+                [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+                [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendFormat:@"a=sctp-port:%d\r\n", sec->sctpPort];
+                [ans appendString:@"a=max-message-size:262144\r\n"];
+            }
+        } else if (sec->kind == CMSDPSectionVideo) {
+            int chosenPT = (sec->h264PT >= 0) ? sec->h264PT : ((sec->h265PT >= 0) ? sec->h265PT : (sec->firstPT >= 0 ? sec->firstPT : 96));
+            if (rejected || (sec->h264PT < 0 && sec->h265PT < 0)) {
+                [ans appendFormat:@"m=video 0 %s %d\r\n",
+                 sec->proto[0] ? sec->proto : "UDP/TLS/RTP/SAVPF", chosenPT];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendString:@"a=inactive\r\n"];
+            } else {
+                BOOL useH264 = (sec->h264PT >= 0);
+                [ans appendFormat:@"m=video 9 UDP/TLS/RTP/SAVPF %d\r\n", chosenPT];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+                [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+                [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+                [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendString:@"a=recvonly\r\n"];
+                [ans appendString:@"a=rtcp-mux\r\n"];
+                [ans appendFormat:@"a=rtpmap:%d %@/90000\r\n", chosenPT, useH264 ? @"H264" : @"H265"];
+                if (useH264 && sec->h264Fmtp[0] != '\0') {
+                    [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenPT, sec->h264Fmtp];
+                } else if (!useH264 && sec->h265Fmtp[0] != '\0') {
+                    [ans appendFormat:@"a=fmtp:%d %s\r\n", chosenPT, sec->h265Fmtp];
+                }
+                [ans appendFormat:@"a=rtcp-fb:%d nack pli\r\n", chosenPT];
+            }
+        } else if (sec->kind == CMSDPSectionAudio) {
+            int chosenPT = (sec->opusPT >= 0) ? sec->opusPT : (sec->firstPT >= 0 ? sec->firstPT : 96);
+            if (rejected || sec->opusPT < 0) {
+                [ans appendFormat:@"m=audio 0 %s %d\r\n",
+                 sec->proto[0] ? sec->proto : "UDP/TLS/RTP/SAVPF", chosenPT];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendString:@"a=inactive\r\n"];
+            } else {
+                [ans appendFormat:@"m=audio 9 UDP/TLS/RTP/SAVPF %d\r\n", chosenPT];
+                [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+                [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
+                [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
+                [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
+                [ans appendFormat:@"a=setup:%@\r\n", localSetup];
+                [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+                [ans appendString:@"a=recvonly\r\n"];
+                [ans appendString:@"a=rtcp-mux\r\n"];
+                [ans appendFormat:@"a=rtpmap:%d opus/48000/2\r\n", chosenPT];
+                [ans appendFormat:@"a=fmtp:%d minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n", chosenPT];
+            }
+        } else {
+            [ans appendFormat:@"m=%s 0 %s %d\r\n",
+             sec->mediaName[0] ? sec->mediaName : "application",
+             sec->proto[0] ? sec->proto : "UDP/TLS/RTP/SAVPF",
+             sec->firstPT >= 0 ? sec->firstPT : 0];
+            [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
+            [ans appendFormat:@"a=mid:%s\r\n", sec->mid];
+            [ans appendString:@"a=inactive\r\n"];
         }
-        [ans appendFormat:@"a=rtcp-fb:%d nack pli\r\n", chosenVideoPT];
-    }
-
-    if (parsed.hasAudio && parsed.audioOpusPT >= 0) {
-        [ans appendFormat:@"m=audio 9 UDP/TLS/RTP/SAVPF %d\r\n", parsed.audioOpusPT];
-        [ans appendString:@"c=IN IP4 0.0.0.0\r\n"];
-        [ans appendFormat:@"a=ice-ufrag:%@\r\n", _localIceUfrag];
-        [ans appendFormat:@"a=ice-pwd:%@\r\n", _localIcePwd];
-        [ans appendFormat:@"a=fingerprint:sha-256 %@\r\n", _localFingerprint];
-        [ans appendFormat:@"a=setup:%@\r\n", localSetup];
-        [ans appendFormat:@"a=mid:%s\r\n", parsed.audioMid];
-        [ans appendString:@"a=recvonly\r\n"];
-        [ans appendString:@"a=rtcp-mux\r\n"];
-        [ans appendFormat:@"a=rtpmap:%d opus/48000/2\r\n", parsed.audioOpusPT];
-        [ans appendFormat:@"a=fmtp:%d minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n", parsed.audioOpusPT];
     }
 
     if (_dbgLogPath) {
@@ -1052,11 +1189,10 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     if (_hevcDumpFile && annexb && len > 0) {
         fwrite(annexb, 1, len, _hevcDumpFile);
     }
-    // Live-first backpressure: if decode queue has >=2 frames queued, drop non-keyframe
-    // AND immediately force waiting for the next clean IRAP + send PLI so we NEVER
-    // decode orphaned P-frames against a broken reference chain!
+    // Live-first backpressure: threshold >=4 frames (~66ms @ 60fps, ~133ms @ 30fps) avoids
+    // false PLI triggers during 60fps bursts on A10X while still preventing latency buildup.
     int32_t pending = atomic_load_explicit(&_pendingDecodeFrames, memory_order_relaxed);
-    if (pending >= 2 && !isKeyframe) {
+    if (pending >= 4 && !isKeyframe) {
         _auDroppedBackpressure++;
         cm_h265_depack_force_wait_irap(_h265Depack, cm_webrtc_now_ms());
         [_videoDecoder markNeedsKeyframe];
@@ -1075,6 +1211,14 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
         if (ok) {
             self->_framesInWindow++;
             self->_dbgHevcDecOk++;
+            bool expected = true;
+            if (atomic_compare_exchange_strong_explicit(&self->_awaitingRenegotiationFrame, &expected, false,
+                                                        memory_order_acq_rel, memory_order_relaxed)) {
+                void (^recHandler)(uint32_t, uint32_t) = self.previewStreamRecoveredHandler;
+                if (recHandler) {
+                    recHandler(self->_videoDecoder.videoWidth, self->_videoDecoder.videoHeight);
+                }
+            }
         }
     });
 }
@@ -1382,6 +1526,8 @@ fail:
     }
     inPol.ssrc.type = ssrc_any_inbound;
     inPol.key       = _isDTLSClient ? serverKey : clientKey;
+    memcpy(_srtpInKey, inPol.key, 30);
+    _srtpInProfile  = (int)srtpInfo.chosen_dtls_srtp_profile;
 
     outPol.ssrc.type = ssrc_any_outbound;
     outPol.key       = _isDTLSClient ? clientKey : serverKey;
@@ -1389,6 +1535,29 @@ fail:
     if (srtp_create(&_srtpIn, &inPol) == srtp_err_status_ok &&
         srtp_create(&_srtpOut, &outPol) == srtp_err_status_ok) {
         _srtpReady = YES;
+    }
+}
+
+- (void)resetInboundSRTPForRenegotiation {
+    if (!_srtpReady) return;
+    srtp_policy_t inPol;
+    memset(&inPol, 0, sizeof(inPol));
+    if (_srtpInProfile == MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32) {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_32(&inPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtcp);
+    } else {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&inPol.rtcp);
+    }
+    inPol.ssrc.type = ssrc_any_inbound;
+    inPol.key       = _srtpInKey;
+
+    srtp_t freshIn = NULL;
+    if (srtp_create(&freshIn, &inPol) == srtp_err_status_ok && freshIn) {
+        if (_srtpIn) {
+            srtp_dealloc(_srtpIn);
+        }
+        _srtpIn = freshIn;
     }
 }
 
@@ -1461,6 +1630,15 @@ fail:
         }
 
         srtp_err_status_t srtpErr = srtp_unprotect(_srtpIn, mutableBuf, &pktLen);
+        if (srtpErr == srtp_err_status_replay_old &&
+            _lastRenegotiationMs > 0 &&
+            (cm_webrtc_now_ms() <= _lastRenegotiationMs + 3000)) {
+            // Auto-recover if remote restarted RTP seq on the same SSRC after renegotiation
+            [self resetInboundSRTPForRenegotiation];
+            memcpy(mutableBuf, data, len);
+            pktLen = (int)len;
+            srtpErr = srtp_unprotect(_srtpIn, mutableBuf, &pktLen);
+        }
         if (srtpErr != srtp_err_status_ok || pktLen < 12) {
             _dbgSrtpFail++;
             _dbgLastSrtpErr = (int)srtpErr;
@@ -1476,7 +1654,12 @@ fail:
 
         if (hdr.payload_type == _videoPayloadType) {
             _dbgVideoRtpRx++;
+            BOOL ssrcChanged = (_remoteVideoSSRC != 0 && _remoteVideoSSRC != hdr.ssrc);
             _remoteVideoSSRC = hdr.ssrc;
+            if (_renegotiationNeedsPLI || ssrcChanged) {
+                _renegotiationNeedsPLI = NO;
+                [self onRequestPLIForSSRC:hdr.ssrc];
+            }
             _videoBytesInWindow += (uint64_t)pktLen;
             if (_activeVideoCodec == CMMediaVideoCodecHEVC) {
                 cm_h265_depack_push_rtp(_h265Depack, mutableBuf, (size_t)pktLen, cm_webrtc_now_ms());

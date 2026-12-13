@@ -8,8 +8,18 @@
 
 #import <Foundation/Foundation.h>
 #import "CMProtobufCodec.h"
+#import "CMProtocolBridge.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+@interface CMShootingFrameRateOption : NSObject
+@property (nonatomic, assign, readonly) uint32_t num;
+@property (nonatomic, assign, readonly) uint32_t den;
+@property (nonatomic, assign, readonly) double value;
+@property (nonatomic, copy, readonly) NSString *displayLabel;
+- (instancetype)initWithNum:(uint32_t)num den:(uint32_t)den NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+@end
 
 typedef NS_ENUM(NSInteger, CMCameraLensKind) {
     CMCameraLensKindUnknown = 0,
@@ -82,6 +92,9 @@ typedef CMCameraLens CMLensInfo;
 @property (nonatomic, assign) uint32_t fpsMinNum;
 @property (nonatomic, assign) uint32_t fpsMaxNum;
 @property (nonatomic, assign, readonly) double frameRate;
+/// Discrete valid shooting frame rates (decoupled from monitor preview FPS).
+@property (nonatomic, copy, readonly) NSArray<CMShootingFrameRateOption *> *availableShootingFrameRates;
+@property (nonatomic, copy, readonly) NSString *formattedShootingFrameRate;
 
 // Exposure & Color
 @property (nonatomic, assign) BOOL isoAuto;
@@ -90,11 +103,18 @@ typedef CMCameraLens CMLensInfo;
 @property (nonatomic, assign) uint32_t isoMax;
 
 @property (nonatomic, assign) BOOL shutterAuto;
+@property (nonatomic, assign) CMShutterDisplayMode shutterDisplayMode;
 @property (nonatomic, assign) BOOL shutterIsAngle;
 @property (nonatomic, assign) uint32_t shutterSpeedDen; // 1/den
-@property (nonatomic, assign) float shutterAngle;       // degrees
+@property (nonatomic, assign) float shutterAngle;       // degrees (derived or direct)
 @property (nonatomic, assign) uint32_t shutterMinDen;
 @property (nonatomic, assign) uint32_t shutterMaxDen;
+@property (nonatomic, copy, readonly) NSArray<NSNumber *> *availableShutterSpeedDens;
+@property (nonatomic, copy, readonly) NSArray<NSNumber *> *availableShutterAngles;
+
+/// Exact shutter conversions using actual camera shooting FPS (never monitor FPS).
+- (uint32_t)shutterSpeedDenominatorForAngle:(float)angleDegrees;
+- (float)shutterAngleForSpeedDenominator:(uint32_t)den;
 
 @property (nonatomic, assign) BOOL whiteBalanceAuto;
 @property (nonatomic, assign) uint32_t whiteBalanceKelvin;

@@ -87,7 +87,8 @@ typedef NS_ENUM(NSInteger, CMZoomMachineState) {
 
 - (void)handleCameraPropertyUpdated:(cm_pb_property_id_t)propId;
 - (void)handleActiveCamWriteCompletedSuccess:(BOOL)success;
-- (void)handleZoomWriteCompletedSuccess:(BOOL)success;
+/// Returns YES if a transient post-switch zoom error was silently retried (caller should suppress error toast).
+- (BOOL)handleZoomWriteCompletedSuccess:(BOOL)success;
 - (void)resetForDisconnect;
 
 @end

@@ -51,6 +51,12 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
 @property (nonatomic, strong, readwrite) CMCameraState *cameraState;
 @property (nonatomic, strong, readwrite) CMZoomController *zoomController;
 @property (nonatomic, assign, readwrite) CMSessionState sessionState;
+@property (nonatomic, assign, readwrite) BOOL isSwitchingPreviewProfile;
+@property (nonatomic, assign) CMPreviewProfile previousPreviewProfile;
+@property (nonatomic, assign) CMPreviewProfile pendingPreviewProfile;
+@property (nonatomic, assign) uint64_t previewSwitchSeq;
+@property (nonatomic, assign) BOOL previewSwitchIsRollback;
+@property (nonatomic, assign) BOOL awaitingStopPreviewResponse;
 
 @property (nonatomic, copy, nullable) NSString *targetHost;
 @property (nonatomic, assign) uint16_t targetPort;
@@ -162,6 +168,8 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     self.helloCompleted = NO;
     self.wsAuthorized = NO;
     self.recCommandInFlight = NO;
+    self.isSwitchingPreviewProfile = NO;
+    self.previewSwitchSeq++;
     self.ws = nil;
     [self.zoomController resetForDisconnect];
 
@@ -494,13 +502,18 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
             }
             BOOL ok = (m->status_code == 0 || m->status_code == 1);
 
+            BOOL zoomSilentlyRetried = NO;
             if (pid == CM_PB_PROP_ACTIVE_CAM) {
                 [self.zoomController handleActiveCamWriteCompletedSuccess:ok];
             } else if (pid == CM_PB_PROP_CAM_ZOOM) {
-                [self.zoomController handleZoomWriteCompletedSuccess:ok];
+                zoomSilentlyRetried = [self.zoomController handleZoomWriteCompletedSuccess:ok];
             }
 
             if (!ok) {
+                if (zoomSilentlyRetried) {
+                    // Transient post-switch zoom error is being silently retried; do not flash UI error toast.
+                    break;
+                }
                 // Write rejected/failed on camera -> always roll back via ReadPropertyRequest and report reason.
                 if (m->has_property) {
                     [self.cameraState applyDecodedProperty:&m->property];
@@ -520,6 +533,26 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
                 if (!(self.zoomController.isInteracting && pid == CM_PB_PROP_CAM_ZOOM)) {
                     [self sendReadProperty:pid];
                 }
+            }
+            break;
+        }
+
+        case CM_PB_SUB_START_PREVIEW_RESPONSE: {
+            // status_code == 2 (START_PREVIEW_STATUS_FAILED) during a preview profile switch -> auto-rollback.
+            if (m->status_code != 0 && m->status_code != 1 && self.isSwitchingPreviewProfile) {
+                [self handlePreviewSwitchFailureReason:@"相机拒绝该监看帧率，已恢复上一档位"];
+            }
+            break;
+        }
+
+        case CM_PB_SUB_STOP_PREVIEW_RESPONSE: {
+            if (self.isSwitchingPreviewProfile && self.awaitingStopPreviewResponse) {
+                self.awaitingStopPreviewResponse = NO;
+                uint64_t gen = self.sessionGen;
+                uint64_t swSeq = self.previewSwitchSeq;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), self.stateQueue, ^{
+                    [self sendStartPreviewForSwitchGen:gen seq:swSeq];
+                });
             }
             break;
         }
@@ -645,28 +678,106 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
 - (void)applyPreviewProfile:(CMPreviewProfile)profile {
     dispatch_async(self.stateQueue, ^{
-        self.previewProfile = profile;
-        if (!self.dcOpen) return;
+        if (!self.dcOpen) {
+            self.previewProfile = profile;
+            return;
+        }
         BOOL wasPreviewing = (self.sessionState == CMSessionStatePreviewing);
-        uint64_t gen = self.sessionGen;
-        if (wasPreviewing) {
-            cm_pb_buf_t stopBuf;
-            cm_pb_buf_init(&stopBuf);
-            if (cm_pb_encode_stop_preview(&stopBuf, ++self.nextMsgId)) {
-                [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:stopBuf.data length:stopBuf.len]];
-            }
-            cm_pb_buf_free(&stopBuf);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), self.stateQueue, ^{
-                if (self.sessionGen != gen || !self.dcOpen) return;
-                uint32_t num = [self resolvedPreviewFPSForExplicitFPS:0];
-                cm_pb_buf_t startBuf;
-                cm_pb_buf_init(&startBuf);
-                if (cm_pb_encode_start_preview(&startBuf, ++self.nextMsgId,
-                                               [self preferredVideoCodecForIOS10], num, 1, 2)) {
-                    [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:startBuf.data length:startBuf.len]];
-                }
-                cm_pb_buf_free(&startBuf);
-            });
+        if (!wasPreviewing) {
+            self.previewProfile = profile;
+            return;
+        }
+        if (self.isSwitchingPreviewProfile && self.pendingPreviewProfile == profile) {
+            return;
+        }
+
+        if (!self.isSwitchingPreviewProfile) {
+            self.previousPreviewProfile = self.previewProfile;
+        }
+        self.pendingPreviewProfile = profile;
+        self.previewProfile = profile;
+        self.isSwitchingPreviewProfile = YES;
+        self.previewSwitchIsRollback = NO;
+        [self notifyBeginSwitchingPreviewProfile:profile];
+        [self executePreviewRenegotiationForProfile:profile isRollback:NO];
+    });
+}
+
+- (void)sendStartPreviewForSwitchGen:(uint64_t)gen seq:(uint64_t)swSeq {
+    if (self.sessionGen != gen || self.previewSwitchSeq != swSeq || !self.dcOpen) return;
+    self.awaitingStopPreviewResponse = NO;
+    uint32_t num = [self resolvedPreviewFPSForExplicitFPS:0];
+    cm_pb_buf_t startBuf;
+    cm_pb_buf_init(&startBuf);
+    if (cm_pb_encode_start_preview(&startBuf, ++self.nextMsgId,
+                                   [self preferredVideoCodecForIOS10], num, 1, 2)) {
+        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:startBuf.data length:startBuf.len]];
+    }
+    cm_pb_buf_free(&startBuf);
+}
+
+- (void)executePreviewRenegotiationForProfile:(CMPreviewProfile)profile isRollback:(BOOL)isRollback {
+    uint64_t gen = self.sessionGen;
+    uint64_t swSeq = ++self.previewSwitchSeq;
+    self.awaitingStopPreviewResponse = YES;
+
+    // Notify Media layer to prepare depacketizer/decoder reset while keeping last frame on screen.
+    if ([self.webrtcTransport respondsToSelector:@selector(prepareForPreviewRenegotiation)]) {
+        [self.webrtcTransport prepareForPreviewRenegotiation];
+    }
+
+    cm_pb_buf_t stopBuf;
+    cm_pb_buf_init(&stopBuf);
+    if (cm_pb_encode_stop_preview(&stopBuf, ++self.nextMsgId)) {
+        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:stopBuf.data length:stopBuf.len]];
+    }
+    cm_pb_buf_free(&stopBuf);
+
+    // Wait for StopPreviewResponse (handled above) with 450ms fallback if phone omits response.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)), self.stateQueue, ^{
+        if (self.awaitingStopPreviewResponse) {
+            [self sendStartPreviewForSwitchGen:gen seq:swSeq];
+        }
+    });
+
+    // 4.5s recovery watchdog: if no new frame decodes, auto-rollback to previousPreviewProfile.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), self.stateQueue, ^{
+        if (self.sessionGen != gen || self.previewSwitchSeq != swSeq || !self.isSwitchingPreviewProfile) return;
+        if (!isRollback) {
+            [self handlePreviewSwitchFailureReason:@"切换监看帧率超时，已自动回退至上一档位"];
+        } else {
+            self.isSwitchingPreviewProfile = NO;
+            [self notifyCompleteSwitchingPreviewProfile:self.previewProfile
+                                                success:NO
+                                                 reason:@"监看流恢复超时，请检查网络连接"];
+        }
+    });
+}
+
+- (void)handlePreviewSwitchFailureReason:(NSString *)reason {
+    if (!self.isSwitchingPreviewProfile) return;
+    if (self.previewSwitchIsRollback) {
+        self.isSwitchingPreviewProfile = NO;
+        [self notifyCompleteSwitchingPreviewProfile:self.previewProfile success:NO reason:reason];
+        return;
+    }
+    self.previewSwitchIsRollback = YES;
+    CMPreviewProfile fallback = self.previousPreviewProfile;
+    self.previewProfile = fallback;
+    self.pendingPreviewProfile = fallback;
+    [self notifyCompleteSwitchingPreviewProfile:fallback success:NO reason:reason];
+    [self executePreviewRenegotiationForProfile:fallback isRollback:YES];
+}
+
+- (void)notifyPreviewStreamRecovered {
+    dispatch_async(self.stateQueue, ^{
+        if (!self.isSwitchingPreviewProfile) return;
+        self.isSwitchingPreviewProfile = NO;
+        self.previewSwitchSeq++;
+        BOOL wasRollback = self.previewSwitchIsRollback;
+        self.previewSwitchIsRollback = NO;
+        if (!wasRollback) {
+            [self notifyCompleteSwitchingPreviewProfile:self.previewProfile success:YES reason:nil];
         }
     });
 }
@@ -807,6 +918,13 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     }];
 }
 
+- (void)setShutterDisplayMode:(CMShutterDisplayMode)mode {
+    dispatch_async(self.stateQueue, ^{
+        self.cameraState.shutterDisplayMode = mode;
+        [self notifyPropertyUpdate:CM_PB_PROP_CAM_SHUTTER];
+    });
+}
+
 - (void)setShutterSpeedDenominator:(uint32_t)den isAuto:(BOOL)isAuto {
     [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_SHUTTER encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
         return cm_pb_encode_write_shutter_speed(buf, msgId, isAuto, den);
@@ -814,8 +932,15 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 }
 
 - (void)setShutterAngle:(float)angleDegrees isAuto:(BOOL)isAuto {
+    // Convert angle to exact equivalent shutter speed using actual camera shooting FPS
+    // (Blackmagic Camera iOS always accepts shutter_speed 1/den cleanly across all modes).
+    if (isAuto) {
+        [self setShutterSpeedDenominator:0 isAuto:YES];
+        return;
+    }
+    uint32_t equivDen = [self.cameraState shutterSpeedDenominatorForAngle:angleDegrees];
     [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_SHUTTER encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
-        return cm_pb_encode_write_shutter_angle(buf, msgId, isAuto, angleDegrees);
+        return cm_pb_encode_write_shutter_speed(buf, msgId, NO, equivDen);
     }];
 }
 
@@ -993,6 +1118,18 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 }
 
 - (void)setFrameRateNum:(uint32_t)num den:(uint32_t)den {
+    if (self.cameraState.isRecording) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id<CMRemoteControllerDelegate> del = self.delegate;
+            if ([del respondsToSelector:@selector(remoteController:didFailWriteProperty:statusCode:reason:)]) {
+                [del remoteController:self
+                 didFailWriteProperty:CM_PB_PROP_CAM_FRAMERATE
+                           statusCode:3
+                               reason:@"录制过程中无法修改拍摄帧率"];
+            }
+        });
+        return;
+    }
     [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_FRAMERATE encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
         return cm_pb_encode_write_framerate(buf, msgId, num, den);
     }];
@@ -1065,6 +1202,30 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     if ([delegate respondsToSelector:@selector(remoteController:didFailRecordingCommand:statusCode:reason:)]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate remoteController:self didFailRecordingCommand:isStart statusCode:statusCode reason:reason];
+        });
+    }
+}
+
+- (void)notifyBeginSwitchingPreviewProfile:(CMPreviewProfile)targetProfile {
+    id<CMRemoteControllerDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(remoteController:didBeginSwitchingPreviewProfile:)]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [delegate remoteController:self didBeginSwitchingPreviewProfile:targetProfile];
+        });
+    }
+}
+
+- (void)notifyCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
+                                      success:(BOOL)success
+                                       reason:(nullable NSString *)reason {
+    id<CMRemoteControllerDelegate> delegate = self.delegate;
+    NSString *copyReason = [reason copy];
+    if ([delegate respondsToSelector:@selector(remoteController:didCompleteSwitchingPreviewProfile:success:reason:)]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [delegate remoteController:self
+    didCompleteSwitchingPreviewProfile:effectiveProfile
+                               success:success
+                                reason:copyReason];
         });
     }
 }

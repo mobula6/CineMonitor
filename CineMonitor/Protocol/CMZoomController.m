@@ -6,10 +6,11 @@
 #import "CMZoomController.h"
 #import <QuartzCore/QuartzCore.h>
 
-static const NSTimeInterval kZoomThrottleIntervalSec = 0.075; // ~13Hz max wire rate
-static const NSTimeInterval kLensSettleDelaySec      = 0.280; // Hardware AVCaptureDevice reconfigure settle while HEVC streams
-static const NSTimeInterval kLensSwitchTimeoutSec    = 0.700; // Safety watchdog if response drops
-static const NSTimeInterval kPostReleaseCalibrateSec = 0.300; // Lightweight readback after drag ends
+static const NSTimeInterval kZoomThrottleIntervalSec = 0.036; // ~28Hz smooth continuous camera zoom
+static const NSTimeInterval kLensSettleDelaySec      = 0.160; // Fast hardware AVCaptureDevice settle after ACTIVE_CAM ACK
+static const NSTimeInterval kLensRetryDelaySec       = 0.120; // Silent retry delay if first post-switch zoom hits transient code=2
+static const NSTimeInterval kLensSwitchTimeoutSec    = 0.650; // Safety watchdog if response drops
+static const NSTimeInterval kPostReleaseCalibrateSec = 0.280; // Lightweight readback after drag ends
 static const float kDownwardSwitchHysteresis         = 0.03f; // e.g. 1.0x -> <0.97x switches down to UltraWide
 
 @interface CMZoomController ()
@@ -27,6 +28,9 @@ static const float kDownwardSwitchHysteresis         = 0.03f; // e.g. 1.0x -> <0
 @property (nonatomic, assign) float pendingTargetGlobalZoom;
 
 @property (nonatomic, assign) NSTimeInterval lastZoomSentMonotonic;
+@property (nonatomic, assign) NSTimeInterval lastLensSwitchFinishedMonotonic;
+@property (nonatomic, assign) float lastZoomSentValue;
+@property (nonatomic, assign) int postSwitchRetryCount;
 @property (nonatomic, assign) uint64_t switchSeq;
 @property (nonatomic, assign) uint64_t throttleSeq;
 @property (nonatomic, assign) uint64_t calibrateSeq;
@@ -333,6 +337,8 @@ static const float kDownwardSwitchHysteresis         = 0.03f; // e.g. 1.0x -> <0
     if (self.switchSeq != seq || self.machineState != CMZoomMachineStateSwitchingLens) return;
     self.machineState = CMZoomMachineStateIdle;
     self.switchingToCameraId = nil;
+    self.lastLensSwitchFinishedMonotonic = CACurrentMediaTime();
+    self.postSwitchRetryCount = 0;
     if (self.hasPendingTargetZoom) {
         // Switching physical lens on iPhone 13 automatically places the camera at that lens's
         // optical base (0.50x for Lens13mm, 1.00x for Lens24mm). Skip sending a redundant
@@ -392,6 +398,7 @@ static const float kDownwardSwitchHysteresis         = 0.03f; // e.g. 1.0x -> <0
     self.hasPendingTargetZoom = NO;
     self.machineState = CMZoomMachineStateSendingZoom;
     self.lastZoomSentMonotonic = now;
+    self.lastZoomSentValue = safeZoom;
     [self.transport zoomController:self sendZoomFactor:safeZoom];
 }
 
@@ -457,13 +464,34 @@ static const float kDownwardSwitchHysteresis         = 0.03f; // e.g. 1.0x -> <0
     });
 }
 
-- (void)handleZoomWriteCompletedSuccess:(BOOL)success {
+- (BOOL)handleZoomWriteCompletedSuccess:(BOOL)success {
     if (self.machineState == CMZoomMachineStateSendingZoom) {
         self.machineState = CMZoomMachineStateIdle;
     }
+    if (!success) {
+        NSTimeInterval sinceSwitch = CACurrentMediaTime() - self.lastLensSwitchFinishedMonotonic;
+        if (sinceSwitch < 0.65 && self.postSwitchRetryCount < 1) {
+            // Transient hardware settle rejection right after physical lens switch: silently retry once.
+            self.postSwitchRetryCount++;
+            if (!self.hasPendingTargetZoom) {
+                self.pendingTargetGlobalZoom = self.lastZoomSentValue;
+                self.hasPendingTargetZoom = YES;
+            }
+            uint64_t seq = ++self.throttleSeq;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLensRetryDelaySec * NSEC_PER_SEC)), self.stateQueue, ^{
+                if (self.throttleSeq == seq && self.hasPendingTargetZoom) {
+                    [self driveStateMachineImmediate:YES];
+                }
+            });
+            return YES;
+        }
+        return NO;
+    }
+    self.postSwitchRetryCount = 0;
     if (self.hasPendingTargetZoom) {
         [self driveStateMachineImmediate:NO];
     }
+    return NO;
 }
 
 - (void)resetForDisconnect {

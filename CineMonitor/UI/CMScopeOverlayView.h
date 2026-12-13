@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Feed 256x128 luma waveform density grid (row 0 = 0 IRE, row 127 = 100 IRE).
 - (void)updateWaveformGrid:(const uint32_t *)grid;
 
+/// Show or hide the gentle "Switching Preview FPS..." banner (distinct from reconnect frozen banner).
+- (void)setSwitchingPreviewFPS:(BOOL)switching;
+
 - (void)reloadLocalizedStrings;
 
 @end

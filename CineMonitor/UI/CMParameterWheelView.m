@@ -64,6 +64,10 @@
 @property (nonatomic, strong) UILabel *zoomCenterLensBadge;
 @property (nonatomic, strong) CMZoomRulerView *zoomRulerView;
 
+// Dedicated Dual-Mode Shutter switcher & Discrete FPS status note
+@property (nonatomic, strong) UISegmentedControl *shutterModeSegment;
+@property (nonatomic, strong) UILabel *discreteHintLabel;
+
 @property (nonatomic, strong) UIButton *doneButton;
 @property (nonatomic, strong) UIView *bottomDivider;
 
@@ -72,6 +76,19 @@
 @property (nonatomic, copy) NSArray<CMCameraLens *> *dynamicLenses;
 @property (nonatomic, copy, nullable) NSString *activeLensCameraId;
 @property (nonatomic, assign) BOOL lensPickerMode;
+@property (nonatomic, assign) BOOL discreteFPSMode;
+@property (nonatomic, assign) BOOL dualShutterMode;
+@property (nonatomic, assign) BOOL fpsRecordingLocked;
+@property (nonatomic, copy) NSArray<CMShootingFrameRateOption *> *fpsOptions;
+@property (nonatomic, assign) uint32_t activeFPSNum;
+@property (nonatomic, assign) uint32_t activeFPSDen;
+
+@property (nonatomic, assign) CMShutterDisplayMode shutterMode;
+@property (nonatomic, assign) uint32_t currentShutterSpeedDen;
+@property (nonatomic, assign) float currentShutterAngle;
+@property (nonatomic, copy) NSArray<NSNumber *> *shutterSpeedOptions;
+@property (nonatomic, copy) NSArray<NSNumber *> *shutterAngleOptions;
+
 @property (nonatomic, assign) BOOL isLensLocked;
 @property (nonatomic, assign) BOOL hasAutoChip;
 
@@ -180,6 +197,21 @@ static const CGFloat kCMTickSpacing = 12.0;
     };
     [self addSubview:_zoomRulerView];
 
+    // Dual-Mode Shutter Switcher (Angle vs Speed)
+    _shutterModeSegment = [[UISegmentedControl alloc] initWithItems:@[CML(@"shutter.mode_angle"), CML(@"shutter.mode_speed")]];
+    _shutterModeSegment.tintColor = [CMTheme paramAmberColor];
+    _shutterModeSegment.hidden = YES;
+    [_shutterModeSegment addTarget:self action:@selector(handleShutterModeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    [self addSubview:_shutterModeSegment];
+
+    // Discrete FPS locked-during-recording hint
+    _discreteHintLabel = [[UILabel alloc] init];
+    _discreteHintLabel.font = [CMTheme telemetryFont];
+    _discreteHintLabel.textColor = [CMTheme warnOrangeColor];
+    _discreteHintLabel.textAlignment = NSTextAlignmentCenter;
+    _discreteHintLabel.hidden = YES;
+    [self addSubview:_discreteHintLabel];
+
     _doneButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _doneButton.backgroundColor = [CMTheme surfaceHighlightColor];
     _doneButton.layer.cornerRadius = 3.0;
@@ -204,21 +236,27 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (void)applyModeVisibility {
     BOOL lens = _lensPickerMode;
+    BOOL discreteOnly = _discreteFPSMode || _dualShutterMode;
     _titleLabel.hidden = lens;
     _liveValueLabel.hidden = lens;
     _autoButton.hidden = lens || !_supportsAuto;
-    _rulerScrollView.hidden = lens;
-    _centerNeedle.hidden = lens;
+    _rulerScrollView.hidden = lens || discreteOnly;
+    _centerNeedle.hidden = lens || discreteOnly;
 
     _zoomCenterReadoutLabel.hidden = !lens;
     _zoomCenterLensBadge.hidden = !lens;
     _zoomRulerView.hidden = !lens;
+
+    _shutterModeSegment.hidden = !_dualShutterMode;
+    _discreteHintLabel.hidden = !(_discreteFPSMode && _fpsRecordingLocked);
 }
 
 - (void)configureForSlot:(CMTopParamSlot)slot currentValue:(double)currentValue isAuto:(BOOL)isAuto {
     _activeSlot = slot;
     _isAuto = isAuto;
     _lensPickerMode = NO;
+    _discreteFPSMode = NO;
+    _dualShutterMode = NO;
     _dynamicLenses = @[];
     _hasAutoChip = NO;
 
@@ -276,6 +314,101 @@ static const CGFloat kCMTickSpacing = 12.0;
     [self scrollRulerToValue:_currentValue animated:NO];
 }
 
+- (void)configureForDiscreteFPSWithOptions:(NSArray<CMShootingFrameRateOption *> *)options
+                                currentNum:(uint32_t)curNum
+                                currentDen:(uint32_t)curDen
+                               isRecording:(BOOL)isRecording {
+    _activeSlot = CMTopParamSlotFPS;
+    _lensPickerMode = NO;
+    _discreteFPSMode = YES;
+    _dualShutterMode = NO;
+    _supportsAuto = NO;
+    _isAuto = NO;
+    _fpsRecordingLocked = isRecording;
+    _activeFPSNum = curNum;
+    _activeFPSDen = (curDen > 0) ? curDen : 1;
+    _fpsOptions = [options copy] ?: @[];
+
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *vals = [NSMutableArray array];
+    for (CMShootingFrameRateOption *opt in _fpsOptions) {
+        [titles addObject:opt.displayLabel];
+        [vals addObject:@(opt.value)];
+    }
+    _presetTitles = titles;
+    _presetValues = vals;
+
+    double curFPS = (curDen > 0) ? ((double)curNum / (double)curDen) : (double)curNum;
+    _currentValue = curFPS;
+
+    _titleLabel.attributedText = [CMTheme microLabelString:CML(@"wheel.title.record_fps") color:[CMTheme textSecondaryColor]];
+    _discreteHintLabel.text = CML(@"wheel.fps_locked_recording");
+    [self applyModeVisibility];
+    [self rebuildPresetButtons];
+    for (UIButton *b in _presetButtons) {
+        b.enabled = !isRecording;
+        b.alpha = isRecording ? 0.45 : 1.0;
+    }
+    [self updateLiveValueText];
+    [self setNeedsLayout];
+}
+
+- (void)configureForShutterWithMode:(CMShutterDisplayMode)mode
+                           speedDen:(uint32_t)speedDen
+                              angle:(float)angle
+                             isAuto:(BOOL)isAuto
+                 availableSpeedDens:(NSArray<NSNumber *> *)speedDens
+                    availableAngles:(NSArray<NSNumber *> *)angles {
+    _activeSlot = CMTopParamSlotShutter;
+    _lensPickerMode = NO;
+    _discreteFPSMode = NO;
+    _dualShutterMode = YES;
+    _supportsAuto = YES;
+    _isAuto = isAuto;
+    _shutterMode = mode;
+    _currentShutterSpeedDen = (speedDen > 0) ? speedDen : 48;
+    _currentShutterAngle = (angle > 0.1f) ? angle : 180.0f;
+    _shutterSpeedOptions = speedDens.count ? [speedDens copy] : @[@24, @30, @48, @50, @60, @100, @120, @250, @500];
+    _shutterAngleOptions = angles.count ? [angles copy] : @[@45.0, @90.0, @144.0, @172.8, @180.0, @270.0, @360.0];
+
+    _shutterModeSegment.selectedSegmentIndex = (mode == CMShutterDisplayModeSpeed) ? 1 : 0;
+    [self rebuildShutterPresetList];
+    [self applyModeVisibility];
+    [self updateAutoButtonStyle];
+    [self setNeedsLayout];
+}
+
+- (void)rebuildShutterPresetList {
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *vals = [NSMutableArray array];
+    if (_shutterMode == CMShutterDisplayModeSpeed) {
+        _titleLabel.attributedText = [CMTheme microLabelString:CML(@"shutter.mode_speed") color:[CMTheme textSecondaryColor]];
+        NSUInteger maxCount = MIN((NSUInteger)9, _shutterSpeedOptions.count);
+        for (NSUInteger i = 0; i < maxCount; i++) {
+            uint32_t d = _shutterSpeedOptions[i].unsignedIntValue;
+            [titles addObject:[NSString stringWithFormat:@"1/%u", d]];
+            [vals addObject:@(d)];
+        }
+        _currentValue = (double)_currentShutterSpeedDen;
+    } else {
+        _titleLabel.attributedText = [CMTheme microLabelString:CML(@"shutter.mode_angle") color:[CMTheme textSecondaryColor]];
+        NSUInteger maxCount = MIN((NSUInteger)8, _shutterAngleOptions.count);
+        for (NSUInteger i = 0; i < maxCount; i++) {
+            double a = _shutterAngleOptions[i].doubleValue;
+            NSString *lbl = (fabs(a - round(a)) < 0.05)
+                ? [NSString stringWithFormat:@"%.0f°", a]
+                : [NSString stringWithFormat:@"%.1f°", a];
+            [titles addObject:lbl];
+            [vals addObject:@(a)];
+        }
+        _currentValue = (double)_currentShutterAngle;
+    }
+    _presetTitles = titles;
+    _presetValues = vals;
+    [self rebuildPresetButtons];
+    [self updateLiveValueText];
+}
+
 - (void)configureForLensPickerWithLenses:(NSArray<CMCameraLens *> *)lenses
                           activeCameraId:(nullable NSString *)activeCameraId
                             isLensLocked:(BOOL)isLensLocked
@@ -285,6 +418,8 @@ static const CGFloat kCMTickSpacing = 12.0;
                             opticalStops:(NSArray<NSNumber *> *)opticalStops {
     _activeSlot = CMTopParamSlotLens;
     _lensPickerMode = YES;
+    _discreteFPSMode = NO;
+    _dualShutterMode = NO;
     _isAuto = NO;
     _supportsAuto = NO;
     _isLensLocked = isLensLocked;
@@ -405,7 +540,28 @@ static const CGFloat kCMTickSpacing = 12.0;
         if (_presetButtons.count > 0) {
             CGFloat gap = 6.0;
             CGFloat btnW = floor((contentW - gap * (_presetButtons.count - 1)) / _presetButtons.count);
-            for (NSUInteger i = 0; i < _presetButtons.count; i++) {
+            if (_discreteFPSMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _fpsOptions.count; i++) {
+            CMShootingFrameRateOption *opt = _fpsOptions[i];
+            BOOL match = (fabs(opt.value - _currentValue) < 0.05);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    if (_dualShutterMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _presetValues.count; i++) {
+            double pv = _presetValues[i].doubleValue;
+            double tol = (_shutterMode == CMShutterDisplayModeSpeed) ? 1.5 : 1.0;
+            BOOL match = (!_isAuto && fabs(pv - _currentValue) <= tol);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    for (NSUInteger i = 0; i < _presetButtons.count; i++) {
                 _presetButtons[i].frame = CGRectMake(i * (btnW + gap), 0, btnW, 28.0);
             }
         }
@@ -430,13 +586,69 @@ static const CGFloat kCMTickSpacing = 12.0;
 
     _titleLabel.frame = CGRectMake(8, 10, leftW - 16, 12);
     _liveValueLabel.frame = CGRectMake(8, 24, leftW - 16, 24);
-    _autoButton.frame = CGRectMake(24, 52, leftW - 48, 22);
+    _autoButton.frame = CGRectMake(24, 54, leftW - 48, 24);
+
+    if (_discreteFPSMode) {
+        CGFloat btnH = 40.0;
+        CGFloat btnY = _fpsRecordingLocked ? 14.0 : floor((H - btnH) * 0.5);
+        _presetsContainer.frame = CGRectMake(centerX, btnY, centerW, btnH);
+        if (_presetButtons.count > 0) {
+            CGFloat gap = 6.0;
+            CGFloat btnW = floor((centerW - gap * (_presetButtons.count - 1)) / _presetButtons.count);
+            for (NSUInteger i = 0; i < _presetButtons.count; i++) {
+                _presetButtons[i].frame = CGRectMake(i * (btnW + gap), 0, btnW, btnH);
+            }
+        }
+        _discreteHintLabel.frame = CGRectMake(centerX, btnY + btnH + 8.0, centerW, 20.0);
+        _doneButton.frame = CGRectMake(W - rightW - 8.0, (H - 42.0) * 0.5, rightW, 42.0);
+        _bottomDivider.frame = CGRectMake(0, H - 1.5, W, 1.5);
+        return;
+    }
+
+    if (_dualShutterMode) {
+        CGFloat segW = 220.0;
+        _shutterModeSegment.frame = CGRectMake(centerX + floor((centerW - segW) * 0.5), 10.0, segW, 28.0);
+        CGFloat btnY = 48.0;
+        CGFloat btnH = MAX(36.0, H - btnY - 12.0);
+        _presetsContainer.frame = CGRectMake(centerX, btnY, centerW, btnH);
+        if (_presetButtons.count > 0) {
+            CGFloat gap = 6.0;
+            CGFloat btnW = floor((centerW - gap * (_presetButtons.count - 1)) / _presetButtons.count);
+            for (NSUInteger i = 0; i < _presetButtons.count; i++) {
+                _presetButtons[i].frame = CGRectMake(i * (btnW + gap), 0, btnW, btnH);
+            }
+        }
+        _doneButton.frame = CGRectMake(W - rightW - 8.0, (H - 42.0) * 0.5, rightW, 42.0);
+        _bottomDivider.frame = CGRectMake(0, H - 1.5, W, 1.5);
+        return;
+    }
 
     _presetsContainer.frame = CGRectMake(centerX, 8, centerW, 30);
     if (_presetButtons.count > 0) {
         CGFloat gap = 6.0;
         CGFloat btnW = floor((centerW - gap * (_presetButtons.count - 1)) / _presetButtons.count);
-        for (NSUInteger i = 0; i < _presetButtons.count; i++) {
+        if (_discreteFPSMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _fpsOptions.count; i++) {
+            CMShootingFrameRateOption *opt = _fpsOptions[i];
+            BOOL match = (fabs(opt.value - _currentValue) < 0.05);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    if (_dualShutterMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _presetValues.count; i++) {
+            double pv = _presetValues[i].doubleValue;
+            double tol = (_shutterMode == CMShutterDisplayModeSpeed) ? 1.5 : 1.0;
+            BOOL match = (!_isAuto && fabs(pv - _currentValue) <= tol);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    for (NSUInteger i = 0; i < _presetButtons.count; i++) {
             _presetButtons[i].frame = CGRectMake(i * (btnW + gap), 0, btnW, 30);
         }
     }
@@ -463,8 +675,17 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (NSString *)formattedValue:(double)val {
     switch (_activeSlot) {
-        case CMTopParamSlotFPS:     return [NSString stringWithFormat:@"%.2f", val];
-        case CMTopParamSlotShutter: return [NSString stringWithFormat:@"%.1f°", val];
+        case CMTopParamSlotFPS:
+            return (fabs(val - round(val)) < 0.02)
+                ? [NSString stringWithFormat:@"%.0f", val]
+                : [NSString stringWithFormat:@"%.2f", val];
+        case CMTopParamSlotShutter:
+            if (_dualShutterMode && _shutterMode == CMShutterDisplayModeSpeed) {
+                return [NSString stringWithFormat:@"1/%.0f", val];
+            }
+            return (fabs(val - round(val)) < 0.05)
+                ? [NSString stringWithFormat:@"%.0f°", val]
+                : [NSString stringWithFormat:@"%.1f°", val];
         case CMTopParamSlotLens:    return [NSString stringWithFormat:@"%.2fx", val];
         case CMTopParamSlotISO:     return [NSString stringWithFormat:@"%.0f", val];
         case CMTopParamSlotWB:      return [NSString stringWithFormat:@"%.0fK", val];
@@ -478,12 +699,19 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (void)reloadLocalizedStrings {
     [_doneButton setTitle:CML(@"wheel.done") forState:UIControlStateNormal];
+    [_shutterModeSegment setTitle:CML(@"shutter.mode_angle") forSegmentAtIndex:0];
+    [_shutterModeSegment setTitle:CML(@"shutter.mode_speed") forSegmentAtIndex:1];
     [self updateAutoButtonStyle];
     if (_lensPickerMode) {
         [self updateZoomCenterReadout];
         if (_hasAutoChip && _presetButtons.count > 0) {
             [_presetButtons[0] setTitle:CML(@"lens.auto_switch_chip") forState:UIControlStateNormal];
         }
+    } else if (_discreteFPSMode) {
+        _titleLabel.attributedText = [CMTheme microLabelString:CML(@"wheel.title.record_fps") color:[CMTheme textSecondaryColor]];
+        _discreteHintLabel.text = CML(@"wheel.fps_locked_recording");
+    } else if (_dualShutterMode) {
+        [self rebuildShutterPresetList];
     } else if (_activeSlot != CMTopParamSlotNone) {
         [self configureForSlot:_activeSlot currentValue:_currentValue isAuto:_isAuto];
     }
@@ -511,6 +739,27 @@ static const CGFloat kCMTickSpacing = 12.0;
             CMCameraLens *lens = _dynamicLenses[i];
             BOOL match = (_activeLensCameraId.length > 0 && [lens.cameraId isEqualToString:_activeLensCameraId]);
             UIButton *b = _presetButtons[i + offset];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    if (_discreteFPSMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _fpsOptions.count; i++) {
+            CMShootingFrameRateOption *opt = _fpsOptions[i];
+            BOOL match = (fabs(opt.value - _currentValue) < 0.05);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
+    if (_dualShutterMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _presetValues.count; i++) {
+            double pv = _presetValues[i].doubleValue;
+            double tol = (_shutterMode == CMShutterDisplayModeSpeed) ? 1.5 : 1.0;
+            BOOL match = (!_isAuto && fabs(pv - _currentValue) <= tol);
+            UIButton *b = _presetButtons[i];
             b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
             [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
         }
@@ -604,6 +853,42 @@ static const CGFloat kCMTickSpacing = 12.0;
         return;
     }
 
+    if (_discreteFPSMode) {
+        if (_fpsRecordingLocked || sender.tag < 0 || (NSUInteger)sender.tag >= _fpsOptions.count) return;
+        CMShootingFrameRateOption *opt = _fpsOptions[(NSUInteger)sender.tag];
+        _activeFPSNum = opt.num;
+        _activeFPSDen = opt.den;
+        _currentValue = opt.value;
+        [self updateLiveValueText];
+        [self updatePresetHighlights];
+        if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectShootingFPSNum:den:)]) {
+            [self.delegate parameterWheel:self didSelectShootingFPSNum:opt.num den:opt.den];
+        }
+        return;
+    }
+
+    if (_dualShutterMode) {
+        if (sender.tag < 0 || (NSUInteger)sender.tag >= _presetValues.count) return;
+        double val = _presetValues[(NSUInteger)sender.tag].doubleValue;
+        _isAuto = NO;
+        _currentValue = val;
+        [self updateAutoButtonStyle];
+        [self updateLiveValueText];
+        [self updatePresetHighlights];
+        if (_shutterMode == CMShutterDisplayModeSpeed) {
+            _currentShutterSpeedDen = (uint32_t)llround(val);
+            if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectShutterSpeedDen:)]) {
+                [self.delegate parameterWheel:self didSelectShutterSpeedDen:_currentShutterSpeedDen];
+            }
+        } else {
+            _currentShutterAngle = (float)val;
+            if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectShutterAngle:)]) {
+                [self.delegate parameterWheel:self didSelectShutterAngle:_currentShutterAngle];
+            }
+        }
+        return;
+    }
+
     if (sender.tag < 0 || (NSUInteger)sender.tag >= _presetValues.count) return;
     _currentValue = _presetValues[sender.tag].doubleValue;
     if (_isAuto && _supportsAuto) {
@@ -614,6 +899,15 @@ static const CGFloat kCMTickSpacing = 12.0;
     [self updatePresetHighlights];
     [self scrollRulerToValue:_currentValue animated:YES];
     [self emitCurrentValue];
+}
+
+- (void)handleShutterModeSegmentChanged:(UISegmentedControl *)seg {
+    _shutterMode = (seg.selectedSegmentIndex == 1) ? CMShutterDisplayModeSpeed : CMShutterDisplayModeAngle;
+    [self rebuildShutterPresetList];
+    [self setNeedsLayout];
+    if ([self.delegate respondsToSelector:@selector(parameterWheel:didChangeShutterDisplayMode:)]) {
+        [self.delegate parameterWheel:self didChangeShutterDisplayMode:_shutterMode];
+    }
 }
 
 - (void)handleAutoTap {

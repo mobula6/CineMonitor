@@ -731,6 +731,14 @@ void cm_h265_depack_reset(CMH265Depacketizer *dep) {
     dep->loss_hole_start_ms = 0;
 }
 
+void cm_h265_depack_reset_for_renegotiation(CMH265Depacketizer *dep, uint64_t now_ms) {
+    if (!dep) return;
+    cm_h265_depack_reset(dep);
+    // Clear PLI throttle so the newly renegotiated stream can request an IRAP immediately
+    dep->last_pli_ms = 0;
+    dep->irap_wait_start_ms = now_ms;
+}
+
 void cm_h265_depack_set_sprop(CMH265Depacketizer *dep,
                               const uint8_t *vps, size_t vps_len,
                               const uint8_t *sps, size_t sps_len,

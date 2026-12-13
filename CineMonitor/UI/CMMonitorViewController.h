@@ -57,6 +57,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAudioMute:(BOOL)muted;
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeMonitorVolume:(float)volume;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile;
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShootingFPSNum:(uint32_t)num den:(uint32_t)den;
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeShutterDisplayMode:(CMShutterDisplayMode)mode;
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterSpeedDen:(uint32_t)den;
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterAngle:(float)angleDegrees;
 @end
 
 @interface CMMonitorViewController : UIViewController
@@ -94,6 +98,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Update lens-locked state from CMZoomController (distinguishes Auto Switch vs Locked single lens).
 - (void)setLensLocked:(BOOL)locked;
+
+/// Notify UI that preview FPS hot-switch has begun (keeps last frame, shows gentle banner).
+- (void)notifyDidBeginSwitchingPreviewProfile:(CMPreviewProfile)targetProfile;
+
+/// Notify UI that preview FPS hot-switch completed (confirms highlight or rolls back + toast on failure).
+- (void)notifyDidCompleteSwitchingPreviewProfile:(CMPreviewProfile)activeProfile
+                                         success:(BOOL)success
+                                          reason:(nullable NSString *)reason;
 
 /// Update bottom dual-channel audio meter (dBFS: -60.0 .. 0.0).
 - (void)updateAudioLevelLeftDB:(float)leftDB

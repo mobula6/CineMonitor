@@ -231,6 +231,8 @@
 @property (nonatomic, strong) UIView *zoomPiPViewportBox;
 @property (nonatomic, strong) UILabel *zoomBadgeLabel;
 @property (nonatomic, strong) UILabel *frozenBannerLabel;
+@property (nonatomic, strong) UILabel *switchingFPSBannerLabel;
+@property (nonatomic, assign) BOOL switchingPreviewFPSActive;
 @property (nonatomic, assign) CGPoint scopeCustomOrigin;
 @property (nonatomic, assign) BOOL scopeManuallyPositioned;
 @end
@@ -304,6 +306,20 @@
     _frozenBannerLabel.userInteractionEnabled = NO;
     [self addSubview:_frozenBannerLabel];
 
+    _switchingFPSBannerLabel = [[UILabel alloc] init];
+    _switchingFPSBannerLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _switchingFPSBannerLabel.textColor = [CMTheme textPrimaryColor];
+    _switchingFPSBannerLabel.backgroundColor = [CMTheme overlayBgColor];
+    _switchingFPSBannerLabel.textAlignment = NSTextAlignmentCenter;
+    _switchingFPSBannerLabel.layer.cornerRadius = 3.0;
+    _switchingFPSBannerLabel.layer.borderColor = [CMTheme assistCyanColor].CGColor;
+    _switchingFPSBannerLabel.layer.borderWidth = 1.0;
+    _switchingFPSBannerLabel.clipsToBounds = YES;
+    _switchingFPSBannerLabel.text = CML(@"viewport.switching_fps_banner");
+    _switchingFPSBannerLabel.hidden = YES;
+    _switchingFPSBannerLabel.userInteractionEnabled = NO;
+    [self addSubview:_switchingFPSBannerLabel];
+
     return self;
 }
 
@@ -346,6 +362,7 @@
     _zoomPiPContainer.frame = CGRectMake(b.size.width - pipW - 14.0, 14.0, pipW, pipH);
     _zoomBadgeLabel.frame = CGRectMake(b.size.width - 104.0 - 14.0, 14.0 + pipH + 6.0, 104.0, 22.0);
     _frozenBannerLabel.frame = CGRectMake((b.size.width - 280.0) * 0.5, 16.0, 280.0, 30.0);
+    _switchingFPSBannerLabel.frame = CGRectMake((b.size.width - 240.0) * 0.5, 16.0, 240.0, 30.0);
 
     [self rebuildGuidesPath];
     [self updateZoomPiPBox];
@@ -370,10 +387,19 @@
         [self updateZoomPiPBox];
     }
 
-    _frozenBannerLabel.hidden = !config.isSignalLost;
+    _frozenBannerLabel.hidden = (_switchingPreviewFPSActive || !config.isSignalLost);
     _frozenBannerLabel.text = CML(@"viewport.frozen_banner");
+    _switchingFPSBannerLabel.hidden = !_switchingPreviewFPSActive;
+    _switchingFPSBannerLabel.text = CML(@"viewport.switching_fps_banner");
 
     [self rebuildGuidesPath];
+}
+
+- (void)setSwitchingPreviewFPS:(BOOL)switching {
+    _switchingPreviewFPSActive = switching;
+    _switchingFPSBannerLabel.hidden = !switching;
+    _switchingFPSBannerLabel.text = CML(@"viewport.switching_fps_banner");
+    _frozenBannerLabel.hidden = (switching || !_config.isSignalLost);
 }
 
 - (void)reloadLocalizedStrings {

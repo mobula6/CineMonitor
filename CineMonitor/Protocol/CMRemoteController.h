@@ -38,6 +38,14 @@ NS_ASSUME_NONNULL_BEGIN
  didFailRecordingCommand:(BOOL)isStart
               statusCode:(int32_t)statusCode
                   reason:(NSString *)reason;
+/// Invoked when monitor preview profile switching begins (UI keeps last frame & shows switching banner).
+- (void)remoteController:(CMRemoteController *)controller
+didBeginSwitchingPreviewProfile:(CMPreviewProfile)targetProfile;
+/// Invoked when preview profile switching finishes (either new stream recovered, or rolled back on timeout/failure).
+- (void)remoteController:(CMRemoteController *)controller
+didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
+                 success:(BOOL)success
+                  reason:(nullable NSString *)reason;
 @end
 
 @interface CMRemoteController : NSObject <CMWebRTCTransportDelegate>
@@ -50,6 +58,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) CMSessionState sessionState;
 @property (nonatomic, assign) BOOL autoReconnect; // Default YES
 @property (nonatomic, assign) CMPreviewProfile previewProfile; // Default CMPreviewProfileAutoCap30
+@property (nonatomic, assign, readonly) BOOL isSwitchingPreviewProfile;
 
 - (instancetype)initWithControllerName:(NSString *)controllerName NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
@@ -68,7 +77,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)stopPreview;
 
 /// Switch real protocol-backed preview frame rate profile (does NOT alter iPhone local recording FPS).
+/// Keeps control channel alive and last video frame visible; auto-rolls back if new stream fails to recover.
 - (void)applyPreviewProfile:(CMPreviewProfile)profile;
+
+/// Called by SessionCoordinator/Media layer when the first decoded frame of the new preview stream arrives.
+- (void)notifyPreviewStreamRecovered;
 
 /// Refresh all core camera properties.
 - (void)readAllProperties;
@@ -81,6 +94,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)identifyCamera;
 
 - (void)setISO:(uint32_t)iso isAuto:(BOOL)isAuto;
+- (void)setShutterDisplayMode:(CMShutterDisplayMode)mode;
 - (void)setShutterSpeedDenominator:(uint32_t)den isAuto:(BOOL)isAuto;
 - (void)setShutterAngle:(float)angleDegrees isAuto:(BOOL)isAuto;
 - (void)setWhiteBalanceKelvin:(uint32_t)kelvin isAuto:(BOOL)isAuto;

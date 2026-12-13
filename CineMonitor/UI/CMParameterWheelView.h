@@ -27,6 +27,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)parameterWheelDidBeginZoomInteraction:(CMParameterWheelView *)wheel;
 - (void)parameterWheel:(CMParameterWheelView *)wheel didUpdateTargetGlobalZoom:(float)globalZoom;
 - (void)parameterWheel:(CMParameterWheelView *)wheel didEndZoomInteractionWithFinalZoom:(float)globalZoom;
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShootingFPSNum:(uint32_t)num den:(uint32_t)den;
+- (void)parameterWheel:(CMParameterWheelView *)wheel didChangeShutterDisplayMode:(CMShutterDisplayMode)mode;
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShutterSpeedDen:(uint32_t)den;
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectShutterAngle:(float)angleDegrees;
 @end
 
 @interface CMParameterWheelView : UIView
@@ -35,10 +39,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) CMTopParamSlot activeSlot;
 @property (nonatomic, assign, readonly) BOOL isZoomInteracting;
 
-/// Configure and display the wheel for a non-lens top parameter slot (FPS/Shutter/ISO/WB).
+/// Configure and display the wheel for a standard parameter slot (ISO / WB).
 - (void)configureForSlot:(CMTopParamSlot)slot
             currentValue:(double)currentValue
                   isAuto:(BOOL)isAuto;
+
+/// Configure discrete fixed recording FPS buttons (NO continuous slider; decoupled from monitor FPS).
+- (void)configureForDiscreteFPSWithOptions:(NSArray<CMShootingFrameRateOption *> *)options
+                                currentNum:(uint32_t)curNum
+                                currentDen:(uint32_t)curDen
+                               isRecording:(BOOL)isRecording;
+
+/// Configure dual-mode Shutter panel (Angle vs Speed segmented switch + filtered discrete options + Auto/Manual).
+- (void)configureForShutterWithMode:(CMShutterDisplayMode)mode
+                           speedDen:(uint32_t)speedDen
+                              angle:(float)angle
+                             isAuto:(BOOL)isAuto
+                 availableSpeedDens:(NSArray<NSNumber *> *)speedDens
+                    availableAngles:(NSArray<NSNumber *> *)angles;
 
 /// Configure dynamic physical lens picker + 120Hz continuous zoom ruler from CMCameraState.
 - (void)configureForLensPickerWithLenses:(NSArray<CMCameraLens *> *)lenses

@@ -137,6 +137,14 @@
 "tool.cfg.lut_none" = "LUT OFF";
 "toast.lut_folder_hint" = "No .cube files found in Documents/LUTs/";
 
+/* v0.4.2 Preview FPS Switching, Dual Shutter Mode, Discrete Record FPS */
+"viewport.switching_fps_banner" = "Switching Preview FPS…";
+"toast.preview_switch_failed" = "Preview FPS switch failed (%@), reverted";
+"wheel.title.record_fps" = "RECORDING FPS";
+"wheel.fps_locked_recording" = "Recording FPS locked while recording";
+"shutter.mode_angle" = "Angle";
+"shutter.mode_speed" = "Speed";
+
 /* Cinema Toasts & Errors */
 "toast.double_lut_warn" = "Camera LUT (%@) is active; monitor LUT may double-apply color";
 "toast.lut_not_loaded" = "No local .cube 3D LUT loaded";

@@ -137,6 +137,14 @@
 "tool.cfg.lut_none" = "关闭 LUT";
 "toast.lut_folder_hint" = "未找到 .cube 文件，可通过文件共享放入 Documents/LUTs/";
 
+/* v0.4.2 监看帧率切换、快门双模式、离散拍摄帧率 */
+"viewport.switching_fps_banner" = "正在切换监看帧率…";
+"toast.preview_switch_failed" = "监看帧率切换失败（%@），已回退至上一档位";
+"wheel.title.record_fps" = "拍摄帧率（录像）";
+"wheel.fps_locked_recording" = "录像中不可更改拍摄帧率";
+"shutter.mode_angle" = "快门角度";
+"shutter.mode_speed" = "快门速度";
+
 /* 摄影场景提示与错误处理 */
 "toast.double_lut_warn" = "提示：相机端已启用 LUT（%@），开启监看端 LUT 可能导致双重套色";
 "toast.lut_not_loaded" = "尚未加载本地 .cube 3D LUT 文件";

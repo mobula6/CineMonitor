@@ -673,7 +673,11 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                 case CM_PB_PROP_CAM_FRAME_RATE_RANGE:
                     if (sf == 2 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) decode_rational(ssp, ssl, &p->fps_min);
                     else if (sf == 3 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) decode_rational(ssp, ssl, &p->fps_max);
-                    else handled = false;
+                    else if (sf == 4 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        if (p->fps_value_count < 16) {
+                            decode_rational(ssp, ssl, &p->fps_values[p->fps_value_count++]);
+                        }
+                    } else handled = false;
                     break;
                 case CM_PB_PROP_CAM_SHUTTER_RANGE:
                     if (sf == 2 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) decode_rational(ssp, ssl, &p->shutter_min);

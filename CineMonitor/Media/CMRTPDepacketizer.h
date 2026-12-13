@@ -125,6 +125,10 @@ CMH265Depacketizer *cm_h265_depack_create(void *ctx,
 void cm_h265_depack_destroy(CMH265Depacketizer *dep);
 void cm_h265_depack_reset(CMH265Depacketizer *dep);
 
+/// Reset depacketizer state for mid-session SDP renegotiation (e.g. 30P <-> 60P <-> 24P).
+/// Clears reorder buffer, seq/ts tracking, and PLI cooldown while preserving cumulative stats.
+void cm_h265_depack_reset_for_renegotiation(CMH265Depacketizer *dep, uint64_t now_ms);
+
 /// Configure reorder buffer capacity (clamped to 16, 32, or 64) and max wait window in ms (default 32 slots, 20ms).
 void cm_h265_depack_configure(CMH265Depacketizer *dep,
                               uint32_t reorder_slots,

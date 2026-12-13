@@ -40,7 +40,7 @@
     _maxZoom = 15.0f;
     _currentZoom = 1.0f;
     _opticalStops = @[@0.5, @1.0];
-    _trackLength = (orientation == CMZoomRulerOrientationHorizontal) ? 540.0 : 340.0;
+    _trackLength = (orientation == CMZoomRulerOrientationHorizontal) ? 580.0 : 380.0;
     _stopLabels = [NSMutableArray array];
 
     self.backgroundColor = [CMTheme chromeBgColor];
@@ -105,8 +105,8 @@
     float hi = fmaxf(lo + 0.05f, _maxZoom);
     float t = fmaxf(0.0f, fminf(1.0f, norm));
     float raw = lo * powf(hi / lo, t);
-    // Clean 0.05x quantization below 3x, 0.1x above 3x for crisp readout
-    float step = (raw < 3.0f) ? 20.0f : 10.0f;
+    // Ultra-smooth 0.02x micro-steps below 2.0x, 0.05x for 2..4x, 0.1x above 4x
+    float step = (raw < 2.0f) ? 50.0f : ((raw < 4.0f) ? 20.0f : 10.0f);
     return fmaxf(lo, fminf(hi, roundf(raw * step) / step));
 }
 
@@ -212,7 +212,7 @@
     UIBezierPath *stopPath  = [UIBezierPath bezierPath];
 
     CGFloat scale = [UIScreen mainScreen].scale;
-    const NSInteger totalTicks = 60;
+    const NSInteger totalTicks = 72;
 
     if (_orientation == CMZoomRulerOrientationHorizontal) {
         _leadPadding = sz.width * 0.5;
@@ -309,10 +309,10 @@
               targetContentOffset:(inout CGPoint *)targetContentOffset {
     // Gentle magnetic snap to physical optical stops when velocity is low
     CGFloat vel = (_orientation == CMZoomRulerOrientationHorizontal) ? fabs(velocity.x) : fabs(velocity.y);
-    if (vel > 0.65) return;
+    if (vel > 0.55) return;
 
     CGFloat targetOff = (_orientation == CMZoomRulerOrientationHorizontal) ? targetContentOffset->x : targetContentOffset->y;
-    CGFloat snapThreshold = 10.0;
+    CGFloat snapThreshold = 7.5;
     for (NSNumber *stopNum in _opticalStops) {
         CGFloat stopOff = [self offsetForZoom:stopNum.floatValue];
         if (fabs(targetOff - stopOff) <= snapThreshold) {

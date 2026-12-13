@@ -44,6 +44,11 @@ typedef NS_ENUM(NSInteger, CMPreviewProfile) {
     CMPreviewProfile1080p60   = 3  // Fixed 60fps preview (high A10X soft-decode load)
 };
 
+typedef NS_ENUM(NSInteger, CMShutterDisplayMode) {
+    CMShutterDisplayModeSpeed = 0, // e.g. 1/60, 1/120
+    CMShutterDisplayModeAngle = 1  // e.g. 180°, 90°
+};
+
 /// Delegate callbacks from the WebRTC transport back into CMRemoteController.
 @protocol CMWebRTCTransportDelegate <NSObject>
 
@@ -99,6 +104,11 @@ typedef NS_ENUM(NSInteger, CMPreviewProfile) {
 
 /// Close and tear down the PeerConnection completely.
 - (void)closePeerConnection;
+
+@optional
+/// Prepare media receive path (RTP depacketizer / decoder) for an upcoming preview profile
+/// renegotiation without tearing down the WebRTC DataChannel or clearing the last rendered frame.
+- (void)prepareForPreviewRenegotiation;
 
 @end
 

@@ -230,10 +230,57 @@ static void test_fuzz_malformed_packets(void) {
     printf("[PASS] test_fuzz_malformed_packets (10,000 iterations, 0 crashes)\n");
 }
 
+static void test_renegotiation_reset_and_new_stream(void) {
+    TestCtx tc = {0};
+    CMH265Depacketizer *dep = cm_h265_depack_create(&tc, on_h265_frame, on_pli);
+    uint8_t pkt[128], nal[24];
+
+    // Stream 1 (30P): seq 5000 (IDR), seq 5001 (P)
+    make_hevc_nal(nal, 19, 12, 0x31);
+    size_t n = build_rtp(pkt, 5000, 900000, true, nal, 14);
+    cm_h265_depack_push_rtp(dep, pkt, n, 1000);
+    make_hevc_nal(nal, 1, 12, 0x32);
+    n = build_rtp(pkt, 5001, 903000, true, nal, 14);
+    cm_h265_depack_push_rtp(dep, pkt, n, 1033);
+    assert(tc.frames_ok == 2);
+
+    // Mid-session renegotiation (30P -> 60P): reset depacketizer + inject new sprop
+    cm_h265_depack_reset_for_renegotiation(dep, 1100);
+    uint8_t vps[8], sps[12], pps[6];
+    make_hevc_nal(vps, 32, 6, 0xD1);
+    make_hevc_nal(sps, 33, 10, 0xD2);
+    make_hevc_nal(pps, 34, 4, 0xD3);
+    cm_h265_depack_set_sprop(dep, vps, sizeof(vps), sps, sizeof(sps), pps, sizeof(pps));
+
+    // Stream 2 (60P) starts with seq=1 (reset lower than 5001!)
+    // First P-frame must be skipped and immediately trigger PLI (cooldown was cleared)
+    make_hevc_nal(nal, 1, 12, 0x61);
+    n = build_rtp(pkt, 1, 1500, true, nal, 14);
+    cm_h265_depack_push_rtp(dep, pkt, n, 1110);
+    assert(tc.frames_ok == 2);
+    assert(tc.pli_count >= 1);
+
+    // New IRAP arrives at seq=2 -> must decode cleanly with sprop prepended
+    make_hevc_nal(nal, 19, 12, 0x62);
+    n = build_rtp(pkt, 2, 3000, true, nal, 14);
+    cm_h265_depack_push_rtp(dep, pkt, n, 1126);
+    assert(tc.frames_ok == 3);
+    assert(tc.keyframes_ok == 2);
+    assert(tc.last_ts == 3000);
+
+    CMDepackDetailedStats st;
+    cm_h265_depack_get_detailed_stats(dep, &st);
+    assert(st.rtp_seq_gaps == 0);
+    assert(st.au_assembled_ok == 3);
+    cm_h265_depack_destroy(dep);
+    printf("[PASS] test_renegotiation_reset_and_new_stream\n");
+}
+
 int main(void) {
     test_sprop_and_single_and_fu_and_ap();
     test_reorder_wrap_and_duplicates();
     test_loss_timeout_and_force_wait_irap();
+    test_renegotiation_reset_and_new_stream();
     test_fuzz_malformed_packets();
     printf("ALL RTP DEPACKETIZER TESTS PASSED.\n");
     return 0;

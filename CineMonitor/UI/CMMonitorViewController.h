@@ -40,8 +40,11 @@ NS_ASSUME_NONNULL_BEGIN
                        isAuto:(BOOL)isAuto;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectZoomFactor:(float)zoomFactor;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectLensCameraId:(NSString *)cameraId;
+- (void)monitorViewControllerDidToggleFrontRearCamera:(CMMonitorViewController *)vc;
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAutoFocus:(BOOL)autoFocus;
+- (void)monitorViewController:(CMMonitorViewController *)vc didTapFocusAtNormalizedPoint:(CGPoint)normalizedPoint;
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeExposureComp:(float)evStops;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAudioMute:(BOOL)muted;
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeMonitorVolume:(float)volume;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile;
@@ -54,6 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) BOOL autoConnectEnabled;
 @property (nonatomic, assign, readonly) float monitorVolume;
 @property (nonatomic, assign, readonly) BOOL audioMuted;
+@property (nonatomic, assign, readonly) CMPreviewProfile preferredPreviewProfile;
 
 /// Push a decoded NV12 CVPixelBufferRef from VideoToolbox (thread-safe).
 - (void)pushVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;

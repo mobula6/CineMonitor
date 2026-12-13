@@ -38,6 +38,7 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
     CM_PB_PROP_RECORDING_FORMAT,
     CM_PB_PROP_AUDIO_SOURCE,
     CM_PB_PROP_CAM_LIGHT,
+    CM_PB_PROP_AVAILABLE_LUTS,
     CM_PB_PROP_LUT,
 };
 
@@ -70,6 +71,13 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
 @property (nonatomic, assign) NSTimeInterval lastRxMonotonic;
 @property (nonatomic, assign) NSTimeInterval connectedAtMonotonic;
 @property (nonatomic, assign) NSTimeInterval reconnectBackoff;
+
+// Lens memory & stepless zoom coalescing
+@property (nonatomic, copy, nullable) NSString *lastRearCameraId;
+@property (nonatomic, assign) NSTimeInterval lastZoomSentMonotonic;
+@property (nonatomic, assign) BOOL hasPendingZoom;
+@property (nonatomic, assign) float pendingZoomFactor;
+@property (nonatomic, assign) uint64_t zoomFlushSeq;
 
 @end
 
@@ -455,6 +463,12 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
         case CM_PB_SUB_PROPERTY_CHANGED_EVENT: {
             if (m->has_property) {
                 [self.cameraState applyDecodedProperty:&m->property];
+                if (m->property.id == CM_PB_PROP_ACTIVE_CAM) {
+                    CMCameraLens *active = self.cameraState.activeLens;
+                    if (active && !active.isFront && !active.isAutoLens) {
+                        self.lastRearCameraId = active.cameraId;
+                    }
+                }
                 [self notifyPropertyUpdate:m->property.id];
             }
             break;
@@ -801,22 +815,211 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     }];
 }
 
+- (void)setFocusLocked:(BOOL)locked {
+    BOOL isAuto = self.cameraState.focusAuto;
+    float focusVal = self.cameraState.focusValue;
+    [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_FOCUS encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
+        return cm_pb_encode_write_focus(buf, msgId, isAuto, focusVal, locked);
+    }];
+}
+
 - (void)tapFocusAtNormalizedPointX:(float)x y:(float)y {
     [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_POINT_OF_INTEREST encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
         return cm_pb_encode_write_poi(buf, msgId, CM_PB_POI_SINGLE_SHOT_AE_AF, x, y);
     }];
 }
 
-- (void)setZoomFactor:(float)zoomFactor {
-    [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_ZOOM encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
-        return cm_pb_encode_write_zoom(buf, msgId, zoomFactor);
+- (void)lockExposureAndFocusAtNormalizedPointX:(float)x y:(float)y {
+    dispatch_async(self.stateQueue, ^{
+        self.cameraState.aeAfLocked = YES;
+    });
+    [self sendEncodedWriteForPropId:CM_PB_PROP_CAM_POINT_OF_INTEREST encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
+        return cm_pb_encode_write_poi(buf, msgId, CM_PB_POI_LOCK_AE_AF, x, y);
     }];
+}
+
+- (void)unlockFocusAndExposure {
+    dispatch_async(self.stateQueue, ^{
+        self.cameraState.aeAfLocked = NO;
+    });
+    [self setFocusValue:0.0f isAuto:YES];
+}
+
+- (void)readPostLensSwitchCapabilitiesInternal {
+    static const cm_pb_property_id_t kLensRefreshProps[] = {
+        CM_PB_PROP_ACTIVE_CAM,
+        CM_PB_PROP_CAM_ZOOM,
+        CM_PB_PROP_CAM_APERTURE,
+        CM_PB_PROP_CAM_FOCUS,
+        CM_PB_PROP_CAM_FOCUS_RANGE,
+        CM_PB_PROP_CAM_SENSIBILITY,
+        CM_PB_PROP_CAM_SENSIBILITY_RANGE,
+        CM_PB_PROP_CAM_SHUTTER,
+        CM_PB_PROP_CAM_SHUTTER_RANGE,
+        CM_PB_PROP_CAM_EXPOSURE_COMP,
+        CM_PB_PROP_CAM_EXPOSURE_COMP_RANGE,
+        CM_PB_PROP_CAM_FRAME_RATE_RANGE,
+    };
+    size_t n = sizeof(kLensRefreshProps) / sizeof(kLensRefreshProps[0]);
+    for (size_t i = 0; i < n; i++) {
+        [self sendReadProperty:kLensRefreshProps[i]];
+    }
+}
+
+- (void)commitZoomFactorInternal:(float)rawZoom {
+    if (!self.dcOpen) return;
+    float minZ = self.cameraState.currentZoomMin;
+    float maxZ = self.cameraState.currentZoomMax;
+    float clamped = MAX(minZ, MIN(maxZ, rawZoom));
+
+    CMCameraLens *active = self.cameraState.activeLens;
+    // If on rear camera and requested zoom falls below the active lens's minZoomFactor
+    // (e.g., dragging from 1.0x down to 0.7x while on Lens24mm), hand off to the rear wide lens
+    // that covers this zoom factor. NEVER touch front cameras.
+    if (active && !active.isFront && clamped + 0.01f < active.minZoomFactor) {
+        CMCameraLens *targetRear = nil;
+        for (CMCameraLens *cand in self.cameraState.availableLenses) {
+            if (cand.isFront || cand.isAutoLens || cand.isDisabled || cand.isUnavailable) continue;
+            if (clamped >= cand.minZoomFactor - 0.01f && clamped <= cand.maxZoomFactor + 0.01f) {
+                targetRear = cand;
+                break;
+            }
+        }
+        if (targetRear && ![targetRear.cameraId isEqualToString:active.cameraId]) {
+            self.lastRearCameraId = targetRear.cameraId;
+            cm_pb_buf_t lensBuf;
+            cm_pb_buf_init(&lensBuf);
+            if (cm_pb_encode_write_active_cam(&lensBuf, ++self.nextMsgId, targetRear.cameraId.UTF8String, false)) {
+                [self.pendingWritePropIds addObject:@(CM_PB_PROP_ACTIVE_CAM)];
+                [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:lensBuf.data length:lensBuf.len]];
+            }
+            cm_pb_buf_free(&lensBuf);
+        }
+    }
+
+    cm_pb_buf_t zoomBuf;
+    cm_pb_buf_init(&zoomBuf);
+    if (cm_pb_encode_write_zoom(&zoomBuf, ++self.nextMsgId, clamped)) {
+        [self.pendingWritePropIds addObject:@(CM_PB_PROP_CAM_ZOOM)];
+        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:zoomBuf.data length:zoomBuf.len]];
+    }
+    cm_pb_buf_free(&zoomBuf);
+    self.lastZoomSentMonotonic = CACurrentMediaTime();
+}
+
+- (void)setZoomFactor:(float)zoomFactor {
+    dispatch_async(self.stateQueue, ^{
+        if (!self.dcOpen) return;
+        NSTimeInterval now = CACurrentMediaTime();
+        const NSTimeInterval kZoomThrottleSec = 0.08; // 12.5 Hz coalesced updates
+        self.pendingZoomFactor = zoomFactor;
+        if ((now - self.lastZoomSentMonotonic) >= kZoomThrottleSec) {
+            self.hasPendingZoom = NO;
+            self.zoomFlushSeq++;
+            [self commitZoomFactorInternal:zoomFactor];
+        } else {
+            // Coalesce high-frequency drags and guarantee final value commit.
+            self.hasPendingZoom = YES;
+            uint64_t seq = ++self.zoomFlushSeq;
+            NSTimeInterval delay = MAX(0.02, kZoomThrottleSec - (now - self.lastZoomSentMonotonic));
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), self.stateQueue, ^{
+                if (self.zoomFlushSeq == seq && self.hasPendingZoom) {
+                    self.hasPendingZoom = NO;
+                    [self commitZoomFactorInternal:self.pendingZoomFactor];
+                }
+            });
+        }
+    });
+}
+
+- (void)selectCameraId:(NSString *)cameraId {
+    if (cameraId.length == 0) return;
+    BOOL isAuto = [cameraId isEqualToString:@"LensAuto"];
+    [self setActiveCameraId:cameraId isAuto:isAuto];
 }
 
 - (void)setActiveCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto {
     NSString *cid = [cameraId copy];
-    [self sendEncodedWriteForPropId:CM_PB_PROP_ACTIVE_CAM encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
-        return cm_pb_encode_write_active_cam(buf, msgId, cid.UTF8String, isAuto);
+    dispatch_async(self.stateQueue, ^{
+        if (!self.dcOpen || cid.length == 0) return;
+        for (CMCameraLens *lens in self.cameraState.availableLenses) {
+            if ([lens.cameraId isEqualToString:cid] && !lens.isFront && !lens.isAutoLens) {
+                self.lastRearCameraId = cid;
+                break;
+            }
+        }
+        cm_pb_buf_t buf;
+        cm_pb_buf_init(&buf);
+        if (cm_pb_encode_write_active_cam(&buf, ++self.nextMsgId, cid.UTF8String, isAuto)) {
+            [self.pendingWritePropIds addObject:@(CM_PB_PROP_ACTIVE_CAM)];
+            [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
+        }
+        cm_pb_buf_free(&buf);
+
+        uint64_t gen = self.sessionGen;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), self.stateQueue, ^{
+            if (self.sessionGen == gen && self.dcOpen) {
+                [self readPostLensSwitchCapabilitiesInternal];
+            }
+        });
+    });
+}
+
+- (void)switchToFrontCamera:(BOOL)front {
+    dispatch_async(self.stateQueue, ^{
+        if (!self.dcOpen) return;
+        CMCameraLens *target = nil;
+        if (front) {
+            for (CMCameraLens *lens in self.cameraState.availableLenses) {
+                if (lens.isFront && !lens.isDisabled && !lens.isUnavailable) {
+                    target = lens;
+                    break;
+                }
+            }
+        } else {
+            // Prefer last used rear lens, else back main wide, else first rear lens.
+            if (self.lastRearCameraId.length > 0) {
+                for (CMCameraLens *lens in self.cameraState.availableLenses) {
+                    if ([lens.cameraId isEqualToString:self.lastRearCameraId] && !lens.isFront) {
+                        target = lens;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                for (CMCameraLens *lens in self.cameraState.availableLenses) {
+                    if (!lens.isFront && lens.lensKind == CMCameraLensKindWideMain) {
+                        target = lens;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                for (CMCameraLens *lens in self.cameraState.availableLenses) {
+                    if (!lens.isFront && !lens.isAutoLens) {
+                        target = lens;
+                        break;
+                    }
+                }
+            }
+        }
+        if (target.cameraId.length > 0) {
+            [self selectCameraId:target.cameraId];
+        } else {
+            [self notifyWriteFailureForProperty:CM_PB_PROP_ACTIVE_CAM statusCode:2];
+        }
+    });
+}
+
+- (void)toggleFrontRearCamera {
+    BOOL wantFront = !self.cameraState.isFrontCameraActive;
+    [self switchToFrontCamera:wantFront];
+}
+
+- (void)setLUTName:(nullable NSString *)lutName display:(BOOL)display record:(BOOL)record {
+    NSString *nameCopy = [lutName copy] ?: @"";
+    [self sendEncodedWriteForPropId:CM_PB_PROP_LUT encoder:^BOOL(cm_pb_buf_t *buf, uint64_t msgId) {
+        return cm_pb_encode_write_lut(buf, msgId, nameCopy.UTF8String, display, record);
     }];
 }
 

@@ -128,6 +128,8 @@
 @property (nonatomic, strong) CMConnectionSheetView *connectionSheetView;
 @property (nonatomic, strong) UIView *quickSettingsPanel;
 @property (nonatomic, strong) UILabel *qsTitleLabel;
+@property (nonatomic, strong) UILabel *qsProfileLabel;
+@property (nonatomic, strong) UISegmentedControl *qsProfileSegment;
 @property (nonatomic, strong) UILabel *qsVolumeLabel;
 @property (nonatomic, strong) UISlider *qsVolumeSlider;
 @property (nonatomic, strong) UILabel *qsBrightnessLabel;
@@ -141,6 +143,10 @@
 @property (nonatomic, strong) UIButton *qsDiagButton;
 @property (nonatomic, strong) UIButton *qsResetAssistButton;
 @property (nonatomic, strong) UILabel *toastBannerLabel;
+@property (nonatomic, strong) UIView *touchAFReticleView;
+
+@property (nonatomic, strong, nullable) CMCameraState *lastCameraState;
+@property (nonatomic, assign, readwrite) CMPreviewProfile preferredPreviewProfile;
 
 @property (nonatomic, assign) BOOL cleanFeedActive;
 @property (nonatomic, assign) BOOL rightRailExpanded;
@@ -182,6 +188,7 @@
     _monitorVolume = 1.0f;
     _autoConnectEnabled = YES;
     _recordSafetyLockEnabled = YES;
+    _preferredPreviewProfile = CMPreviewProfile1080p30;
     [self loadPersistedPreferences];
     return self;
 }
@@ -197,6 +204,7 @@
     if ([ud objectForKey:@"CM_AutoConnect"]) _autoConnectEnabled = [ud boolForKey:@"CM_AutoConnect"];
     if ([ud objectForKey:@"CM_MonitorVolume"]) _monitorVolume = fmaxf(0.0f, fminf(1.0f, [ud floatForKey:@"CM_MonitorVolume"]));
     if ([ud objectForKey:@"CM_AudioMuted"]) _audioMuted = [ud boolForKey:@"CM_AudioMuted"];
+    if ([ud objectForKey:@"CM_PreviewProfile"]) _preferredPreviewProfile = (CMPreviewProfile)[ud integerForKey:@"CM_PreviewProfile"];
 
     if ([ud objectForKey:@"CM_PeakingEnabled"]) _renderConfig.peakingEnabled = [ud boolForKey:@"CM_PeakingEnabled"];
     if ([ud objectForKey:@"CM_PeakingColor"]) _renderConfig.peakingColor = (CMPeakingColor)[ud integerForKey:@"CM_PeakingColor"];
@@ -215,6 +223,7 @@
     [ud setBool:_autoConnectEnabled forKey:@"CM_AutoConnect"];
     [ud setFloat:_monitorVolume forKey:@"CM_MonitorVolume"];
     [ud setBool:_audioMuted forKey:@"CM_AudioMuted"];
+    [ud setInteger:_preferredPreviewProfile forKey:@"CM_PreviewProfile"];
 
     [ud setBool:_renderConfig.peakingEnabled forKey:@"CM_PeakingEnabled"];
     [ud setInteger:_renderConfig.peakingColor forKey:@"CM_PeakingColor"];
@@ -368,6 +377,27 @@
     _qsTitleLabel.textColor = [CMTheme textPrimaryColor];
     [_quickSettingsPanel addSubview:_qsTitleLabel];
 
+    _qsProfileLabel = [[UILabel alloc] init];
+    _qsProfileLabel.font = [CMTheme telemetryFont];
+    _qsProfileLabel.textColor = [CMTheme textSecondaryColor];
+    [_quickSettingsPanel addSubview:_qsProfileLabel];
+
+    _qsProfileSegment = [[UISegmentedControl alloc] initWithItems:@[CML(@"settings.profile_24"), CML(@"settings.profile_30"), CML(@"settings.profile_60")]];
+    _qsProfileSegment.tintColor = [CMTheme paramAmberColor];
+    if (_preferredPreviewProfile == CMPreviewProfile1080p24) _qsProfileSegment.selectedSegmentIndex = 0;
+    else if (_preferredPreviewProfile == CMPreviewProfile1080p60) _qsProfileSegment.selectedSegmentIndex = 2;
+    else _qsProfileSegment.selectedSegmentIndex = 1;
+    [_qsProfileSegment addTarget:self action:@selector(handleProfileSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsProfileSegment];
+
+    _touchAFReticleView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 56, 56)];
+    _touchAFReticleView.backgroundColor = [UIColor clearColor];
+    _touchAFReticleView.layer.borderColor = [CMTheme safeGreenColor].CGColor;
+    _touchAFReticleView.layer.borderWidth = 1.5;
+    _touchAFReticleView.hidden = YES;
+    _touchAFReticleView.userInteractionEnabled = NO;
+    [_viewportView addSubview:_touchAFReticleView];
+
     _qsVolumeLabel = [[UILabel alloc] init];
     _qsVolumeLabel.font = [CMTheme telemetryFont];
     _qsVolumeLabel.textColor = [CMTheme textSecondaryColor];
@@ -452,6 +482,10 @@
 
 - (void)reloadQuickSettingsStrings {
     _qsTitleLabel.text = CML(@"settings.title");
+    _qsProfileLabel.text = CML(@"settings.preview_profile");
+    [_qsProfileSegment setTitle:CML(@"settings.profile_24") forSegmentAtIndex:0];
+    [_qsProfileSegment setTitle:CML(@"settings.profile_30") forSegmentAtIndex:1];
+    [_qsProfileSegment setTitle:CML(@"settings.profile_60") forSegmentAtIndex:2];
     _qsVolumeLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.monitor_volume"), (int)roundf(_monitorVolume * 100.0f)];
     _qsBrightnessLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.screen_brightness"), (int)roundf((float)[UIScreen mainScreen].brightness * 100.0f)];
     _qsSafetyLabel.text = CML(@"settings.rec_safety_lock");
@@ -474,10 +508,14 @@
     pan.maximumNumberOfTouches = 1;
     pan.delegate = self;
 
+    UILongPressGestureRecognizer *touchAF = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleViewportLongPressAF:)];
+    touchAF.minimumPressDuration = 0.45;
+
     [_viewportView addGestureRecognizer:singleTap];
     [_viewportView addGestureRecognizer:doubleTap];
     [_viewportView addGestureRecognizer:pinch];
     [_viewportView addGestureRecognizer:pan];
+    [_viewportView addGestureRecognizer:touchAF];
 }
 
 #pragma mark - 4:3 (1112x834pt) Zero-Occlusion Layout
@@ -526,21 +564,23 @@
     [_metalRenderer updateDrawableSize:vpFrame.size contentScale:[UIScreen mainScreen].scale];
 
     // Quick Settings Panel anchored top-right below status bar
-    CGFloat qsW = 360.0, qsH = 356.0;
+    CGFloat qsW = 368.0, qsH = 418.0;
     _quickSettingsPanel.frame = CGRectMake(W - qsW - 14.0, kCMTopStatusHeight + 6.0, qsW, qsH);
     _qsTitleLabel.frame = CGRectMake(16, 14, qsW - 32, 20);
-    _qsVolumeLabel.frame = CGRectMake(16, 46, qsW - 32, 16);
-    _qsVolumeSlider.frame = CGRectMake(16, 64, qsW - 32, 28);
-    _qsBrightnessLabel.frame = CGRectMake(16, 98, qsW - 32, 16);
-    _qsBrightnessSlider.frame = CGRectMake(16, 116, qsW - 32, 28);
-    _qsSafetyLabel.frame = CGRectMake(16, 158, qsW - 84, 24);
-    _qsSafetySwitch.frame = CGRectMake(qsW - 66, 154, 51, 31);
-    _qsAutoConnLabel.frame = CGRectMake(16, 200, qsW - 84, 24);
-    _qsAutoConnSwitch.frame = CGRectMake(qsW - 66, 196, 51, 31);
-    _qsLangLabel.frame = CGRectMake(16, 244, 110, 24);
-    _qsLangSegment.frame = CGRectMake(qsW - 196, 240, 180, 30);
-    _qsDiagButton.frame = CGRectMake(16, 294, (qsW - 42) * 0.56, 40);
-    _qsResetAssistButton.frame = CGRectMake(CGRectGetMaxX(_qsDiagButton.frame) + 10, 294, (qsW - 42) * 0.44, 40);
+    _qsProfileLabel.frame = CGRectMake(16, 44, qsW - 32, 16);
+    _qsProfileSegment.frame = CGRectMake(16, 64, qsW - 32, 30);
+    _qsVolumeLabel.frame = CGRectMake(16, 104, qsW - 32, 16);
+    _qsVolumeSlider.frame = CGRectMake(16, 122, qsW - 32, 28);
+    _qsBrightnessLabel.frame = CGRectMake(16, 156, qsW - 32, 16);
+    _qsBrightnessSlider.frame = CGRectMake(16, 174, qsW - 32, 28);
+    _qsSafetyLabel.frame = CGRectMake(16, 216, qsW - 84, 24);
+    _qsSafetySwitch.frame = CGRectMake(qsW - 66, 212, 51, 31);
+    _qsAutoConnLabel.frame = CGRectMake(16, 258, qsW - 84, 24);
+    _qsAutoConnSwitch.frame = CGRectMake(qsW - 66, 254, 51, 31);
+    _qsLangLabel.frame = CGRectMake(16, 302, 110, 24);
+    _qsLangSegment.frame = CGRectMake(qsW - 196, 298, 180, 30);
+    _qsDiagButton.frame = CGRectMake(16, 354, (qsW - 42) * 0.56, 40);
+    _qsResetAssistButton.frame = CGRectMake(CGRectGetMaxX(_qsDiagButton.frame) + 10, 354, (qsW - 42) * 0.44, 40);
 
     _toastBannerLabel.frame = CGRectMake((W - 460.0) * 0.5, kCMTopBarTotalHeight + 12.0, 460.0, 34.0);
     _connectionSheetView.frame = self.view.bounds;
@@ -570,6 +610,7 @@
                   receivedFPS:(double)fps
              reconnectAttempt:(NSInteger)attempt {
     if (!state) return;
+    _lastCameraState = state;
 
     CMCameraHUDTelemetry *t = [[CMCameraHUDTelemetry alloc] init];
     switch (sessionState) {
@@ -634,24 +675,22 @@
     }
     t.shutterText = [state formattedShutter];
 
-    // Lens & aperture (matches iPhone 13 dual-lens Lens24mm / Lens13mm)
+    // Lens & zoom (100% dynamic single source of truth from CMCameraState)
     _availableLenses = [state.availableLenses copy] ?: @[];
-    CMLensInfo *activeLens = nil;
-    for (CMLensInfo *l in _availableLenses) {
-        if (state.activeCameraId.length && [l.cameraId isEqualToString:state.activeCameraId]) {
-            activeLens = l;
-            break;
-        }
-    }
+    CMCameraLens *activeLens = state.activeLens;
+    float realZoom = (state.zoomFactor > 0.1f) ? state.zoomFactor : 1.0f;
     if (activeLens) {
-        float ap = (state.aperture > 0.1f) ? state.aperture : activeLens.maxAperture;
-        t.lensText = (ap > 0.1f)
-            ? [NSString stringWithFormat:@"%umm f/%.1f", activeLens.focalLengthMM, ap]
-            : activeLens.displayLabel;
+        if (activeLens.isFront) {
+            t.lensText = [NSString stringWithFormat:@"%@ %.1fx", CML(@"lens.front"), realZoom];
+        } else if (activeLens.equivalentFocalLengthMm > 0) {
+            t.lensText = [NSString stringWithFormat:@"%umm %.1fx", activeLens.equivalentFocalLengthMm, realZoom];
+        } else {
+            t.lensText = [NSString stringWithFormat:@"%@ %.1fx", activeLens.displayLabel, realZoom];
+        }
     } else if (state.aperture > 0.1f) {
-        t.lensText = [NSString stringWithFormat:@"%.1fx f/%.1f", MAX(0.5f, state.zoomFactor), state.aperture];
+        t.lensText = [NSString stringWithFormat:@"%.1fx f/%.1f", realZoom, state.aperture];
     } else {
-        t.lensText = [NSString stringWithFormat:@"%.1fx", MAX(0.5f, state.zoomFactor)];
+        t.lensText = [NSString stringWithFormat:@"%.1fx", realZoom];
     }
 
     // ISO & WB
@@ -695,13 +734,11 @@
         }
     }
 
-    // Sync Right Control Rail focus & zoom
+    // Sync Right Control Rail (front/rear, dynamic optical stops, real zoom bounds, focus)
     if (state.zoomFactor > 0.1f) {
         _cachedZoomFactor = state.zoomFactor;
-        _rightControlRail.currentZoomFactor = state.zoomFactor;
     }
-    _rightControlRail.autoFocusEnabled = state.focusAuto;
-    _rightControlRail.currentFocusNormalized = state.focusValue;
+    [_rightControlRail syncWithCameraState:state];
 
     [self updateTelemetry:t];
 }
@@ -925,6 +962,33 @@
     }
 }
 
+- (void)handleViewportLongPressAF:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    CGPoint loc = [gr locationInView:_viewportView];
+    CGFloat nx = MAX(0.0, MIN(1.0, loc.x / MAX(1.0, _viewportView.bounds.size.width)));
+    CGFloat ny = MAX(0.0, MIN(1.0, loc.y / MAX(1.0, _viewportView.bounds.size.height)));
+
+    _touchAFReticleView.center = loc;
+    _touchAFReticleView.hidden = NO;
+    _touchAFReticleView.alpha = 1.0;
+    _touchAFReticleView.transform = CGAffineTransformMakeScale(1.25, 1.25);
+    [UIView animateWithDuration:0.18 animations:^{
+        self->_touchAFReticleView.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL finished) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{
+                self->_touchAFReticleView.alpha = 0.0;
+            } completion:^(BOOL done) {
+                self->_touchAFReticleView.hidden = YES;
+            }];
+        });
+    }];
+
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didTapFocusAtNormalizedPoint:)]) {
+        [self.controlDelegate monitorViewController:self didTapFocusAtNormalizedPoint:CGPointMake(nx, ny)];
+    }
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
         return (_renderConfig.zoomScale > 1.05f);
@@ -976,7 +1040,15 @@
         default: break;
     }
     _topBarView.activeSlot = slot;
-    [_parameterWheelView configureForSlot:slot currentValue:curVal isAuto:isAuto];
+    if (slot == CMTopParamSlotLens && _lastCameraState && _lastCameraState.availableLenses.count > 0) {
+        [_parameterWheelView configureForLensPickerWithLenses:_lastCameraState.availableLenses
+                                               activeCameraId:_lastCameraState.activeCameraId
+                                                   zoomFactor:(_lastCameraState.zoomFactor > 0.1f ? _lastCameraState.zoomFactor : (float)_cachedZoomFactor)
+                                                      zoomMin:_lastCameraState.currentZoomMin
+                                                      zoomMax:_lastCameraState.currentZoomMax];
+    } else {
+        [_parameterWheelView configureForSlot:slot currentValue:curVal isAuto:isAuto];
+    }
     _parameterWheelView.hidden = NO;
 }
 
@@ -994,6 +1066,17 @@
 }
 
 #pragma mark - Quick Settings Actions
+
+- (void)handleProfileSegmentChanged:(UISegmentedControl *)seg {
+    CMPreviewProfile profile = CMPreviewProfile1080p30;
+    if (seg.selectedSegmentIndex == 0) profile = CMPreviewProfile1080p24;
+    else if (seg.selectedSegmentIndex == 2) profile = CMPreviewProfile1080p60;
+    _preferredPreviewProfile = profile;
+    [self savePersistedPreferences];
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectPreviewProfile:)]) {
+        [self.controlDelegate monitorViewController:self didSelectPreviewProfile:profile];
+    }
+}
 
 - (void)handleVolumeSliderChanged:(UISlider *)slider {
     _monitorVolume = slider.value;
@@ -1049,31 +1132,26 @@
     switch (slot) {
         case CMTopParamSlotFPS:     _cachedFPS = value; _currentTelemetry.fpsText = label; break;
         case CMTopParamSlotShutter: _cachedShutterAngle = value; _currentTelemetry.shutterText = label; break;
-        case CMTopParamSlotLens:    _cachedZoomFactor = value; _currentTelemetry.lensText = label; break;
+        case CMTopParamSlotLens:    _cachedZoomFactor = value; _rightControlRail.currentZoomFactor = (float)value; break;
         case CMTopParamSlotISO:     _cachedISO = value; _currentTelemetry.isoText = label; break;
         case CMTopParamSlotWB:      _cachedWBKelvin = value; _currentTelemetry.wbText = label; break;
         default: break;
     }
     [_topBarView updateWithTelemetry:_currentTelemetry];
-    if (slot == CMTopParamSlotLens && _availableLenses.count > 0) {
-        // Match closest optical lens cameraId (e.g. Lens13mm for 0.5x, Lens24mm for 1.0x)
-        CMLensInfo *bestLens = nil;
-        float bestDiff = 999.0f;
-        for (CMLensInfo *l in _availableLenses) {
-            if (l.isDisabled || l.isUnavailable) continue;
-            float diff = fabsf(l.opticalZoomFactor - (float)value);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                bestLens = l;
-            }
+    if (slot == CMTopParamSlotLens) {
+        // Continuous zoom only — never guess physical lens or touch front camera!
+        if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+            [self.controlDelegate monitorViewController:self didSelectZoomFactor:(float)value];
         }
-        if (bestLens && bestDiff < 0.35f &&
-            [self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectLensCameraId:)]) {
-            [self.controlDelegate monitorViewController:self didSelectLensCameraId:bestLens.cameraId];
-        }
-    }
-    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didChangeCameraParam:value:)]) {
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didChangeCameraParam:value:)]) {
         [self.controlDelegate monitorViewController:self didChangeCameraParam:slot value:value];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectLensCameraId:(NSString *)cameraId {
+    if (cameraId.length == 0) return;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectLensCameraId:)]) {
+        [self.controlDelegate monitorViewController:self didSelectLensCameraId:cameraId];
     }
 }
 
@@ -1240,6 +1318,42 @@
             };
             break;
         }
+        case CMMonitorToolLUT: {
+            NSArray<NSString *> *cubePaths = [self discoverLocalCubeLUTPaths];
+            if (cubePaths.count == 0) {
+                [self showNonBlockingToast:CML(@"toast.lut_folder_hint") isError:NO];
+                return;
+            }
+            NSMutableArray<NSString *> *opts = [NSMutableArray arrayWithObject:CML(@"tool.cfg.lut_none")];
+            NSUInteger maxItems = MIN((NSUInteger)4, cubePaths.count);
+            NSInteger selIdx = 0;
+            for (NSUInteger i = 0; i < maxItems; i++) {
+                NSString *name = [[cubePaths[i] lastPathComponent] stringByDeletingPathExtension];
+                [opts addObject:name];
+                if (_renderConfig.lutEnabled && _metalRenderer.loadedLUTName && [name isEqualToString:_metalRenderer.loadedLUTName]) {
+                    selIdx = (NSInteger)(i + 1);
+                }
+            }
+            barW = MIN(420.0, MAX(260.0, opts.count * 84.0));
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.lut_title")
+                                           options:opts
+                                     selectedIndex:selIdx];
+            _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s) return;
+                s->_toolMiniConfigBar.hidden = YES;
+                if (idx == 0) {
+                    s->_renderConfig.lutEnabled = NO;
+                    [s syncAllViewsWithRenderConfig];
+                } else if (idx - 1 < (NSInteger)cubePaths.count) {
+                    if (s->_cameraLutActive) {
+                        [s showNonBlockingToast:[NSString stringWithFormat:CML(@"toast.double_lut_warn"), s->_cameraLutName ?: @"Camera"] isError:NO];
+                    }
+                    [s loadLUTAtPath:cubePaths[(NSUInteger)(idx - 1)] error:nil];
+                }
+            };
+            break;
+        }
         default:
             return;
     }
@@ -1297,19 +1411,38 @@
     [self showNonBlockingToast:CML(@"toast.rec_hold_hint") isError:NO];
 }
 
+- (void)rightControlRailDidToggleFrontRearCamera:(CMRightControlRail *)rail {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewControllerDidToggleFrontRearCamera:)]) {
+        [self.controlDelegate monitorViewControllerDidToggleFrontRearCamera:self];
+    }
+}
+
 - (void)rightControlRail:(CMRightControlRail *)rail didSelectZoomPreset:(float)zoomFactor {
     _cachedZoomFactor = zoomFactor;
-    for (CMLensInfo *l in _availableLenses) {
-        if (!l.isDisabled && !l.isUnavailable && fabsf(l.opticalZoomFactor - zoomFactor) < 0.25f) {
-            if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectLensCameraId:)]) {
-                [self.controlDelegate monitorViewController:self didSelectLensCameraId:l.cameraId];
-            }
-            break;
-        }
-    }
     if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
         [self.controlDelegate monitorViewController:self didSelectZoomFactor:zoomFactor];
     }
+}
+
+- (NSArray<NSString *> *)discoverLocalCubeLUTPaths {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSArray<NSString *> *dirs = @[
+        [docs stringByAppendingPathComponent:@"LUTs"],
+        docs ?: @"",
+        [[NSBundle mainBundle] resourcePath] ?: @""
+    ];
+    for (NSString *dir in dirs) {
+        if (dir.length == 0) continue;
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *item in items) {
+            if ([[item.pathExtension lowercaseString] isEqualToString:@"cube"]) {
+                [paths addObject:[dir stringByAppendingPathComponent:item]];
+            }
+        }
+    }
+    return paths;
 }
 
 - (void)rightControlRail:(CMRightControlRail *)rail didChangeFocusNormalized:(float)focusValue {

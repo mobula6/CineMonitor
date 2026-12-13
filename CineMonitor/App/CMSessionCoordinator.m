@@ -90,11 +90,11 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _perfLogFile = fopen(logPath.UTF8String, "w");
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.3.0 session coordinator initialized\n");
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.0 session coordinator initialized\n");
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.3.0 initialized"];
+                                        message:@"CineMonitor v0.4.0 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
@@ -380,6 +380,10 @@ static NSString *CMSessionStateName(CMSessionState state) {
             self.previewRequestedForCurrentSession = YES;
             [self logLine:@"[SESSION] Connected -> requesting preview stream per profile"];
             [controller startPreviewWithFPS:0 audioChannels:2];
+
+            if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_LENS_ZOOM"] isEqualToString:@"1"]) {
+                [self scheduleLensAndZoomVerification];
+            }
         }
     }
 
@@ -532,7 +536,65 @@ static NSString *CMSessionStateName(CMSessionState state) {
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectLensCameraId:(NSString *)cameraId {
-    [self.remoteController setActiveCameraId:cameraId isAuto:NO];
+    [self.remoteController selectCameraId:cameraId];
+}
+
+- (void)monitorViewControllerDidToggleFrontRearCamera:(CMMonitorViewController *)vc {
+    [self.remoteController toggleFrontRearCamera];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didTapFocusAtNormalizedPoint:(CGPoint)normalizedPoint {
+    [self.remoteController tapFocusAtNormalizedPointX:(float)normalizedPoint.x y:(float)normalizedPoint.y];
+}
+
+- (void)scheduleLensAndZoomVerification {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        CMCameraState *st = s.remoteController.cameraState;
+        NSMutableArray<NSString *> *desc = [NSMutableArray array];
+        for (CMCameraLens *l in st.availableLenses) {
+            [desc addObject:[NSString stringWithFormat:@"%@(%@,front=%d,opt=%.1fx,z=%.1f..%.1f)",
+                             l.cameraId, l.displayName, l.isFront ? 1 : 0,
+                             l.opticalZoomFactor, l.minZoomFactor, l.maxZoomFactor]];
+        }
+        [s logLine:[NSString stringWithFormat:@"[LENS_TEST] lenses=%@ | stops=%@ | active=%@(front=%d) zoom=%.2fx range=%.2f..%.2f",
+                    [desc componentsJoinedByString:@", "],
+                    [st.rearOpticalZoomStops componentsJoinedByString:@"/"],
+                    st.activeCameraId ?: @"", st.isFrontCameraActive ? 1 : 0,
+                    st.zoomFactor, st.currentZoomMin, st.currentZoomMax]];
+
+        // Step 1: Continuous zoom 0.5x -> 0.8x -> 1.0x -> 1.5x -> 2.0x (verify 1.0x NEVER switches to front)
+        NSArray<NSNumber *> *zoomSteps = @[@0.5, @0.8, @1.0, @1.5, @2.0, @1.0];
+        for (NSUInteger i = 0; i < zoomSteps.count; i++) {
+            float targetZ = zoomSteps[i].floatValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 2 + 1) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [s.remoteController setZoomFactor:targetZ];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 2 + 2) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                CMCameraState *cur = s.remoteController.cameraState;
+                [s logLine:[NSString stringWithFormat:@"[ZOOM_TEST] target=%.2fx -> actual=%.2fx active=%@ front=%d",
+                            targetZ, cur.zoomFactor, cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0]];
+            });
+        }
+
+        // Step 2: Front <-> Rear toggle test
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController toggleFrontRearCamera];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *cur = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[FRONT_TEST] after toggle1 -> active=%@ front=%d zoom=%.2fx",
+                        cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0, cur.zoomFactor]];
+            [s.remoteController toggleFrontRearCamera];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CMCameraState *cur = s.remoteController.cameraState;
+            [s logLine:[NSString stringWithFormat:@"[FRONT_TEST] after toggle2 -> active=%@ front=%d zoom=%.2fx",
+                        cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0, cur.zoomFactor]];
+        });
+    });
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue {

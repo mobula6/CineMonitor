@@ -384,6 +384,17 @@ bool cm_pb_encode_write_light(cm_pb_buf_t *out, uint64_t msg_id, bool enabled, u
     return ok;
 }
 
+bool cm_pb_encode_write_lut(cm_pb_buf_t *out, uint64_t msg_id, const char *lut_name, bool display_lut, bool record_lut) {
+    cm_pb_buf_t v;
+    cm_pb_buf_init(&v);
+    if (lut_name && lut_name[0]) pb_write_str(&v, 1, lut_name);
+    if (display_lut) pb_write_uint64(&v, 2, 1);
+    if (record_lut) pb_write_uint64(&v, 3, 1);
+    bool ok = !v.oom && wrap_write_property(out, msg_id, CM_PB_PROP_LUT, &v);
+    cm_pb_buf_free(&v);
+    return ok;
+}
+
 // ---------------------------------------------------------------------------
 // Decoder primitives
 // ---------------------------------------------------------------------------
@@ -582,6 +593,7 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                 case CM_PB_PROP_CAM_EXPOSURE_COMP:
                     if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->ev_metering = (cm_pb_metering_mode_t)sv;
                     else if (sf == 2 && swt == WT_32BIT && rd_float(&sr, &sfv)) p->exposure_comp_stops = sfv;
+                    else if (sf == 3 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->ev_bias_enabled = (sv != 0);
                     else handled = false;
                     break;
                 case CM_PB_PROP_CAM_WHITE_BALANCE:
@@ -634,6 +646,8 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                         if (p->camera_count < 8) {
                             decode_camera_info(ssp, ssl, &p->cameras[p->camera_count++]);
                         }
+                    } else if (sf == 2 && swt == WT_VARINT && rd_varint(&sr, &sv)) {
+                        p->available_cams_auto_supported = (sv != 0);
                     } else handled = false;
                     break;
                 case CM_PB_PROP_AUDIO_SOURCE:
@@ -684,6 +698,13 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                     if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->light_enabled = (sv != 0);
                     else if (sf == 3 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->light_value = (uint32_t)sv;
                     else handled = false;
+                    break;
+                case CM_PB_PROP_AVAILABLE_LUTS:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        if (p->available_lut_count < 16) {
+                            copy_str_field(p->available_luts[p->available_lut_count++], 64, ssp, ssl);
+                        }
+                    } else handled = false;
                     break;
                 case CM_PB_PROP_LUT:
                     if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) copy_str_field(p->selected_lut, sizeof(p->selected_lut), ssp, ssl);

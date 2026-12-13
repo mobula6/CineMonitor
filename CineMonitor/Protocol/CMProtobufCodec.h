@@ -177,6 +177,7 @@ typedef struct {
     // Exposure Comp (9)
     cm_pb_metering_mode_t ev_metering;
     float exposure_comp_stops;
+    bool ev_bias_enabled;
 
     // White Balance (10)
     cm_pb_metering_mode_t wb_metering;
@@ -221,6 +222,7 @@ typedef struct {
     // Available Cams (22)
     cm_pb_camera_info_t cameras[8];
     size_t camera_count;
+    bool available_cams_auto_supported;
 
     // Audio Source (24)
     char audio_source_name[64];
@@ -241,6 +243,10 @@ typedef struct {
     // Light (40)
     bool light_enabled;
     uint32_t light_value;
+
+    // Available LUTs (41)
+    char available_luts[16][64];
+    size_t available_lut_count;
 
     // LUT (42)
     char selected_lut[64];
@@ -329,6 +335,7 @@ bool cm_pb_encode_write_framerate(cm_pb_buf_t *out, uint64_t msg_id, uint32_t nu
 bool cm_pb_encode_write_poi(cm_pb_buf_t *out, uint64_t msg_id, cm_pb_poi_type_t type, float x, float y);
 bool cm_pb_encode_write_stabilization(cm_pb_buf_t *out, uint64_t msg_id, int32_t level);
 bool cm_pb_encode_write_light(cm_pb_buf_t *out, uint64_t msg_id, bool enabled, uint32_t value);
+bool cm_pb_encode_write_lut(cm_pb_buf_t *out, uint64_t msg_id, const char *lut_name, bool display_lut, bool record_lut);
 
 // ---------------------------------------------------------------------------
 // Decoder (parses SubordinateMessages and invokes cb for each SubordinateMessage)

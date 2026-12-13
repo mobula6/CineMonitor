@@ -58,6 +58,9 @@
 
 @property (nonatomic, strong) NSArray<NSNumber *> *presetValues;
 @property (nonatomic, strong) NSArray<NSString *> *presetTitles;
+@property (nonatomic, copy) NSArray<CMCameraLens *> *dynamicLenses;
+@property (nonatomic, copy, nullable) NSString *activeLensCameraId;
+@property (nonatomic, assign) BOOL lensPickerMode;
 @property (nonatomic, assign) double minValue;
 @property (nonatomic, assign) double maxValue;
 @property (nonatomic, assign) double stepValue;
@@ -139,6 +142,8 @@ static const CGFloat kCMTickSpacing = 12.0;
 - (void)configureForSlot:(CMTopParamSlot)slot currentValue:(double)currentValue isAuto:(BOOL)isAuto {
     _activeSlot = slot;
     _isAuto = isAuto;
+    _lensPickerMode = NO;
+    _dynamicLenses = @[];
 
     NSString *title = @"PARAM";
     switch (slot) {
@@ -157,10 +162,11 @@ static const CGFloat kCMTickSpacing = 12.0;
             _supportsAuto = YES;
             break;
         case CMTopParamSlotLens:
+            // Fallback when camera state has not yet reported physical lenses
             title = CML(@"wheel.title.lens");
-            _presetValues = @[@0.5, @1.0, @2.0, @3.0];
-            _presetTitles = @[@"13mm 0.5x", @"24mm 1x", @"48mm 2x", @"77mm 3x"];
-            _minValue = 0.5; _maxValue = 6.0; _stepValue = 0.1;
+            _presetValues = @[@1.0];
+            _presetTitles = @[@"1.0x"];
+            _minValue = 0.5; _maxValue = 10.0; _stepValue = 0.1;
             _supportsAuto = NO;
             break;
         case CMTopParamSlotISO:
@@ -185,6 +191,41 @@ static const CGFloat kCMTickSpacing = 12.0;
     _titleLabel.attributedText = [CMTheme microLabelString:title color:[CMTheme textSecondaryColor]];
     _autoButton.hidden = !_supportsAuto;
     [self updateAutoButtonStyle];
+    [self rebuildPresetButtons];
+    [self updateLiveValueText];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [self scrollRulerToValue:_currentValue animated:NO];
+}
+
+- (void)configureForLensPickerWithLenses:(NSArray<CMCameraLens *> *)lenses
+                          activeCameraId:(nullable NSString *)activeCameraId
+                              zoomFactor:(float)zoomFactor
+                                 zoomMin:(float)zoomMin
+                                 zoomMax:(float)zoomMax {
+    _activeSlot = CMTopParamSlotLens;
+    _lensPickerMode = YES;
+    _isAuto = NO;
+    _supportsAuto = NO;
+    _dynamicLenses = [lenses copy] ?: @[];
+    _activeLensCameraId = [activeCameraId copy];
+
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *vals = [NSMutableArray array];
+    for (CMCameraLens *lens in _dynamicLenses) {
+        [titles addObject:(lens.displayName.length ? lens.displayName : lens.displayLabel)];
+        [vals addObject:@(lens.opticalZoomFactor > 0.05f ? lens.opticalZoomFactor : 1.0f)];
+    }
+    _presetTitles = titles;
+    _presetValues = vals;
+
+    _minValue = fmax(0.25, (double)zoomMin);
+    _maxValue = fmax(_minValue + 0.1, (double)zoomMax);
+    _stepValue = 0.1;
+    _currentValue = fmax(_minValue, fmin(_maxValue, (double)zoomFactor));
+
+    _titleLabel.attributedText = [CMTheme microLabelString:CML(@"lens.menu_title") color:[CMTheme textSecondaryColor]];
+    _autoButton.hidden = YES;
     [self rebuildPresetButtons];
     [self updateLiveValueText];
     [self setNeedsLayout];
@@ -291,6 +332,16 @@ static const CGFloat kCMTickSpacing = 12.0;
 }
 
 - (void)updatePresetHighlights {
+    if (_lensPickerMode) {
+        for (NSUInteger i = 0; i < _presetButtons.count && i < _dynamicLenses.count; i++) {
+            CMCameraLens *lens = _dynamicLenses[i];
+            BOOL match = (_activeLensCameraId.length > 0 && [lens.cameraId isEqualToString:_activeLensCameraId]);
+            UIButton *b = _presetButtons[i];
+            b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
+        }
+        return;
+    }
     for (NSUInteger i = 0; i < _presetButtons.count; i++) {
         double pv = _presetValues[i].doubleValue;
         BOOL match = (fabs(pv - _currentValue) <= (_stepValue * 0.45));
@@ -353,6 +404,16 @@ static const CGFloat kCMTickSpacing = 12.0;
 #pragma mark - Actions
 
 - (void)handlePresetTap:(UIButton *)sender {
+    if (_lensPickerMode) {
+        if (sender.tag < 0 || (NSUInteger)sender.tag >= _dynamicLenses.count) return;
+        CMCameraLens *lens = _dynamicLenses[(NSUInteger)sender.tag];
+        _activeLensCameraId = [lens.cameraId copy];
+        [self updatePresetHighlights];
+        if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectLensCameraId:)]) {
+            [self.delegate parameterWheel:self didSelectLensCameraId:lens.cameraId];
+        }
+        return;
+    }
     if (sender.tag < 0 || (NSUInteger)sender.tag >= _presetValues.count) return;
     _currentValue = _presetValues[sender.tag].doubleValue;
     if (_isAuto && _supportsAuto) {

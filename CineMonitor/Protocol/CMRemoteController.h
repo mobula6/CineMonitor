@@ -85,12 +85,29 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setTint:(int32_t)tint isAuto:(BOOL)isAuto;
 - (void)setExposureCompensation:(float)stops;
 - (void)setFocusValue:(float)value isAuto:(BOOL)isAuto;
+- (void)setFocusLocked:(BOOL)locked;
 - (void)tapFocusAtNormalizedPointX:(float)x y:(float)y;
+- (void)lockExposureAndFocusAtNormalizedPointX:(float)x y:(float)y;
+- (void)unlockFocusAndExposure;
+
+/// Stepless continuous camera zoom with 80ms coalescing throttle + guaranteed final commit.
+/// Automatically hands off between rear physical lenses (e.g. Wide <-> Ultra-Wide) when needed,
+/// and NEVER switches to the front camera.
 - (void)setZoomFactor:(float)zoomFactor;
+
+/// Switch to a specific physical cameraId from `cameraState.availableLenses`,
+/// then automatically re-read zoom range, focal length, aperture, focus & exposure ranges.
+- (void)selectCameraId:(NSString *)cameraId;
 - (void)setActiveCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto;
+
+/// Independent front/rear camera switching (remembers last active rear lens).
+- (void)switchToFrontCamera:(BOOL)front;
+- (void)toggleFrontRearCamera;
+
 - (void)setFrameRateNum:(uint32_t)num den:(uint32_t)den;
 - (void)setStabilizationLevel:(int32_t)level;
 - (void)setTorchEnabled:(BOOL)enabled level:(uint32_t)level;
+- (void)setLUTName:(nullable NSString *)lutName display:(BOOL)display record:(BOOL)record;
 
 @end
 

@@ -600,10 +600,15 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
         _primaryAppMid    = @"application0";
         _dbgLastPt        = -1;
 
-        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if (docs.count > 0) {
-            _dbgLogPath = [docs.firstObject stringByAppendingPathComponent:@"cinemonitor_media_dbg.log"];
-            [@"" writeToFile:_dbgLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        // Only open 1Hz disk debug log when explicitly opted-in via CM_MEDIA_DBG_LOG=1
+        // (avoids unnecessary 1Hz NAND flash wakeups during multi-hour production shoots).
+        NSDictionary<NSString *, NSString *> *initEnv = [NSProcessInfo processInfo].environment;
+        if ([initEnv[@"CM_MEDIA_DBG_LOG"] isEqualToString:@"1"]) {
+            NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            if (docs.count > 0) {
+                _dbgLogPath = [docs.firstObject stringByAppendingPathComponent:@"cinemonitor_media_dbg.log"];
+                [@"" writeToFile:_dbgLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
         }
 
         _h264Depack = cm_h264_depack_create((__bridge void *)self,
@@ -1185,33 +1190,33 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
         CMMediaStatsHandler handler = strongSelf.statsHandler;
         if (handler) handler(st);
 
-        // 1Hz unified bucketed diagnostic line (stderr + Documents/cinemonitor_media_dbg.log)
-        NSString *dbgLine = [NSString stringWithFormat:
-                             @"[MEDIA_DBG] udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu | auOk=%llu auInc=%llu auWait=%llu auBp=%llu | decSent=%llu decOut=%llu decCor=%llu decMs=%.2f/%.2f/%.2f q=%d | pli=%llu recMs=%.0f/%.0f | aRx=%llu aUnd=%llu aOvr=%llu\n",
-                             (unsigned long long)pipe.udpPacketsRx,
-                             (unsigned long long)pipe.srtpOk,
-                             (unsigned long long)pipe.srtpFail,
-                             (unsigned long long)pipe.rtpVideoRx,
-                             (unsigned long long)pipe.rtpSeqGaps,
-                             (unsigned long long)pipe.rtpReordered,
-                             (unsigned long long)pipe.rtpDuplicates,
-                             (unsigned long long)pipe.rtpSeqWraps,
-                             (unsigned long long)pipe.auAssembledOk,
-                             (unsigned long long)pipe.auDroppedIncomplete,
-                             (unsigned long long)pipe.auDroppedWaitingIrap,
-                             (unsigned long long)pipe.auDroppedBackpressure,
-                             (unsigned long long)pipe.hevcFramesSent,
-                             (unsigned long long)pipe.hevcFramesOut,
-                             (unsigned long long)pipe.hevcFramesCorrupt,
-                             pipe.hevcDecodeAvgMs, pipe.hevcDecodeP95Ms, pipe.hevcDecodeMaxMs,
-                             pipe.decodeQueueDepth,
-                             (unsigned long long)pipe.pliSentCount,
-                             pipe.keyframeRecoveryAvgMs, pipe.keyframeRecoveryMaxMs,
-                             (unsigned long long)pipe.audioFramesRx,
-                             (unsigned long long)pipe.audioUnderruns,
-                             (unsigned long long)pipe.audioOverruns];
-        fprintf(stderr, "%s", dbgLine.UTF8String);
+        // Only format & emit 1Hz stderr/file debug line when _dbgLogPath is enabled
         if (strongSelf->_dbgLogPath) {
+            NSString *dbgLine = [NSString stringWithFormat:
+                                 @"[MEDIA_DBG] udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu | auOk=%llu auInc=%llu auWait=%llu auBp=%llu | decSent=%llu decOut=%llu decCor=%llu decMs=%.2f/%.2f/%.2f q=%d | pli=%llu recMs=%.0f/%.0f | aRx=%llu aUnd=%llu aOvr=%llu\n",
+                                 (unsigned long long)pipe.udpPacketsRx,
+                                 (unsigned long long)pipe.srtpOk,
+                                 (unsigned long long)pipe.srtpFail,
+                                 (unsigned long long)pipe.rtpVideoRx,
+                                 (unsigned long long)pipe.rtpSeqGaps,
+                                 (unsigned long long)pipe.rtpReordered,
+                                 (unsigned long long)pipe.rtpDuplicates,
+                                 (unsigned long long)pipe.rtpSeqWraps,
+                                 (unsigned long long)pipe.auAssembledOk,
+                                 (unsigned long long)pipe.auDroppedIncomplete,
+                                 (unsigned long long)pipe.auDroppedWaitingIrap,
+                                 (unsigned long long)pipe.auDroppedBackpressure,
+                                 (unsigned long long)pipe.hevcFramesSent,
+                                 (unsigned long long)pipe.hevcFramesOut,
+                                 (unsigned long long)pipe.hevcFramesCorrupt,
+                                 pipe.hevcDecodeAvgMs, pipe.hevcDecodeP95Ms, pipe.hevcDecodeMaxMs,
+                                 pipe.decodeQueueDepth,
+                                 (unsigned long long)pipe.pliSentCount,
+                                 pipe.keyframeRecoveryAvgMs, pipe.keyframeRecoveryMaxMs,
+                                 (unsigned long long)pipe.audioFramesRx,
+                                 (unsigned long long)pipe.audioUnderruns,
+                                 (unsigned long long)pipe.audioOverruns];
+            fprintf(stderr, "%s", dbgLine.UTF8String);
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:strongSelf->_dbgLogPath];
             if (fh) {
                 [fh seekToEndOfFile];

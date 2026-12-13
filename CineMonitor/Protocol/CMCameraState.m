@@ -6,17 +6,105 @@
 #import "CMCameraState.h"
 #import <QuartzCore/QuartzCore.h>
 
-@implementation CMLensInfo
+@implementation CMCameraLens
+
+- (BOOL)isAutoLens {
+    return [self.cameraId isEqualToString:@"LensAuto"];
+}
+
+- (BOOL)isFront {
+    if (self.lensType == 4 || self.lensType == 7) return YES;
+    NSString *lower = self.cameraId.lowercaseString;
+    if ([lower containsString:@"front"] || [lower containsString:@"selfie"]) return YES;
+    return NO;
+}
+
+- (CMCameraLensKind)lensKind {
+    if (self.isAutoLens) return CMCameraLensKindAuto;
+    switch (self.lensType) {
+        case 1:
+        case 5:
+            return CMCameraLensKindUltraWide;
+        case 2:
+            return CMCameraLensKindWideMain;
+        case 3:
+        case 6:
+            return CMCameraLensKindTelephoto;
+        case 4:
+        case 7:
+            return CMCameraLensKindFront;
+        default:
+            if (self.isFront) return CMCameraLensKindFront;
+            if (self.opticalZoomFactor > 0.0f && self.opticalZoomFactor < 0.85f) return CMCameraLensKindUltraWide;
+            if (self.opticalZoomFactor >= 1.7f) return CMCameraLensKindTelephoto;
+            if (self.opticalZoomFactor > 0.0f) return CMCameraLensKindWideMain;
+            return CMCameraLensKindUnknown;
+    }
+}
+
+- (uint32_t)equivalentFocalLengthMm {
+    return self.focalLengthMM;
+}
+
+- (float)minZoomFactor {
+    if (self.zoomMin > 0.0f) return self.zoomMin;
+    return (self.opticalZoomFactor > 0.0f) ? self.opticalZoomFactor : 1.0f;
+}
+
+- (float)maxZoomFactor {
+    if (self.zoomMax >= self.minZoomFactor && self.zoomMax > 0.0f) return self.zoomMax;
+    return self.minZoomFactor;
+}
+
+- (BOOL)supportsContinuousZoom {
+    return (self.maxZoomFactor > self.minZoomFactor + 0.05f);
+}
+
+- (BOOL)supportsManualFocus {
+    return !self.isFront;
+}
+
+- (NSString *)formattedZoomBadge {
+    float z = (self.opticalZoomFactor > 0.0f) ? self.opticalZoomFactor : self.minZoomFactor;
+    if (fabsf(z - roundf(z)) < 0.05f) {
+        return [NSString stringWithFormat:@"%.0fx", z];
+    }
+    return [NSString stringWithFormat:@"%.1fx", z];
+}
+
+- (NSString *)displayName {
+    switch (self.lensKind) {
+        case CMCameraLensKindUltraWide:
+            return self.focalLengthMM > 0
+                ? [NSString stringWithFormat:@"超广角 %@ (%umm)", [self formattedZoomBadge], (unsigned)self.focalLengthMM]
+                : [NSString stringWithFormat:@"超广角 %@", [self formattedZoomBadge]];
+        case CMCameraLensKindWideMain:
+            return self.focalLengthMM > 0
+                ? [NSString stringWithFormat:@"广角主摄 %@ (%umm)", [self formattedZoomBadge], (unsigned)self.focalLengthMM]
+                : [NSString stringWithFormat:@"广角主摄 %@", [self formattedZoomBadge]];
+        case CMCameraLensKindTelephoto:
+            return self.focalLengthMM > 0
+                ? [NSString stringWithFormat:@"长焦 %@ (%umm)", [self formattedZoomBadge], (unsigned)self.focalLengthMM]
+                : [NSString stringWithFormat:@"长焦 %@", [self formattedZoomBadge]];
+        case CMCameraLensKindFront:
+            return self.focalLengthMM > 0
+                ? [NSString stringWithFormat:@"前置 (%umm)", (unsigned)self.focalLengthMM]
+                : @"前置摄像头";
+        case CMCameraLensKindAuto:
+            return @"自动镜头";
+        default:
+            return self.cameraId ?: @"镜头";
+    }
+}
 
 - (NSString *)displayLabel {
+    if (self.isFront) return @"前置";
+    if (self.isAutoLens) return @"AUTO";
     if (self.focalLengthMM > 0) {
         return [NSString stringWithFormat:@"%umm", (unsigned)self.focalLengthMM];
     }
     if (self.opticalZoomFactor > 0.0f) {
-        if (fabsf(self.opticalZoomFactor - roundf(self.opticalZoomFactor)) < 0.05f) {
-            return [NSString stringWithFormat:@"%.0fx", self.opticalZoomFactor];
-        }
-        return [NSString stringWithFormat:@"%.1fx", self.opticalZoomFactor];
+        return [self formattedZoomBadge];
     }
     return self.cameraId ?: @"--";
 }
@@ -30,6 +118,7 @@
     if (self) {
         _supportedVideoCodecs = @[];
         _availableLenses = @[];
+        _availableLUTs = @[];
         _fpsNum = 30;
         _fpsDen = 1;
         _isoMin = 32;
@@ -67,6 +156,90 @@
 
 - (nullable NSString *)cameraLutName {
     return self.cameraLutEnabled ? self.selectedLUT : nil;
+}
+
+- (nullable CMCameraLens *)activeLens {
+    if (self.activeCameraId.length == 0) return self.availableLenses.firstObject;
+    for (CMCameraLens *lens in self.availableLenses) {
+        if ([lens.cameraId isEqualToString:self.activeCameraId]) {
+            return lens;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isFrontCameraActive {
+    CMCameraLens *active = self.activeLens;
+    if (active) return active.isFront;
+    NSString *lower = self.activeCameraId.lowercaseString;
+    return ([lower containsString:@"front"] || [lower containsString:@"selfie"]);
+}
+
+- (BOOL)hasFrontCamera {
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (lens.isFront && !lens.isDisabled && !lens.isUnavailable) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)hasRearCamera {
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (!lens.isFront && !lens.isAutoLens && !lens.isDisabled && !lens.isUnavailable) return YES;
+    }
+    return NO;
+}
+
+- (float)currentZoomMin {
+    CMCameraLens *active = self.activeLens;
+    if (active && active.isFront) {
+        return active.minZoomFactor;
+    }
+    // For rear camera, expose the full rear physical range (e.g. 0.5x..15x on iPhone 13)
+    // so dragging below 1.0x seamlessly hands off to the rear ultra-wide lens.
+    float rearMin = 0.0f;
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (!lens.isFront && !lens.isAutoLens && !lens.isDisabled && !lens.isUnavailable) {
+            float m = lens.minZoomFactor;
+            if (m > 0.0f && (rearMin <= 0.0f || m < rearMin)) {
+                rearMin = m;
+            }
+        }
+    }
+    if (rearMin > 0.0f) return rearMin;
+    return active ? active.minZoomFactor : 1.0f;
+}
+
+- (float)currentZoomMax {
+    CMCameraLens *active = self.activeLens;
+    if (active && active.isFront) {
+        return active.maxZoomFactor;
+    }
+    float rearMax = 0.0f;
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (!lens.isFront && !lens.isAutoLens && !lens.isDisabled && !lens.isUnavailable) {
+            if (lens.maxZoomFactor > rearMax) {
+                rearMax = lens.maxZoomFactor;
+            }
+        }
+    }
+    if (rearMax > 0.0f) return rearMax;
+    return active ? active.maxZoomFactor : 1.0f;
+}
+
+- (NSArray<NSNumber *> *)rearOpticalZoomStops {
+    NSMutableArray<NSNumber *> *stops = [NSMutableArray array];
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (lens.isFront || lens.isAutoLens || lens.isDisabled || lens.isUnavailable) continue;
+        float z = (lens.opticalZoomFactor > 0.0f) ? lens.opticalZoomFactor : lens.minZoomFactor;
+        if (z <= 0.0f) continue;
+        BOOL exists = NO;
+        for (NSNumber *n in stops) {
+            if (fabsf(n.floatValue - z) < 0.05f) { exists = YES; break; }
+        }
+        if (!exists) [stops addObject:@(z)];
+    }
+    [stops sortUsingSelector:@selector(compare:)];
+    return stops;
 }
 
 - (void)applyDecodedProperty:(const cm_pb_property_t *)prop {
@@ -119,6 +292,7 @@
 
         case CM_PB_PROP_CAM_EXPOSURE_COMP:
             self.exposureCompStops = prop->exposure_comp_stops;
+            self.exposureBiasEnabled = prop->ev_bias_enabled;
             break;
 
         case CM_PB_PROP_CAM_WHITE_BALANCE:
@@ -134,6 +308,7 @@
         case CM_PB_PROP_CAM_FOCUS:
             self.focusAuto = prop->focus_is_auto;
             self.focusLocked = prop->focus_is_locked;
+            if (!prop->focus_is_locked) self.aeAfLocked = NO;
             if (prop->has_focus_value) self.focusValue = prop->focus_value;
             break;
 
@@ -179,10 +354,12 @@
             break;
 
         case CM_PB_PROP_AVAILABLE_CAMS: {
-            NSMutableArray<CMLensInfo *> *lenses = [NSMutableArray arrayWithCapacity:prop->camera_count];
+            self.supportsAutoLensSwitching = prop->available_cams_auto_supported;
+            NSMutableArray<CMCameraLens *> *lenses = [NSMutableArray arrayWithCapacity:prop->camera_count];
             for (size_t i = 0; i < prop->camera_count; i++) {
                 const cm_pb_camera_info_t *c = &prop->cameras[i];
-                CMLensInfo *info = [[CMLensInfo alloc] init];
+                if (c->is_disabled || c->is_unavailable || c->id[0] == '\0') continue;
+                CMCameraLens *info = [[CMCameraLens alloc] init];
                 info.cameraId = [NSString stringWithUTF8String:c->id];
                 info.lensType = c->lens_type;
                 info.focalLengthMM = c->focal_length_mm;
@@ -194,6 +371,16 @@
                 info.isUnavailable = c->is_unavailable;
                 [lenses addObject:info];
             }
+            // Stable order: Rear physical lenses (widest -> longest), then Front lenses, then Auto.
+            [lenses sortUsingComparator:^NSComparisonResult(CMCameraLens *a, CMCameraLens *b) {
+                int rankA = a.isAutoLens ? 2 : (a.isFront ? 1 : 0);
+                int rankB = b.isAutoLens ? 2 : (b.isFront ? 1 : 0);
+                if (rankA != rankB) return (rankA < rankB) ? NSOrderedAscending : NSOrderedDescending;
+                float za = (a.opticalZoomFactor > 0.0f) ? a.opticalZoomFactor : a.minZoomFactor;
+                float zb = (b.opticalZoomFactor > 0.0f) ? b.opticalZoomFactor : b.minZoomFactor;
+                if (fabsf(za - zb) > 0.01f) return (za < zb) ? NSOrderedAscending : NSOrderedDescending;
+                return [a.cameraId compare:b.cameraId];
+            }];
             self.availableLenses = lenses;
             break;
         }
@@ -258,6 +445,17 @@
             self.lightEnabled = prop->light_enabled;
             self.lightValue = prop->light_value;
             break;
+
+        case CM_PB_PROP_AVAILABLE_LUTS: {
+            NSMutableArray<NSString *> *luts = [NSMutableArray arrayWithCapacity:prop->available_lut_count];
+            for (size_t i = 0; i < prop->available_lut_count; i++) {
+                if (prop->available_luts[i][0]) {
+                    [luts addObject:[NSString stringWithUTF8String:prop->available_luts[i]]];
+                }
+            }
+            self.availableLUTs = luts;
+            break;
+        }
 
         case CM_PB_PROP_LUT:
             if (prop->selected_lut[0]) {

@@ -99,6 +99,10 @@
 
 /* 快捷设置面板 */
 "settings.title" = "监看设置与系统工具";
+"settings.preview_profile" = "监看帧率档位（不改变手机录像设置）";
+"settings.profile_24" = "省电 24P";
+"settings.profile_30" = "标准 30P";
+"settings.profile_60" = "流畅 60P";
 "settings.monitor_volume" = "监听音量";
 "settings.screen_brightness" = "屏幕亮度";
 "settings.mute" = "静音";
@@ -110,6 +114,22 @@
 "settings.lang_en" = "English";
 "settings.open_diagnostics" = "打开诊断中心";
 "settings.reset_assist" = "重置监看辅助";
+
+/* v0.4.0 真实镜头、前后摄与无级变焦 */
+"lens.front" = "前置";
+"lens.rear" = "后置";
+"lens.switch_front_rear" = "切换前后摄";
+"lens.ultra_wide" = "超广角";
+"lens.wide" = "广角主摄";
+"lens.tele" = "长焦";
+"lens.front_camera" = "前置摄像头";
+"lens.menu_title" = "物理镜头切换";
+"lens.ev_title" = "曝光补偿 EV";
+"lens.af_lock" = "对焦锁";
+"lens.ae_lock" = "曝光锁";
+"tool.cfg.lut_title" = "本地 3D LUT (.cube)";
+"tool.cfg.lut_none" = "关闭 LUT";
+"toast.lut_folder_hint" = "未找到 .cube 文件，可通过文件共享放入 Documents/LUTs/";
 
 /* 摄影场景提示与错误处理 */
 "toast.double_lut_warn" = "提示：相机端已启用 LUT（%@），开启监看端 LUT 可能导致双重套色";

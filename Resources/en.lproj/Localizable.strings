@@ -99,6 +99,10 @@
 
 /* Quick Settings */
 "settings.title" = "MONITOR SETTINGS & TOOLS";
+"settings.preview_profile" = "Preview FPS Profile (Local Rec Unchanged)";
+"settings.profile_24" = "Eco 24P";
+"settings.profile_30" = "Std 30P";
+"settings.profile_60" = "Smooth 60P";
 "settings.monitor_volume" = "Monitor Volume";
 "settings.screen_brightness" = "Screen Brightness";
 "settings.mute" = "Mute";
@@ -110,6 +114,22 @@
 "settings.lang_en" = "English";
 "settings.open_diagnostics" = "Open Diagnostics Center";
 "settings.reset_assist" = "Reset Assist Tools";
+
+/* v0.4.0 Real Lenses, Front/Rear & Continuous Zoom */
+"lens.front" = "FRONT";
+"lens.rear" = "REAR";
+"lens.switch_front_rear" = "FLIP CAM";
+"lens.ultra_wide" = "Ultra Wide";
+"lens.wide" = "Wide";
+"lens.tele" = "Tele";
+"lens.front_camera" = "Front Cam";
+"lens.menu_title" = "PHYSICAL LENS";
+"lens.ev_title" = "EXPOSURE COMP (EV)";
+"lens.af_lock" = "AF-L";
+"lens.ae_lock" = "AE-L";
+"tool.cfg.lut_title" = "LOCAL 3D LUT (.cube)";
+"tool.cfg.lut_none" = "LUT OFF";
+"toast.lut_folder_hint" = "No .cube files found in Documents/LUTs/";
 
 /* Cinema Toasts & Errors */
 "toast.double_lut_warn" = "Camera LUT (%@) is active; monitor LUT may double-apply color";

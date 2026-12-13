@@ -124,7 +124,20 @@ static OSStatus CMAudioRenderCallback(void *inRefCon,
 
     uint32_t toRead = (avail < inNumberFrames) ? avail : inNumberFrames;
     float gain = rb->lastGain;
-    float targetGain = (isMuted || avail < inNumberFrames) ? 0.0f : vol;
+    float targetGain = (isMuted || vol < 0.001f || avail < inNumberFrames) ? 0.0f : vol;
+
+    // Zero-cost fast path when already silent & muted/zero-volume
+    if (gain == 0.0f && targetGain == 0.0f) {
+        if (toRead > 0) {
+            atomic_store_explicit(&rb->readFrame, r + toRead, memory_order_release);
+        }
+        memset(outBuf, 0, (size_t)inNumberFrames * ch * sizeof(float));
+        if (toRead < inNumberFrames && atomic_load_explicit(&rb->framesRx, memory_order_relaxed) > 0) {
+            atomic_fetch_add_explicit(&rb->underruns, 1, memory_order_relaxed);
+        }
+        return noErr;
+    }
+
     float step = (toRead > 0) ? ((targetGain - gain) / (float)toRead) : 0.0f;
 
     for (uint32_t i = 0; i < toRead; i++) {

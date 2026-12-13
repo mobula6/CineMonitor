@@ -149,11 +149,16 @@ if [ ! -x "$APP/$APP_NAME" ]; then
   exit 1
 fi
 
-echo "[3/5] Copy Info.plist & resources"
+echo "[3/5] Copy Info.plist, lproj localizations & resources"
 cp "$ROOT/Resources/Info.plist" "$APP/Info.plist"
 if ls "$ROOT/Resources/"*.png >/dev/null 2>&1; then
   cp "$ROOT/Resources/"*.png "$APP/"
 fi
+for lproj in "$ROOT/Resources/"*.lproj; do
+  if [ -d "$lproj" ]; then
+    cp -R "$lproj" "$APP/"
+  fi
+done
 plutil -lint "$APP/Info.plist" >/dev/null
 
 echo "[4/5] Ad-hoc sign with ldid"

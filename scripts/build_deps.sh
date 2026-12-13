@@ -84,6 +84,10 @@ fetch_and_extract "libjuice-1.5.2" \
   "libjuice-1.5.2"
 (
   cd "$SRC_CACHE/libjuice-1.5.2"
+  if [ -n "${LIBJUICE_UDP_RCVBUF_BYTES:-}" ]; then
+    echo "  -> Patching libjuice UDP SO_RCVBUF to ${LIBJUICE_UDP_RCVBUF_BYTES} bytes"
+    python3 -c "p='src/udp.c'; s=open(p).read(); s=s.replace('1 * 1024 * 1024', '${LIBJUICE_UDP_RCVBUF_BYTES}'); open(p,'w').write(s)"
+  fi
   cmake -B build-ios "${CMAKE_COMMON[@]}" \
     -DCMAKE_C_FLAGS="${COMMON_CFLAGS}" \
     -DBUILD_SHARED_LIBS=OFF \

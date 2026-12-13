@@ -1,0 +1,129 @@
+/* CineMonitor 简体中文专业摄影监看本地化资源 (zh-Hans) */
+
+/* 顶部状态与参数栏 */
+"hud.no_camera" = "未连接相机";
+"hud.cam_button" = "连接";
+"hud.settings_button" = "设置";
+"hud.param.fps" = "帧率 FPS";
+"hud.param.shutter" = "快门";
+"hud.param.lens" = "镜头 / 变焦";
+"hud.param.iso" = "ISO";
+"hud.param.wb" = "白平衡";
+"hud.param.tint" = "色调 %@";
+"hud.status.stby" = "待机";
+"hud.status.rec" = "录制中";
+"hud.status.waiting_camera" = "等待连接相机";
+"hud.status.waiting_hint" = "点击右上角「连接」或在 iPhone 开启远程摄影机";
+"hud.status.reconnecting_banner" = "画面已冻结 · 正在重新连接 (%ld)";
+"hud.status.connecting" = "正在连接相机...";
+
+/* 底部监看辅助工具 */
+"tool.peak" = "峰值";
+"tool.zebra" = "斑马";
+"tool.false_color" = "伪色";
+"tool.histogram" = "直方图";
+"tool.waveform" = "波形";
+"tool.frame" = "辅助线";
+"tool.lut" = "LUT";
+"tool.transform" = "变换";
+"tool.clean" = "纯净";
+"tool.rail" = "控制轨";
+
+/* 底部工具长按配置 */
+"tool.cfg.peaking_title" = "峰值对焦颜色与模式";
+"tool.cfg.color_red" = "红";
+"tool.cfg.color_green" = "绿";
+"tool.cfg.color_blue" = "蓝";
+"tool.cfg.color_white" = "白";
+"tool.cfg.peaking_mono" = "单色底";
+"tool.cfg.zebra_title" = "斑马纹 IRE 阈值";
+"tool.cfg.hist_title" = "直方图模式";
+"tool.cfg.hist_luma" = "亮度";
+"tool.cfg.hist_rgb" = "RGB";
+"tool.cfg.frame_title" = "画幅辅助线";
+"tool.cfg.off" = "关闭";
+"tool.cfg.transform_title" = "画面变换";
+"tool.cfg.mirror" = "水平镜像";
+"tool.cfg.flip" = "垂直翻转";
+"tool.cfg.rot180" = "旋转 180°";
+"tool.cfg.reset" = "重置";
+
+/* 右侧高频控制轨 */
+"rail.zoom" = "相机变焦";
+"rail.focus" = "对焦";
+"rail.af" = "自动 AF";
+"rail.mf" = "手动 MF";
+"rail.fine" = "精调";
+
+/* 顶部原位参数滚轮 */
+"wheel.title.fps" = "帧率 FPS";
+"wheel.title.shutter" = "快门角度";
+"wheel.title.lens" = "镜头与相机变焦";
+"wheel.title.iso" = "ISO";
+"wheel.title.wb" = "白平衡";
+"wheel.auto" = "自动";
+"wheel.manual" = "手动";
+"wheel.done" = "完成";
+
+/* 示波器与视口叠加 */
+"scope.hist_luma" = "直方图 · 亮度";
+"scope.hist_rgb" = "直方图 · RGB";
+"scope.wave_ire" = "波形图 · IRE";
+"viewport.monitor_zoom_badge" = "监看放大 %.1fx";
+"viewport.frozen_banner" = "画面已冻结 · 正在重新连接";
+"viewport.waiting_title" = "等待相机信号";
+"viewport.waiting_subtitle" = "请确认 iPhone Blackmagic Camera 已开启「远程摄影机」并处于同一局域网";
+
+/* 连接与设备发现页 */
+"conn.title" = "相机连接 · BLACKMAGIC 远程摄影机";
+"conn.scan" = "扫描局域网";
+"conn.close" = "关闭";
+"conn.discovered_header" = "已发现的局域网相机 (_bmd-cam-control._tcp)";
+"conn.scanning_empty" = "正在扫描局域网...\n请确保 iPhone 已打开 Blackmagic Camera 并开启「远程摄影机」。";
+"conn.manual_header" = "手动 IP 连接";
+"conn.host_placeholder" = "相机 IP（例如 192.168.1.10）";
+"conn.port_placeholder" = "端口（默认 2222）";
+"conn.connect_btn" = "连接相机";
+"conn.connect_badge" = "连接";
+"conn.paired_tag" = " · 已配对";
+"conn.last_connected_tag" = " · 上次连接";
+"conn.diag_format" = "本机 Wi-Fi IP：%@\n协议：Blackmagic 远程摄影机 WS + WebRTC";
+"conn.ip_unavailable" = "未连接 Wi-Fi";
+"conn.retry_btn" = "重试连接";
+"conn.repair_btn" = "重新配对";
+"conn.pin_title" = "需要配对码 · %@";
+"conn.pin_placeholder" = "输入相机配对码 (PIN)";
+"conn.pin_cancel" = "取消";
+"conn.pin_submit" = "配对并连接";
+"conn.pin_invalid" = "配对码错误，请核对后重试";
+
+/* 快捷设置面板 */
+"settings.title" = "监看设置与系统工具";
+"settings.monitor_volume" = "监听音量";
+"settings.screen_brightness" = "屏幕亮度";
+"settings.mute" = "静音";
+"settings.unmute" = "取消静音";
+"settings.rec_safety_lock" = "录制防误触锁（长按 0.35 秒停录）";
+"settings.auto_connect" = "启动自动连接上次相机";
+"settings.language" = "界面语言";
+"settings.lang_zh" = "简体中文";
+"settings.lang_en" = "English";
+"settings.open_diagnostics" = "打开诊断中心";
+"settings.reset_assist" = "重置监看辅助";
+
+/* 摄影场景提示与错误处理 */
+"toast.double_lut_warn" = "提示：相机端已启用 LUT（%@），开启监看端 LUT 可能导致双重套色";
+"toast.lut_not_loaded" = "尚未加载本地 .cube 3D LUT 文件";
+"toast.rec_hold_hint" = "已开启防误触锁：请长按 0.35 秒停止录制";
+"toast.param_write_failed" = "参数设置失败（%@），已恢复相机真实状态";
+"toast.conn_failed" = "连接失败：%@";
+"toast.report_copied" = "诊断报告已复制到剪贴板";
+
+/* 诊断中心 */
+"diag.title" = "诊断中心";
+"diag.copy" = "复制报告";
+"diag.export" = "导出分享";
+"diag.clear" = "清空日志";
+"diag.close" = "关闭";
+"diag.section.summary" = "实时运行摘要";
+"diag.section.logs" = "有界运行日志（已自动脱敏，最多 500 条）";

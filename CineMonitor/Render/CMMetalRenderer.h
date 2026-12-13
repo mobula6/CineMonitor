@@ -34,6 +34,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, readonly, nullable) NSString *loadedLUTName;
 @property (nonatomic, readonly) BOOL isReady;
 @property (nonatomic, readonly, nullable) NSError *initializationError;
+@property (nonatomic, readonly) double lastRenderDurationMs;
+@property (nonatomic, readonly) double averageRenderDurationMs;
 
 /// Initialize renderer bound to a CAMetalLayer.
 - (instancetype)initWithMetalLayer:(CAMetalLayer *)metalLayer;
@@ -71,6 +73,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Release cached CVPixelBuffer and flush texture cache.
 - (void)resetVideoFrame;
+
+/// Release transient GPU textures, cached frame, and stop interactive CADisplayLink
+/// (call when entering background, disconnecting, or pausing monitor).
+- (void)releaseTransientResources;
 
 @end
 

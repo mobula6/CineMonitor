@@ -57,6 +57,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Mute or unmute monitor audio playback (level metering remains active).
 - (void)setAudioMuted:(BOOL)muted;
 
+/// Set independent monitor audio playback volume (0.0 to 1.0, zero extra latency).
+- (void)setMonitorVolume:(float)volume;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -27,6 +27,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)remoteController:(CMRemoteController *)controller
      didReceiveErrorCode:(int32_t)errorCode
                  message:(NSString *)message;
+/// Invoked when the camera rejects a parameter write (state is automatically read back/rolled back).
+- (void)remoteController:(CMRemoteController *)controller
+    didFailWriteProperty:(cm_pb_property_id_t)propertyId
+              statusCode:(int32_t)statusCode
+                  reason:(NSString *)reason;
+/// Invoked when a start/stop/pause recording command fails on the camera.
+- (void)remoteController:(CMRemoteController *)controller
+ didFailRecordingCommand:(BOOL)isStart
+              statusCode:(int32_t)statusCode
+                  reason:(NSString *)reason;
 @end
 
 @interface CMRemoteController : NSObject <CMWebRTCTransportDelegate>
@@ -37,6 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) CMCameraState *cameraState;
 @property (nonatomic, assign, readonly) CMSessionState sessionState;
 @property (nonatomic, assign) BOOL autoReconnect; // Default YES
+@property (nonatomic, assign) CMPreviewProfile previewProfile; // Default CMPreviewProfileAutoCap30
 
 - (instancetype)initWithControllerName:(NSString *)controllerName NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
@@ -49,9 +60,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// so the phone listener does not wedge for 20s.
 - (void)disconnectCleanly:(BOOL)clean;
 
-/// Request live preview stream (auto-prefers H.264 if advertised by phone for iOS 10 hardware decode).
+/// Request live preview stream (auto-prefers H.264 if advertised by phone, else H.265 Main).
+/// Passing fps == 0 resolves the target preview FPS from `previewProfile`.
 - (void)startPreviewWithFPS:(uint32_t)fps audioChannels:(uint32_t)audioChannels;
 - (void)stopPreview;
+
+/// Switch real protocol-backed preview frame rate profile (does NOT alter iPhone local recording FPS).
+- (void)applyPreviewProfile:(CMPreviewProfile)profile;
 
 /// Refresh all core camera properties.
 - (void)readAllProperties;

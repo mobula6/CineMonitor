@@ -150,4 +150,39 @@ static NSString * const kKeychainService = @"com.cinemonitor.remote-pin";
     return (status == errSecSuccess || status == errSecItemNotFound);
 }
 
+#pragma mark - Last Connected Camera Memory
+
+static NSString * const kLastCameraDefaultsKey = @"com.cinemonitor.last_connected_camera";
+
++ (void)saveLastConnectedCameraWithKey:(NSString *)cameraKey
+                                  host:(NSString *)host
+                                  port:(uint16_t)port
+                            deviceName:(nullable NSString *)deviceName {
+    if (host.length == 0) return;
+    NSString *resolvedKey = (cameraKey.length > 0)
+        ? cameraKey
+        : [NSString stringWithFormat:@"manual-%@:%u", host.lowercaseString, (unsigned)(port ?: 2222)];
+    NSDictionary *info = @{
+        @"cameraKey": resolvedKey,
+        @"host": host,
+        @"port": @(port ?: 2222),
+        @"deviceName": (deviceName.length > 0) ? deviceName : host,
+    };
+    [[NSUserDefaults standardUserDefaults] setObject:info forKey:kLastCameraDefaultsKey];
+}
+
++ (nullable NSDictionary<NSString *, id> *)loadLastConnectedCamera {
+    id obj = [[NSUserDefaults standardUserDefaults] objectForKey:kLastCameraDefaultsKey];
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *dict = (NSDictionary *)obj;
+    if (![dict[@"host"] isKindOfClass:[NSString class]] || [(NSString *)dict[@"host"] length] == 0) {
+        return nil;
+    }
+    return dict;
+}
+
++ (void)clearLastConnectedCamera {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kLastCameraDefaultsKey];
+}
+
 @end

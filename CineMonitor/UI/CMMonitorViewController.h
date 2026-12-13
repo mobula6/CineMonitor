@@ -14,6 +14,7 @@
 #import "../Protocol/CMProtocolBridge.h"
 #import "CMTopBarView.h"
 #import "CMConnectionSheetView.h"
+#import "CMDiagnosticLogger.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -42,12 +43,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAutoFocus:(BOOL)autoFocus;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAudioMute:(BOOL)muted;
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeMonitorVolume:(float)volume;
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile;
 @end
 
 @interface CMMonitorViewController : UIViewController
 
 @property (nonatomic, weak, nullable) id<CMMonitorControlDelegate> controlDelegate;
 @property (nonatomic, assign, readonly) CMRenderConfig renderConfig;
+@property (nonatomic, assign, readonly) BOOL autoConnectEnabled;
+@property (nonatomic, assign, readonly) float monitorVolume;
+@property (nonatomic, assign, readonly) BOOL audioMuted;
 
 /// Push a decoded NV12 CVPixelBufferRef from VideoToolbox (thread-safe).
 - (void)pushVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;
@@ -90,6 +96,25 @@ NS_ASSUME_NONNULL_BEGIN
                 deviceName:(nullable NSString *)deviceName
               errorMessage:(nullable NSString *)errorMsg;
 - (void)notifyPINAuthFailed:(nullable NSString *)message;
+
+/// Show clear localized connection error with one-tap Retry / Re-pair inside connection sheet.
+- (void)notifyConnectionFailedWithReason:(NSString *)reason
+                                    host:(nullable NSString *)host
+                                    port:(uint16_t)port
+                              deviceName:(nullable NSString *)deviceName;
+
+/// Notify parameter write failure with non-blocking toast and immediately revert HUD to true camera state.
+- (void)notifyParameterWriteFailedWithReason:(NSString *)reason
+                                 revertState:(nullable CMCameraState *)trueState;
+
+/// Show a non-blocking cinema toast banner (isError = red, NO = amber).
+- (void)showNonBlockingToast:(NSString *)message isError:(BOOL)isError;
+
+/// Feed unified pipeline diagnostic snapshot into CMDiagnosticLogger (merges Metal render avg ms).
+- (void)updateDiagnosticSnapshot:(CMDiagnosticSnapshot *)snapshot;
+
+/// Attempt to auto-connect last remembered camera if user enabled launch auto-connect.
+- (BOOL)attemptAutoConnectLastCameraIfEnabled;
 
 /// Load a .cube 3D LUT file into the Metal renderer.
 - (BOOL)loadLUTAtPath:(NSString *)filePath error:(NSError * _Nullable * _Nullable)error;

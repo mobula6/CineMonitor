@@ -29,6 +29,8 @@ NS_ASSUME_NONNULL_BEGIN
             currentValue:(double)currentValue
                   isAuto:(BOOL)isAuto;
 
+- (void)reloadLocalizedStrings;
+
 @end
 
 NS_ASSUME_NONNULL_END

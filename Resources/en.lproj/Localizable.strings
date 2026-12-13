@@ -1,0 +1,129 @@
+/* CineMonitor English Localization (en) */
+
+/* Top Bar */
+"hud.no_camera" = "NO CAMERA";
+"hud.cam_button" = "CAM";
+"hud.settings_button" = "SET";
+"hud.param.fps" = "FPS";
+"hud.param.shutter" = "SHUTTER";
+"hud.param.lens" = "LENS / ZOOM";
+"hud.param.iso" = "ISO";
+"hud.param.wb" = "WB";
+"hud.param.tint" = "TINT %@";
+"hud.status.stby" = "STBY";
+"hud.status.rec" = "REC";
+"hud.status.waiting_camera" = "WAITING FOR CAMERA";
+"hud.status.waiting_hint" = "Tap CAM to connect or enable Remote Camera on iPhone";
+"hud.status.reconnecting_banner" = "FROZEN · RECONNECTING (%ld)";
+"hud.status.connecting" = "CONNECTING...";
+
+/* Bottom Assist Tools */
+"tool.peak" = "PEAK";
+"tool.zebra" = "ZEBRA";
+"tool.false_color" = "FALSE";
+"tool.histogram" = "HIST";
+"tool.waveform" = "WAVE";
+"tool.frame" = "FRAME";
+"tool.lut" = "LUT";
+"tool.transform" = "XFORM";
+"tool.clean" = "CLEAN";
+"tool.rail" = "RAIL";
+
+/* Tool Long-Press Mini Config */
+"tool.cfg.peaking_title" = "PEAKING COLOR & MODE";
+"tool.cfg.color_red" = "RED";
+"tool.cfg.color_green" = "GREEN";
+"tool.cfg.color_blue" = "BLUE";
+"tool.cfg.color_white" = "WHITE";
+"tool.cfg.peaking_mono" = "MONO";
+"tool.cfg.zebra_title" = "ZEBRA IRE THRESHOLD";
+"tool.cfg.hist_title" = "HISTOGRAM MODE";
+"tool.cfg.hist_luma" = "LUMA";
+"tool.cfg.hist_rgb" = "RGB";
+"tool.cfg.frame_title" = "FRAME GUIDES";
+"tool.cfg.off" = "OFF";
+"tool.cfg.transform_title" = "TRANSFORM";
+"tool.cfg.mirror" = "MIRROR";
+"tool.cfg.flip" = "FLIP";
+"tool.cfg.rot180" = "ROT 180°";
+"tool.cfg.reset" = "RESET";
+
+/* Right Control Rail */
+"rail.zoom" = "CAM ZOOM";
+"rail.focus" = "FOCUS";
+"rail.af" = "AF";
+"rail.mf" = "MF";
+"rail.fine" = "FINE";
+
+/* Parameter Wheel */
+"wheel.title.fps" = "FRAME RATE";
+"wheel.title.shutter" = "SHUTTER ANGLE";
+"wheel.title.lens" = "LENS / CAM ZOOM";
+"wheel.title.iso" = "ISO";
+"wheel.title.wb" = "WHITE BALANCE";
+"wheel.auto" = "AUTO";
+"wheel.manual" = "MANUAL";
+"wheel.done" = "DONE";
+
+/* Scopes & Viewport Overlay */
+"scope.hist_luma" = "HISTOGRAM · LUMA";
+"scope.hist_rgb" = "HISTOGRAM · RGB";
+"scope.wave_ire" = "WAVEFORM · IRE";
+"viewport.monitor_zoom_badge" = "MON ZOOM %.1fx";
+"viewport.frozen_banner" = "SIGNAL FROZEN · RECONNECTING";
+"viewport.waiting_title" = "WAITING FOR CAMERA";
+"viewport.waiting_subtitle" = "Enable Remote Camera in Blackmagic Camera on the same LAN Wi-Fi";
+
+/* Connection Sheet */
+"conn.title" = "CAMERA CONNECTION · BLACKMAGIC REMOTE";
+"conn.scan" = "SCAN LAN";
+"conn.close" = "CLOSE";
+"conn.discovered_header" = "DISCOVERED CAMERAS (_bmd-cam-control._tcp)";
+"conn.scanning_empty" = "Scanning local network...\nEnsure Blackmagic Camera Remote Control is ON.";
+"conn.manual_header" = "MANUAL IP CONNECTION";
+"conn.host_placeholder" = "Camera IP (e.g. 192.168.1.10)";
+"conn.port_placeholder" = "Port (default 2222)";
+"conn.connect_btn" = "CONNECT CAMERA";
+"conn.connect_badge" = "CONNECT";
+"conn.paired_tag" = " · PAIRED";
+"conn.last_connected_tag" = " · LAST";
+"conn.diag_format" = "iPad LAN IP: %@\nProtocol: Blackmagic Remote WS + WebRTC";
+"conn.ip_unavailable" = "Unavailable";
+"conn.retry_btn" = "RETRY";
+"conn.repair_btn" = "RE-PAIR";
+"conn.pin_title" = "PIN REQUIRED · %@";
+"conn.pin_placeholder" = "Enter Camera PIN";
+"conn.pin_cancel" = "CANCEL";
+"conn.pin_submit" = "PAIR & CONNECT";
+"conn.pin_invalid" = "Invalid PIN, please try again";
+
+/* Quick Settings */
+"settings.title" = "MONITOR SETTINGS & TOOLS";
+"settings.monitor_volume" = "Monitor Volume";
+"settings.screen_brightness" = "Screen Brightness";
+"settings.mute" = "Mute";
+"settings.unmute" = "Unmute";
+"settings.rec_safety_lock" = "Record Safety Lock (Hold 0.35s to Stop)";
+"settings.auto_connect" = "Auto-Connect Last Camera on Launch";
+"settings.language" = "Language";
+"settings.lang_zh" = "简体中文";
+"settings.lang_en" = "English";
+"settings.open_diagnostics" = "Open Diagnostics Center";
+"settings.reset_assist" = "Reset Assist Tools";
+
+/* Cinema Toasts & Errors */
+"toast.double_lut_warn" = "Camera LUT (%@) is active; monitor LUT may double-apply color";
+"toast.lut_not_loaded" = "No local .cube 3D LUT loaded";
+"toast.rec_hold_hint" = "Safety Lock ON: Hold 0.35s to stop recording";
+"toast.param_write_failed" = "Parameter failed (%@), reverted to camera state";
+"toast.conn_failed" = "Connection failed: %@";
+"toast.report_copied" = "Diagnostic report copied to clipboard";
+
+/* Diagnostics Center */
+"diag.title" = "DIAGNOSTICS CENTER";
+"diag.copy" = "COPY REPORT";
+"diag.export" = "SHARE";
+"diag.clear" = "CLEAR";
+"diag.close" = "CLOSE";
+"diag.section.summary" = "LIVE SUMMARY";
+"diag.section.logs" = "BOUNDED LOGS (SANITIZED, MAX 500)";

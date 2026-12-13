@@ -5,6 +5,7 @@
 
 #import "CMParameterWheelView.h"
 #import "CMTheme.h"
+#import "CMLocalization.h"
 
 @interface CMHorizontalTickTrackView : UIView
 @property (nonatomic, assign) NSInteger tickCount;
@@ -123,7 +124,7 @@ static const CGFloat kCMTickSpacing = 12.0;
     _doneButton.layer.borderWidth = kCMHairlineWidth;
     _doneButton.layer.borderColor = [CMTheme hairlineColor].CGColor;
     _doneButton.titleLabel.font = [CMTheme toolLabelFont];
-    [_doneButton setTitle:@"DONE" forState:UIControlStateNormal];
+    [_doneButton setTitle:CML(@"wheel.done") forState:UIControlStateNormal];
     [_doneButton setTitleColor:[CMTheme textPrimaryColor] forState:UIControlStateNormal];
     [_doneButton addTarget:self action:@selector(handleDoneTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_doneButton];
@@ -142,35 +143,35 @@ static const CGFloat kCMTickSpacing = 12.0;
     NSString *title = @"PARAM";
     switch (slot) {
         case CMTopParamSlotFPS:
-            title = @"FRAME RATE";
+            title = CML(@"wheel.title.fps");
             _presetValues = @[@23.976, @24.0, @25.0, @29.97, @30.0, @50.0, @60.0];
             _presetTitles = @[@"23.98", @"24", @"25", @"29.97", @"30", @"50", @"60"];
             _minValue = 23.976; _maxValue = 60.0; _stepValue = 1.0;
             _supportsAuto = NO;
             break;
         case CMTopParamSlotShutter:
-            title = @"SHUTTER ANGLE";
+            title = CML(@"wheel.title.shutter");
             _presetValues = @[@45.0, @90.0, @144.0, @172.8, @180.0, @270.0, @360.0];
             _presetTitles = @[@"45°", @"90°", @"144°", @"172.8°", @"180°", @"270°", @"360°"];
             _minValue = 11.25; _maxValue = 360.0; _stepValue = 5.0;
             _supportsAuto = YES;
             break;
         case CMTopParamSlotLens:
-            title = @"LENS / ZOOM";
+            title = CML(@"wheel.title.lens");
             _presetValues = @[@0.5, @1.0, @2.0, @3.0];
             _presetTitles = @[@"13mm 0.5x", @"24mm 1x", @"48mm 2x", @"77mm 3x"];
             _minValue = 0.5; _maxValue = 6.0; _stepValue = 0.1;
             _supportsAuto = NO;
             break;
         case CMTopParamSlotISO:
-            title = @"ISO";
+            title = CML(@"wheel.title.iso");
             _presetValues = @[@50, @100, @200, @400, @800, @1600, @3200];
             _presetTitles = @[@"50", @"100", @"200", @"400", @"800", @"1600", @"3200"];
             _minValue = 50.0; _maxValue = 3200.0; _stepValue = 50.0;
             _supportsAuto = YES;
             break;
         case CMTopParamSlotWB:
-            title = @"WHITE BALANCE";
+            title = CML(@"wheel.title.wb");
             _presetValues = @[@3200, @4300, @5000, @5600, @6500, @7500];
             _presetTitles = @[@"3200K", @"4300K", @"5000K", @"5600K", @"6500K", @"7500K"];
             _minValue = 2500.0; _maxValue = 10000.0; _stepValue = 50.0;
@@ -273,8 +274,16 @@ static const CGFloat kCMTickSpacing = 12.0;
     _liveValueLabel.text = [self formattedValue:_currentValue];
 }
 
+- (void)reloadLocalizedStrings {
+    [_doneButton setTitle:CML(@"wheel.done") forState:UIControlStateNormal];
+    [self updateAutoButtonStyle];
+    if (_activeSlot != CMTopParamSlotNone) {
+        [self configureForSlot:_activeSlot currentValue:_currentValue isAuto:_isAuto];
+    }
+}
+
 - (void)updateAutoButtonStyle {
-    [_autoButton setTitle:(_isAuto ? @"AUTO" : @"MANUAL") forState:UIControlStateNormal];
+    [_autoButton setTitle:(_isAuto ? CML(@"wheel.auto") : CML(@"wheel.manual")) forState:UIControlStateNormal];
     _autoButton.backgroundColor = _isAuto ? [CMTheme paramAmberColor] : [CMTheme chromeBgColor];
     [_autoButton setTitleColor:(_isAuto ? [CMTheme canvasBlackColor] : [CMTheme textSecondaryColor])
                       forState:UIControlStateNormal];

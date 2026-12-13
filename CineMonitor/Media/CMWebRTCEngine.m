@@ -292,8 +292,10 @@ static int cm_usrsctp_global_refs = 0;
     uint32_t _dbgH265AuOut;
     uint32_t _dbgHevcDecOk;
     uint32_t _dbgCorruptDec;
+    uint64_t _auDroppedBackpressure;
     int      _dbgSrtpProfile;
     NSString *_dbgLogPath;
+    FILE     *_hevcDumpFile;
 
     BOOL _dtlsConnected;
     BOOL _isDTLSClient;
@@ -571,7 +573,10 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     self = [super init];
     if (self) {
         _mediaQueue = dispatch_queue_create("com.cinemonitor.webrtc.media", DISPATCH_QUEUE_SERIAL);
-        _decodeQueue = dispatch_queue_create("com.cinemonitor.webrtc.decode", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t decAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                                               QOS_CLASS_USER_INTERACTIVE,
+                                                                               0);
+        _decodeQueue = dispatch_queue_create("com.cinemonitor.webrtc.decode", decAttr);
         atomic_init(&_pendingDecodeFrames, 0);
         _videoDecoder = [[CMVideoDecoder alloc] init];
         __weak typeof(self) weakSelf = self;
@@ -580,6 +585,7 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
             if (!s) return;
             s->_dbgCorruptDec++;
             dispatch_async(s->_mediaQueue, ^{
+                cm_h265_depack_force_wait_irap(s->_h265Depack, cm_webrtc_now_ms());
                 [s requestKeyFrame];
             });
         };
@@ -608,6 +614,19 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
                                             cm_on_h265_frame,
                                             cm_on_request_pli);
         _opusDepack = cm_opus_depack_create((__bridge void *)self, cm_on_opus_packet);
+
+        // Runtime A/B configuration via environment variables
+        NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
+        uint32_t reorderSlots = 32;
+        uint32_t reorderMs    = 20;
+        if (env[@"CM_REORDER_SLOTS"].length > 0) reorderSlots = (uint32_t)env[@"CM_REORDER_SLOTS"].intValue;
+        if (env[@"CM_REORDER_MS"].length > 0)    reorderMs    = (uint32_t)env[@"CM_REORDER_MS"].intValue;
+        cm_h265_depack_configure(_h265Depack, reorderSlots, reorderMs);
+
+        NSString *dumpPath = env[@"CM_DUMP_HEVC_PATH"];
+        if (dumpPath.length > 0) {
+            _hevcDumpFile = fopen(dumpPath.UTF8String, "wb");
+        }
     }
     return self;
 }
@@ -636,6 +655,10 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
 
 - (void)setAudioMuted:(BOOL)muted {
     _audioEngine.muted = muted;
+}
+
+- (void)setMonitorVolume:(float)volume {
+    _audioEngine.monitorVolume = volume;
 }
 
 - (void)notifyStateChange:(CMWebRTCState)newState error:(nullable NSError *)error {
@@ -828,6 +851,12 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     }
 #endif
 
+    if (_hevcDumpFile) {
+        fflush(_hevcDumpFile);
+        fclose(_hevcDumpFile);
+        _hevcDumpFile = NULL;
+    }
+
     _dtlsConnected = NO;
     [self notifyStateChange:CMWebRTCStateDisconnected error:nil];
 }
@@ -1015,9 +1044,18 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
 - (void)onH265FrameAnnexB:(const uint8_t *)annexb len:(size_t)len
                     rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe {
     _dbgH265AuOut++;
-    // Drop non-keyframe if decode queue already has >=2 frames queued (live-first backpressure)
+    if (_hevcDumpFile && annexb && len > 0) {
+        fwrite(annexb, 1, len, _hevcDumpFile);
+    }
+    // Live-first backpressure: if decode queue has >=2 frames queued, drop non-keyframe
+    // AND immediately force waiting for the next clean IRAP + send PLI so we NEVER
+    // decode orphaned P-frames against a broken reference chain!
     int32_t pending = atomic_load_explicit(&_pendingDecodeFrames, memory_order_relaxed);
     if (pending >= 2 && !isKeyframe) {
+        _auDroppedBackpressure++;
+        cm_h265_depack_force_wait_irap(_h265Depack, cm_webrtc_now_ms());
+        [_videoDecoder markNeedsKeyframe];
+        [self requestKeyFrame];
         return;
     }
     NSData *auCopy = [NSData dataWithBytes:annexb length:len];
@@ -1076,24 +1114,68 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
         double dtSec = (double)(nowMs - strongSelf->_lastStatsMs) / 1000.0;
         if (dtSec < 0.1) dtSec = 1.0;
 
-        uint32_t pktsRx = 0, pktsLost = 0, dropped = 0, plis = 0;
+        CMDepackDetailedStats dstat = {0};
         if (strongSelf->_activeVideoCodec == CMMediaVideoCodecHEVC) {
-            cm_h265_depack_get_stats(strongSelf->_h265Depack, &pktsRx, &pktsLost, &dropped, &plis);
+            cm_h265_depack_get_detailed_stats(strongSelf->_h265Depack, &dstat);
         } else {
+            uint32_t pktsRx = 0, pktsLost = 0, dropped = 0, plis = 0;
             cm_h264_depack_get_stats(strongSelf->_h264Depack, &pktsRx, &pktsLost, &dropped, &plis);
+            dstat.rtp_packets_rx = pktsRx;
+            dstat.rtp_seq_gaps = pktsLost;
+            dstat.au_dropped_incomplete = dropped;
+            dstat.pli_requests = plis;
         }
+
+        uint64_t decSent = 0, decOut = 0, decCorrupt = 0;
+        double decAvgMs = 0.0, decP95Ms = 0.0, decMaxMs = 0.0;
+        [strongSelf->_videoDecoder getDecodeStatsSent:&decSent
+                                                  out:&decOut
+                                              corrupt:&decCorrupt
+                                                avgMs:&decAvgMs
+                                                p95Ms:&decP95Ms
+                                                maxMs:&decMaxMs];
+
+        CMMediaPipelineStats pipe = {0};
+        pipe.udpPacketsRx          = strongSelf->_dbgUdpRtpRx;
+        pipe.srtpOk                = strongSelf->_dbgSrtpOk;
+        pipe.srtpFail              = strongSelf->_dbgSrtpFail;
+        pipe.rtpVideoRx            = strongSelf->_dbgVideoRtpRx;
+        pipe.rtpSeqGaps            = dstat.rtp_seq_gaps;
+        pipe.rtpReordered          = dstat.rtp_reordered;
+        pipe.rtpDuplicates         = dstat.rtp_duplicates;
+        pipe.rtpSeqWraps           = dstat.rtp_seq_wraps;
+        pipe.auAssembledOk         = dstat.au_assembled_ok;
+        pipe.auDroppedIncomplete   = dstat.au_dropped_incomplete;
+        pipe.auDroppedWaitingIrap  = dstat.au_dropped_waiting_irap;
+        pipe.auDroppedBackpressure = strongSelf->_auDroppedBackpressure;
+        pipe.hevcFramesSent        = decSent;
+        pipe.hevcFramesOut         = decOut;
+        pipe.hevcFramesCorrupt     = decCorrupt;
+        pipe.hevcDecodeAvgMs       = decAvgMs;
+        pipe.hevcDecodeP95Ms       = decP95Ms;
+        pipe.hevcDecodeMaxMs       = decMaxMs;
+        pipe.decodeQueueDepth      = atomic_load_explicit(&strongSelf->_pendingDecodeFrames, memory_order_relaxed);
+        pipe.pliSentCount          = dstat.pli_requests;
+        pipe.keyframeRecoveryAvgMs = dstat.keyframe_recovery_avg_ms;
+        pipe.keyframeRecoveryMaxMs = dstat.keyframe_recovery_max_ms;
+        pipe.audioFramesRx         = strongSelf->_audioEngine.audioFramesRx;
+        pipe.audioUnderruns        = strongSelf->_audioEngine.audioUnderruns;
+        pipe.audioOverruns         = strongSelf->_audioEngine.audioOverruns;
 
         CMMediaStats st = {0};
         st.videoFps          = (double)strongSelf->_framesInWindow / dtSec;
         st.videoBitrateKbps  = ((double)strongSelf->_videoBytesInWindow * 8.0) / (dtSec * 1000.0);
         st.audioBitrateKbps  = ((double)strongSelf->_audioBytesInWindow * 8.0) / (dtSec * 1000.0);
-        st.packetLossPercent = (pktsRx + pktsLost > 0) ? (100.0 * pktsLost / (pktsRx + pktsLost)) : 0.0;
+        st.packetLossPercent = (dstat.rtp_packets_rx + dstat.rtp_seq_gaps > 0)
+                               ? (100.0 * (double)dstat.rtp_seq_gaps / (double)(dstat.rtp_packets_rx + dstat.rtp_seq_gaps))
+                               : 0.0;
         st.videoWidth        = strongSelf->_videoDecoder.videoWidth;
         st.videoHeight       = strongSelf->_videoDecoder.videoHeight;
-        st.droppedFrames     = dropped;
-        st.pliCount          = plis;
+        st.droppedFrames     = (uint32_t)(pipe.auDroppedIncomplete + pipe.auDroppedWaitingIrap + pipe.auDroppedBackpressure);
+        st.pliCount          = (uint32_t)pipe.pliSentCount;
         st.audioBufferMs     = strongSelf->_audioEngine.currentBufferMs;
         st.activeVideoCodec  = strongSelf->_activeVideoCodec;
+        st.pipeline          = pipe;
 
         strongSelf->_framesInWindow = 0;
         strongSelf->_videoBytesInWindow = 0;
@@ -1103,22 +1185,31 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
         CMMediaStatsHandler handler = strongSelf.statsHandler;
         if (handler) handler(st);
 
-        // 1Hz diagnostic line for live debugging (stderr + Documents/cinemonitor_media_dbg.log)
-        int srtpReady = 0, srtpKeys = 0;
-#if CM_HAS_WEBRTC_DEPS
-        srtpReady = strongSelf->_srtpReady ? 1 : 0;
-        srtpKeys  = strongSelf->_srtpKeysExported ? 1 : 0;
-#endif
+        // 1Hz unified bucketed diagnostic line (stderr + Documents/cinemonitor_media_dbg.log)
         NSString *dbgLine = [NSString stringWithFormat:
-                             @"[MEDIA_DBG] dtls=%d srtpReady=%d srtpKeys=%d srtpProf=%d udpRtpRx=%u srtpOk=%u srtpFail=%u lastSrtpErr=%d vPt=%d aPt=%d lastPt=%d vRtp=%u aRtp=%u h265Au=%u hevcDec=%u corruptDec=%u\n",
-                             strongSelf->_dtlsConnected ? 1 : 0,
-                             srtpReady, srtpKeys, strongSelf->_dbgSrtpProfile,
-                             strongSelf->_dbgUdpRtpRx, strongSelf->_dbgSrtpOk,
-                             strongSelf->_dbgSrtpFail, strongSelf->_dbgLastSrtpErr,
-                             strongSelf->_videoPayloadType, strongSelf->_audioPayloadType,
-                             strongSelf->_dbgLastPt, strongSelf->_dbgVideoRtpRx,
-                             strongSelf->_dbgAudioRtpRx, strongSelf->_dbgH265AuOut,
-                             strongSelf->_dbgHevcDecOk, strongSelf->_dbgCorruptDec];
+                             @"[MEDIA_DBG] udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu | auOk=%llu auInc=%llu auWait=%llu auBp=%llu | decSent=%llu decOut=%llu decCor=%llu decMs=%.2f/%.2f/%.2f q=%d | pli=%llu recMs=%.0f/%.0f | aRx=%llu aUnd=%llu aOvr=%llu\n",
+                             (unsigned long long)pipe.udpPacketsRx,
+                             (unsigned long long)pipe.srtpOk,
+                             (unsigned long long)pipe.srtpFail,
+                             (unsigned long long)pipe.rtpVideoRx,
+                             (unsigned long long)pipe.rtpSeqGaps,
+                             (unsigned long long)pipe.rtpReordered,
+                             (unsigned long long)pipe.rtpDuplicates,
+                             (unsigned long long)pipe.rtpSeqWraps,
+                             (unsigned long long)pipe.auAssembledOk,
+                             (unsigned long long)pipe.auDroppedIncomplete,
+                             (unsigned long long)pipe.auDroppedWaitingIrap,
+                             (unsigned long long)pipe.auDroppedBackpressure,
+                             (unsigned long long)pipe.hevcFramesSent,
+                             (unsigned long long)pipe.hevcFramesOut,
+                             (unsigned long long)pipe.hevcFramesCorrupt,
+                             pipe.hevcDecodeAvgMs, pipe.hevcDecodeP95Ms, pipe.hevcDecodeMaxMs,
+                             pipe.decodeQueueDepth,
+                             (unsigned long long)pipe.pliSentCount,
+                             pipe.keyframeRecoveryAvgMs, pipe.keyframeRecoveryMaxMs,
+                             (unsigned long long)pipe.audioFramesRx,
+                             (unsigned long long)pipe.audioUnderruns,
+                             (unsigned long long)pipe.audioOverruns];
         fprintf(stderr, "%s", dbgLine.UTF8String);
         if (strongSelf->_dbgLogPath) {
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:strongSelf->_dbgLogPath];

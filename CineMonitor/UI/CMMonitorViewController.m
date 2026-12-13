@@ -5,10 +5,12 @@
 
 #import "CMMonitorViewController.h"
 #import "CMTheme.h"
+#import "CMLocalization.h"
 #import "CMBottomToolbarView.h"
 #import "CMRightControlRail.h"
 #import "CMParameterWheelView.h"
 #import "CMScopeOverlayView.h"
+#import "CMDiagnosticsViewController.h"
 #import "../Render/CMMetalRenderer.h"
 
 #pragma mark - CAMetalLayer-backed Viewport View
@@ -124,10 +126,31 @@
 @property (nonatomic, strong) CMParameterWheelView *parameterWheelView;
 @property (nonatomic, strong) CMToolMiniConfigBar *toolMiniConfigBar;
 @property (nonatomic, strong) CMConnectionSheetView *connectionSheetView;
+@property (nonatomic, strong) UIView *quickSettingsPanel;
+@property (nonatomic, strong) UILabel *qsTitleLabel;
+@property (nonatomic, strong) UILabel *qsVolumeLabel;
+@property (nonatomic, strong) UISlider *qsVolumeSlider;
+@property (nonatomic, strong) UILabel *qsBrightnessLabel;
+@property (nonatomic, strong) UISlider *qsBrightnessSlider;
+@property (nonatomic, strong) UILabel *qsSafetyLabel;
+@property (nonatomic, strong) UISwitch *qsSafetySwitch;
+@property (nonatomic, strong) UILabel *qsAutoConnLabel;
+@property (nonatomic, strong) UISwitch *qsAutoConnSwitch;
+@property (nonatomic, strong) UILabel *qsLangLabel;
+@property (nonatomic, strong) UISegmentedControl *qsLangSegment;
+@property (nonatomic, strong) UIButton *qsDiagButton;
+@property (nonatomic, strong) UIButton *qsResetAssistButton;
+@property (nonatomic, strong) UILabel *toastBannerLabel;
 
 @property (nonatomic, assign) BOOL cleanFeedActive;
 @property (nonatomic, assign) BOOL rightRailExpanded;
-@property (nonatomic, assign) BOOL audioMuted;
+@property (nonatomic, assign, readwrite) BOOL audioMuted;
+@property (nonatomic, assign, readwrite) float monitorVolume;
+@property (nonatomic, assign, readwrite) BOOL autoConnectEnabled;
+@property (nonatomic, assign) BOOL recordSafetyLockEnabled;
+@property (nonatomic, assign) BOOL cameraLutActive;
+@property (nonatomic, copy, nullable) NSString *cameraLutName;
+@property (nonatomic, assign) BOOL isConnectedToCamera;
 @property (nonatomic, assign) CGFloat pinchStartScale;
 @property (nonatomic, assign) CMMonitorToolType activeMiniConfigTool;
 
@@ -156,7 +179,51 @@
     _cachedZoomFactor = 1.0;
     _cachedISO = 800.0;
     _cachedWBKelvin = 5600.0;
+    _monitorVolume = 1.0f;
+    _autoConnectEnabled = YES;
+    _recordSafetyLockEnabled = YES;
+    [self loadPersistedPreferences];
     return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)loadPersistedPreferences {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"CM_RightRailExpanded"]) _rightRailExpanded = [ud boolForKey:@"CM_RightRailExpanded"];
+    if ([ud objectForKey:@"CM_RecordSafetyLock"]) _recordSafetyLockEnabled = [ud boolForKey:@"CM_RecordSafetyLock"];
+    if ([ud objectForKey:@"CM_AutoConnect"]) _autoConnectEnabled = [ud boolForKey:@"CM_AutoConnect"];
+    if ([ud objectForKey:@"CM_MonitorVolume"]) _monitorVolume = fmaxf(0.0f, fminf(1.0f, [ud floatForKey:@"CM_MonitorVolume"]));
+    if ([ud objectForKey:@"CM_AudioMuted"]) _audioMuted = [ud boolForKey:@"CM_AudioMuted"];
+
+    if ([ud objectForKey:@"CM_PeakingEnabled"]) _renderConfig.peakingEnabled = [ud boolForKey:@"CM_PeakingEnabled"];
+    if ([ud objectForKey:@"CM_PeakingColor"]) _renderConfig.peakingColor = (CMPeakingColor)[ud integerForKey:@"CM_PeakingColor"];
+    if ([ud objectForKey:@"CM_ZebraEnabled"]) _renderConfig.zebraEnabled = [ud boolForKey:@"CM_ZebraEnabled"];
+    if ([ud objectForKey:@"CM_ZebraHigh"]) _renderConfig.zebraHighThreshold = [ud floatForKey:@"CM_ZebraHigh"];
+    if ([ud objectForKey:@"CM_FalseColorEnabled"]) _renderConfig.falseColorEnabled = [ud boolForKey:@"CM_FalseColorEnabled"];
+    if ([ud objectForKey:@"CM_FrameGuideAspect"]) _renderConfig.frameGuideAspect = (CMFrameGuideAspect)[ud integerForKey:@"CM_FrameGuideAspect"];
+    if ([ud objectForKey:@"CM_MirrorH"]) _renderConfig.mirrorHorizontal = [ud boolForKey:@"CM_MirrorH"];
+    if ([ud objectForKey:@"CM_FlipV"]) _renderConfig.flipVertical = [ud boolForKey:@"CM_FlipV"];
+}
+
+- (void)savePersistedPreferences {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:_rightRailExpanded forKey:@"CM_RightRailExpanded"];
+    [ud setBool:_recordSafetyLockEnabled forKey:@"CM_RecordSafetyLock"];
+    [ud setBool:_autoConnectEnabled forKey:@"CM_AutoConnect"];
+    [ud setFloat:_monitorVolume forKey:@"CM_MonitorVolume"];
+    [ud setBool:_audioMuted forKey:@"CM_AudioMuted"];
+
+    [ud setBool:_renderConfig.peakingEnabled forKey:@"CM_PeakingEnabled"];
+    [ud setInteger:_renderConfig.peakingColor forKey:@"CM_PeakingColor"];
+    [ud setBool:_renderConfig.zebraEnabled forKey:@"CM_ZebraEnabled"];
+    [ud setFloat:_renderConfig.zebraHighThreshold forKey:@"CM_ZebraHigh"];
+    [ud setBool:_renderConfig.falseColorEnabled forKey:@"CM_FalseColorEnabled"];
+    [ud setInteger:_renderConfig.frameGuideAspect forKey:@"CM_FrameGuideAspect"];
+    [ud setBool:_renderConfig.mirrorHorizontal forKey:@"CM_MirrorH"];
+    [ud setBool:_renderConfig.flipVertical forKey:@"CM_FlipV"];
 }
 
 - (BOOL)prefersStatusBarHidden {
@@ -177,16 +244,53 @@
     [self setupHUDViews];
     [self setupGestures];
     [self syncAllViewsWithRenderConfig];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleLanguageChanged)
+                                                 name:CMAppLanguageDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppDidEnterBackground)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppWillEnterForeground)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    [self updateIdleTimerForConnectionState];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [UIApplication sharedApplication].idleTimerDisabled = NO;
+}
+
+- (void)updateIdleTimerForConnectionState {
+    [UIApplication sharedApplication].idleTimerDisabled = _isConnectedToCamera;
+}
+
+- (void)handleAppDidEnterBackground {
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    [_metalRenderer releaseTransientResources];
+}
+
+- (void)handleAppWillEnterForeground {
+    [self updateIdleTimerForConnectionState];
+    [_metalRenderer renderCurrentFrame];
+}
+
+- (void)handleLanguageChanged {
+    [_topBarView reloadLocalizedStrings];
+    [_bottomToolbarView reloadLocalizedStrings];
+    [_rightControlRail reloadLocalizedStrings];
+    [_parameterWheelView reloadLocalizedStrings];
+    [_scopeOverlayView reloadLocalizedStrings];
+    [_connectionSheetView reloadLocalizedStrings];
+    [self reloadQuickSettingsStrings];
 }
 
 #pragma mark - View Setup
@@ -216,21 +320,145 @@
 
     _bottomToolbarView = [[CMBottomToolbarView alloc] initWithFrame:CGRectZero];
     _bottomToolbarView.delegate = self;
+    _bottomToolbarView.rightRailExpanded = _rightRailExpanded;
+    _bottomToolbarView.recordSafetyLockEnabled = _recordSafetyLockEnabled;
+    _bottomToolbarView.audioMuted = _audioMuted;
     [self.view addSubview:_bottomToolbarView];
 
     _rightControlRail = [[CMRightControlRail alloc] initWithFrame:CGRectZero];
     _rightControlRail.delegate = self;
-    _rightControlRail.hidden = YES;
+    _rightControlRail.recordSafetyLockEnabled = _recordSafetyLockEnabled;
+    _rightControlRail.hidden = !_rightRailExpanded;
     [self.view addSubview:_rightControlRail];
 
     _toolMiniConfigBar = [[CMToolMiniConfigBar alloc] initWithFrame:CGRectZero];
     _toolMiniConfigBar.hidden = YES;
     [self.view addSubview:_toolMiniConfigBar];
 
+    [self setupQuickSettingsPanel];
+
+    _toastBannerLabel = [[UILabel alloc] init];
+    _toastBannerLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _toastBannerLabel.textColor = [CMTheme canvasBlackColor];
+    _toastBannerLabel.backgroundColor = [CMTheme paramAmberColor];
+    _toastBannerLabel.textAlignment = NSTextAlignmentCenter;
+    _toastBannerLabel.layer.cornerRadius = 3.0;
+    _toastBannerLabel.clipsToBounds = YES;
+    _toastBannerLabel.hidden = YES;
+    _toastBannerLabel.userInteractionEnabled = NO;
+    [self.view addSubview:_toastBannerLabel];
+
     _connectionSheetView = [[CMConnectionSheetView alloc] initWithFrame:CGRectZero];
     _connectionSheetView.delegate = self;
     _connectionSheetView.hidden = YES;
     [self.view addSubview:_connectionSheetView];
+}
+
+- (void)setupQuickSettingsPanel {
+    _quickSettingsPanel = [[UIView alloc] init];
+    _quickSettingsPanel.backgroundColor = [CMTheme chromeBgColor];
+    _quickSettingsPanel.layer.cornerRadius = 4.0;
+    _quickSettingsPanel.layer.borderWidth = 1.0;
+    _quickSettingsPanel.layer.borderColor = [CMTheme hairlineColor].CGColor;
+    _quickSettingsPanel.hidden = YES;
+    [self.view addSubview:_quickSettingsPanel];
+
+    _qsTitleLabel = [[UILabel alloc] init];
+    _qsTitleLabel.font = [CMTheme sectionTitleFont];
+    _qsTitleLabel.textColor = [CMTheme textPrimaryColor];
+    [_quickSettingsPanel addSubview:_qsTitleLabel];
+
+    _qsVolumeLabel = [[UILabel alloc] init];
+    _qsVolumeLabel.font = [CMTheme telemetryFont];
+    _qsVolumeLabel.textColor = [CMTheme textSecondaryColor];
+    [_quickSettingsPanel addSubview:_qsVolumeLabel];
+
+    _qsVolumeSlider = [[UISlider alloc] init];
+    _qsVolumeSlider.minimumValue = 0.0f;
+    _qsVolumeSlider.maximumValue = 1.0f;
+    _qsVolumeSlider.value = _monitorVolume;
+    _qsVolumeSlider.minimumTrackTintColor = [CMTheme assistCyanColor];
+    [_qsVolumeSlider addTarget:self action:@selector(handleVolumeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsVolumeSlider];
+
+    _qsBrightnessLabel = [[UILabel alloc] init];
+    _qsBrightnessLabel.font = [CMTheme telemetryFont];
+    _qsBrightnessLabel.textColor = [CMTheme textSecondaryColor];
+    [_quickSettingsPanel addSubview:_qsBrightnessLabel];
+
+    _qsBrightnessSlider = [[UISlider alloc] init];
+    _qsBrightnessSlider.minimumValue = 0.05f;
+    _qsBrightnessSlider.maximumValue = 1.0f;
+    _qsBrightnessSlider.value = (float)[UIScreen mainScreen].brightness;
+    _qsBrightnessSlider.minimumTrackTintColor = [CMTheme paramAmberColor];
+    [_qsBrightnessSlider addTarget:self action:@selector(handleBrightnessSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsBrightnessSlider];
+
+    _qsSafetyLabel = [[UILabel alloc] init];
+    _qsSafetyLabel.font = [CMTheme telemetryFont];
+    _qsSafetyLabel.textColor = [CMTheme textPrimaryColor];
+    [_quickSettingsPanel addSubview:_qsSafetyLabel];
+
+    _qsSafetySwitch = [[UISwitch alloc] init];
+    _qsSafetySwitch.onTintColor = [CMTheme paramAmberColor];
+    _qsSafetySwitch.on = _recordSafetyLockEnabled;
+    [_qsSafetySwitch addTarget:self action:@selector(handleSafetySwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsSafetySwitch];
+
+    _qsAutoConnLabel = [[UILabel alloc] init];
+    _qsAutoConnLabel.font = [CMTheme telemetryFont];
+    _qsAutoConnLabel.textColor = [CMTheme textPrimaryColor];
+    [_quickSettingsPanel addSubview:_qsAutoConnLabel];
+
+    _qsAutoConnSwitch = [[UISwitch alloc] init];
+    _qsAutoConnSwitch.onTintColor = [CMTheme assistCyanColor];
+    _qsAutoConnSwitch.on = _autoConnectEnabled;
+    [_qsAutoConnSwitch addTarget:self action:@selector(handleAutoConnSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsAutoConnSwitch];
+
+    _qsLangLabel = [[UILabel alloc] init];
+    _qsLangLabel.font = [CMTheme telemetryFont];
+    _qsLangLabel.textColor = [CMTheme textPrimaryColor];
+    [_quickSettingsPanel addSubview:_qsLangLabel];
+
+    _qsLangSegment = [[UISegmentedControl alloc] initWithItems:@[CML(@"settings.lang_zh"), CML(@"settings.lang_en")]];
+    _qsLangSegment.selectedSegmentIndex = ([CMLocalization currentLanguage] == CMAppLanguageEnglish) ? 1 : 0;
+    _qsLangSegment.tintColor = [CMTheme assistCyanColor];
+    [_qsLangSegment addTarget:self action:@selector(handleLanguageSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    [_quickSettingsPanel addSubview:_qsLangSegment];
+
+    _qsDiagButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _qsDiagButton.backgroundColor = [CMTheme surfaceColor];
+    _qsDiagButton.layer.cornerRadius = 3.0;
+    _qsDiagButton.layer.borderWidth = 1.0;
+    _qsDiagButton.layer.borderColor = [CMTheme assistCyanColor].CGColor;
+    _qsDiagButton.titleLabel.font = [CMTheme telemetryFont];
+    [_qsDiagButton setTitleColor:[CMTheme assistCyanColor] forState:UIControlStateNormal];
+    [_qsDiagButton addTarget:self action:@selector(handleOpenDiagnosticsTap) forControlEvents:UIControlEventTouchUpInside];
+    [_quickSettingsPanel addSubview:_qsDiagButton];
+
+    _qsResetAssistButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _qsResetAssistButton.backgroundColor = [CMTheme surfaceColor];
+    _qsResetAssistButton.layer.cornerRadius = 3.0;
+    _qsResetAssistButton.layer.borderWidth = kCMHairlineWidth;
+    _qsResetAssistButton.layer.borderColor = [CMTheme hairlineColor].CGColor;
+    _qsResetAssistButton.titleLabel.font = [CMTheme telemetryFont];
+    [_qsResetAssistButton setTitleColor:[CMTheme textSecondaryColor] forState:UIControlStateNormal];
+    [_qsResetAssistButton addTarget:self action:@selector(handleResetAssistTap) forControlEvents:UIControlEventTouchUpInside];
+    [_quickSettingsPanel addSubview:_qsResetAssistButton];
+
+    [self reloadQuickSettingsStrings];
+}
+
+- (void)reloadQuickSettingsStrings {
+    _qsTitleLabel.text = CML(@"settings.title");
+    _qsVolumeLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.monitor_volume"), (int)roundf(_monitorVolume * 100.0f)];
+    _qsBrightnessLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.screen_brightness"), (int)roundf((float)[UIScreen mainScreen].brightness * 100.0f)];
+    _qsSafetyLabel.text = CML(@"settings.rec_safety_lock");
+    _qsAutoConnLabel.text = CML(@"settings.auto_connect");
+    _qsLangLabel.text = CML(@"settings.language");
+    [_qsDiagButton setTitle:CML(@"settings.open_diagnostics") forState:UIControlStateNormal];
+    [_qsResetAssistButton setTitle:CML(@"settings.reset_assist") forState:UIControlStateNormal];
 }
 
 - (void)setupGestures {
@@ -297,6 +525,24 @@
     _scopeOverlayView.frame = vpFrame;
     [_metalRenderer updateDrawableSize:vpFrame.size contentScale:[UIScreen mainScreen].scale];
 
+    // Quick Settings Panel anchored top-right below status bar
+    CGFloat qsW = 360.0, qsH = 356.0;
+    _quickSettingsPanel.frame = CGRectMake(W - qsW - 14.0, kCMTopStatusHeight + 6.0, qsW, qsH);
+    _qsTitleLabel.frame = CGRectMake(16, 14, qsW - 32, 20);
+    _qsVolumeLabel.frame = CGRectMake(16, 46, qsW - 32, 16);
+    _qsVolumeSlider.frame = CGRectMake(16, 64, qsW - 32, 28);
+    _qsBrightnessLabel.frame = CGRectMake(16, 98, qsW - 32, 16);
+    _qsBrightnessSlider.frame = CGRectMake(16, 116, qsW - 32, 28);
+    _qsSafetyLabel.frame = CGRectMake(16, 158, qsW - 84, 24);
+    _qsSafetySwitch.frame = CGRectMake(qsW - 66, 154, 51, 31);
+    _qsAutoConnLabel.frame = CGRectMake(16, 200, qsW - 84, 24);
+    _qsAutoConnSwitch.frame = CGRectMake(qsW - 66, 196, 51, 31);
+    _qsLangLabel.frame = CGRectMake(16, 244, 110, 24);
+    _qsLangSegment.frame = CGRectMake(qsW - 196, 240, 180, 30);
+    _qsDiagButton.frame = CGRectMake(16, 294, (qsW - 42) * 0.56, 40);
+    _qsResetAssistButton.frame = CGRectMake(CGRectGetMaxX(_qsDiagButton.frame) + 10, 294, (qsW - 42) * 0.44, 40);
+
+    _toastBannerLabel.frame = CGRectMake((W - 460.0) * 0.5, kCMTopBarTotalHeight + 12.0, 460.0, 34.0);
     _connectionSheetView.frame = self.view.bounds;
 }
 
@@ -435,7 +681,19 @@
                         t.fpsText];
 
     t.codecBadgeText = @"HEVC";
-    t.colorSpaceBadgeText = state.selectedLUT.length ? state.selectedLUT : @"Rec.709";
+    t.colorSpaceBadgeText = state.cameraLutName.length ? state.cameraLutName : (state.selectedLUT.length ? state.selectedLUT : @"Rec.709");
+    _cameraLutActive = state.cameraLutEnabled;
+    _cameraLutName = state.cameraLutName ?: state.selectedLUT;
+
+    // Track connection state for idleTimerDisabled & transient GPU cleanup
+    BOOL nowConnected = (sessionState == CMSessionStateConnected || sessionState == CMSessionStatePreviewing);
+    if (_isConnectedToCamera != nowConnected) {
+        _isConnectedToCamera = nowConnected;
+        [self updateIdleTimerForConnectionState];
+        if (!nowConnected && sessionState == CMSessionStateDisconnected) {
+            [_metalRenderer releaseTransientResources];
+        }
+    }
 
     // Sync Right Control Rail focus & zoom
     if (state.zoomFactor > 0.1f) {
@@ -506,6 +764,82 @@
     [_connectionSheetView notifyPINAuthFailedWithMessage:message];
 }
 
+- (void)notifyConnectionFailedWithReason:(NSString *)reason
+                                    host:(NSString *)host
+                                    port:(uint16_t)port
+                              deviceName:(NSString *)deviceName {
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelError
+                                       category:@"CONN"
+                                        message:[NSString stringWithFormat:@"Connect failed (%@:%u): %@", host ?: @"", (unsigned)port, reason ?: @""]];
+    [_connectionSheetView showConnectionError:reason forHost:host port:port deviceName:deviceName];
+    [self showNonBlockingToast:[NSString stringWithFormat:CML(@"toast.conn_failed"), reason ?: @"--"] isError:YES];
+}
+
+- (void)notifyParameterWriteFailedWithReason:(NSString *)reason
+                                 revertState:(CMCameraState *)trueState {
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn
+                                       category:@"CTRL"
+                                        message:[NSString stringWithFormat:@"Param write failed: %@", reason ?: @""]];
+    [self showNonBlockingToast:[NSString stringWithFormat:CML(@"toast.param_write_failed"), reason ?: @"--"] isError:YES];
+    if (trueState) {
+        [self updateWithCameraState:trueState
+                       sessionState:CMSessionStatePreviewing
+                       networkRTTMs:_currentTelemetry.networkRTTMs
+                        bitrateMbps:_currentTelemetry.bitrateMbps
+                        receivedFPS:_currentTelemetry.receivedFPS
+                   reconnectAttempt:0];
+    }
+}
+
+- (void)showNonBlockingToast:(NSString *)message isError:(BOOL)isError {
+    if (message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_toastBannerLabel.text = message;
+        self->_toastBannerLabel.backgroundColor = isError ? [CMTheme recordRedColor] : [CMTheme paramAmberColor];
+        self->_toastBannerLabel.textColor = isError ? [CMTheme textPrimaryColor] : [CMTheme canvasBlackColor];
+        self->_toastBannerLabel.hidden = NO;
+        self->_toastBannerLabel.alpha = 1.0;
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideToastBanner) object:nil];
+        [self performSelector:@selector(hideToastBanner) withObject:nil afterDelay:2.4];
+    });
+}
+
+- (void)hideToastBanner {
+    [UIView animateWithDuration:0.22 animations:^{
+        self->_toastBannerLabel.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        if (self->_toastBannerLabel.alpha < 0.05) {
+            self->_toastBannerLabel.hidden = YES;
+        }
+    }];
+}
+
+- (void)updateDiagnosticSnapshot:(CMDiagnosticSnapshot *)snapshot {
+    if (!snapshot) return;
+    if (snapshot.metalRenderAvgMs <= 0.001) {
+        snapshot.metalRenderAvgMs = _metalRenderer.averageRenderDurationMs;
+    }
+    [[CMDiagnosticLogger sharedLogger] updateSnapshot:snapshot];
+}
+
+- (BOOL)attemptAutoConnectLastCameraIfEnabled {
+    if (!_autoConnectEnabled) return NO;
+    NSString *host = [CMConnectionSheetView lastConnectedCameraHost];
+    if (host.length == 0) return NO;
+    uint16_t port = [CMConnectionSheetView lastConnectedCameraPort];
+    NSString *name = [CMConnectionSheetView lastConnectedCameraName];
+    NSString *pin = [CMConnectionSheetView savedPINForHost:host];
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didRequestConnectHost:port:deviceName:pin:)]) {
+        [self.controlDelegate monitorViewController:self
+                              didRequestConnectHost:host
+                                               port:port
+                                         deviceName:name
+                                                pin:pin];
+        return YES;
+    }
+    return NO;
+}
+
 - (BOOL)loadLUTAtPath:(NSString *)filePath error:(NSError * _Nullable __autoreleasing *)error {
     BOOL ok = [_metalRenderer loadCubeLUTAtPath:filePath error:error];
     if (ok) {
@@ -526,6 +860,10 @@
 #pragma mark - Viewport Gestures (Clean Feed, 1:1 Focus Zoom, Pinch/Pan)
 
 - (void)handleViewportSingleTap:(UITapGestureRecognizer *)gr {
+    if (!_quickSettingsPanel.hidden) {
+        _quickSettingsPanel.hidden = YES;
+        return;
+    }
     if (!_parameterWheelView.hidden) {
         [self dismissParameterWheel];
         return;
@@ -603,6 +941,7 @@
 - (void)toggleCleanFeed {
     _cleanFeedActive = !_cleanFeedActive;
     _toolMiniConfigBar.hidden = YES;
+    _quickSettingsPanel.hidden = YES;
     [self dismissParameterWheel];
     [UIView animateWithDuration:0.20
                           delay:0.0
@@ -642,7 +981,68 @@
 }
 
 - (void)topBarViewDidTapConnectionOrSettings:(CMTopBarView *)topBar {
+    _quickSettingsPanel.hidden = YES;
     [self presentConnectionSheet];
+}
+
+- (void)topBarViewDidTapSettings:(CMTopBarView *)topBar {
+    _toolMiniConfigBar.hidden = YES;
+    [self dismissParameterWheel];
+    _qsBrightnessSlider.value = (float)[UIScreen mainScreen].brightness;
+    [self reloadQuickSettingsStrings];
+    _quickSettingsPanel.hidden = !_quickSettingsPanel.hidden;
+}
+
+#pragma mark - Quick Settings Actions
+
+- (void)handleVolumeSliderChanged:(UISlider *)slider {
+    _monitorVolume = slider.value;
+    _qsVolumeLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.monitor_volume"), (int)roundf(_monitorVolume * 100.0f)];
+    [self savePersistedPreferences];
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didChangeMonitorVolume:)]) {
+        [self.controlDelegate monitorViewController:self didChangeMonitorVolume:_monitorVolume];
+    }
+}
+
+- (void)handleBrightnessSliderChanged:(UISlider *)slider {
+    [UIScreen mainScreen].brightness = (CGFloat)slider.value;
+    _qsBrightnessLabel.text = [NSString stringWithFormat:@"%@: %d%%", CML(@"settings.screen_brightness"), (int)roundf(slider.value * 100.0f)];
+}
+
+- (void)handleSafetySwitchChanged:(UISwitch *)sw {
+    _recordSafetyLockEnabled = sw.on;
+    _bottomToolbarView.recordSafetyLockEnabled = sw.on;
+    _rightControlRail.recordSafetyLockEnabled = sw.on;
+    [self savePersistedPreferences];
+}
+
+- (void)handleAutoConnSwitchChanged:(UISwitch *)sw {
+    _autoConnectEnabled = sw.on;
+    [self savePersistedPreferences];
+}
+
+- (void)handleLanguageSegmentChanged:(UISegmentedControl *)seg {
+    CMAppLanguage lang = (seg.selectedSegmentIndex == 1) ? CMAppLanguageEnglish : CMAppLanguageSimplifiedChinese;
+    [CMLocalization setCurrentLanguage:lang];
+}
+
+- (void)handleOpenDiagnosticsTap {
+    _quickSettingsPanel.hidden = YES;
+    [[CMDiagnosticLogger sharedLogger] recordMetalRenderAvgMs:_metalRenderer.averageRenderDurationMs];
+    CMDiagnosticsViewController *diagVC = [[CMDiagnosticsViewController alloc] init];
+    diagVC.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:diagVC animated:YES completion:nil];
+}
+
+- (void)handleResetAssistTap {
+    BOOL rec = _renderConfig.isRecording;
+    BOOL lost = _renderConfig.isSignalLost;
+    _renderConfig = CMRenderConfigDefault();
+    _renderConfig.isRecording = rec;
+    _renderConfig.isSignalLost = lost;
+    [self savePersistedPreferences];
+    [self syncAllViewsWithRenderConfig];
+    _quickSettingsPanel.hidden = YES;
 }
 
 - (void)parameterWheel:(CMParameterWheelView *)wheel didSelectSlot:(CMTopParamSlot)slot value:(double)value displayLabel:(NSString *)label {
@@ -727,12 +1127,22 @@
             }
             break;
         case CMMonitorToolLUT:
+            if (!_renderConfig.lutEnabled) {
+                if (!_metalRenderer.loadedLUTName) {
+                    [self showNonBlockingToast:CML(@"toast.lut_not_loaded") isError:NO];
+                    return;
+                }
+                if (_cameraLutActive) {
+                    [self showNonBlockingToast:[NSString stringWithFormat:CML(@"toast.double_lut_warn"), _cameraLutName ?: @"Camera"] isError:NO];
+                }
+            }
             _renderConfig.lutEnabled = !_renderConfig.lutEnabled;
             break;
         case CMMonitorToolTransform:
             _renderConfig.mirrorHorizontal = !_renderConfig.mirrorHorizontal;
             break;
     }
+    [self savePersistedPreferences];
     [self syncAllViewsWithRenderConfig];
 }
 
@@ -743,8 +1153,8 @@
 
     switch (tool) {
         case CMMonitorToolPeaking: {
-            [_toolMiniConfigBar configureWithTitle:@"PEAKING COLOR"
-                                           options:@[@"RED", @"GREEN", @"BLUE", @"WHITE", @"MONO"]
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.peaking_title")
+                                           options:@[CML(@"tool.cfg.color_red"), CML(@"tool.cfg.color_green"), CML(@"tool.cfg.color_blue"), CML(@"tool.cfg.color_white"), CML(@"tool.cfg.peaking_mono")]
                                      selectedIndex:_renderConfig.peakingMonoBackground ? 4 : (NSInteger)_renderConfig.peakingColor];
             _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
                 __strong typeof(weakSelf) s = weakSelf;
@@ -756,12 +1166,13 @@
                     s->_renderConfig.peakingColor = (CMPeakingColor)idx;
                 }
                 s->_toolMiniConfigBar.hidden = YES;
+                [s savePersistedPreferences];
                 [s syncAllViewsWithRenderConfig];
             };
             break;
         }
         case CMMonitorToolZebra: {
-            [_toolMiniConfigBar configureWithTitle:@"ZEBRA IRE THRESHOLD"
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.zebra_title")
                                            options:@[@"70%", @"85%", @"95%", @"100%"]
                                      selectedIndex:2];
             _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
@@ -771,14 +1182,15 @@
                 s->_renderConfig.zebraEnabled = YES;
                 s->_renderConfig.zebraHighThreshold = vals[idx];
                 s->_toolMiniConfigBar.hidden = YES;
+                [s savePersistedPreferences];
                 [s syncAllViewsWithRenderConfig];
             };
             break;
         }
         case CMMonitorToolHistogram: {
             barW = 220.0;
-            [_toolMiniConfigBar configureWithTitle:@"HISTOGRAM MODE"
-                                           options:@[@"LUMA", @"RGB"]
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.hist_title")
+                                           options:@[CML(@"tool.cfg.hist_luma"), CML(@"tool.cfg.hist_rgb")]
                                      selectedIndex:(_renderConfig.scopeMode == CMScopeModeHistogramRGB) ? 1 : 0];
             _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
                 __strong typeof(weakSelf) s = weakSelf;
@@ -791,22 +1203,23 @@
         }
         case CMMonitorToolFrameGuide: {
             barW = 320.0;
-            [_toolMiniConfigBar configureWithTitle:@"FRAME GUIDES"
-                                           options:@[@"OFF", @"2.39:1", @"2.00:1", @"1.85:1", @"9:16"]
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.frame_title")
+                                           options:@[CML(@"tool.cfg.off"), @"2.39:1", @"2.00:1", @"1.85:1", @"9:16"]
                                      selectedIndex:(NSInteger)_renderConfig.frameGuideAspect];
             _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
                 __strong typeof(weakSelf) s = weakSelf;
                 if (!s) return;
                 s->_renderConfig.frameGuideAspect = (CMFrameGuideAspect)idx;
                 s->_toolMiniConfigBar.hidden = YES;
+                [s savePersistedPreferences];
                 [s syncAllViewsWithRenderConfig];
             };
             break;
         }
         case CMMonitorToolTransform: {
-            barW = 300.0;
-            [_toolMiniConfigBar configureWithTitle:@"TRANSFORM"
-                                           options:@[@"MIRROR", @"FLIP", @"ROT 180°", @"RESET"]
+            barW = 320.0;
+            [_toolMiniConfigBar configureWithTitle:CML(@"tool.cfg.transform_title")
+                                           options:@[CML(@"tool.cfg.mirror"), CML(@"tool.cfg.flip"), CML(@"tool.cfg.rot180"), CML(@"tool.cfg.reset")]
                                      selectedIndex:-1];
             _toolMiniConfigBar.onOptionSelected = ^(NSInteger idx) {
                 __strong typeof(weakSelf) s = weakSelf;
@@ -822,6 +1235,7 @@
                     s->_renderConfig.panOffset = CGPointZero;
                 }
                 s->_toolMiniConfigBar.hidden = YES;
+                [s savePersistedPreferences];
                 [s syncAllViewsWithRenderConfig];
             };
             break;
@@ -840,6 +1254,7 @@
 - (void)bottomToolbarDidToggleAudioMute:(CMBottomToolbarView *)toolbar {
     _audioMuted = !_audioMuted;
     _bottomToolbarView.audioMuted = _audioMuted;
+    [self savePersistedPreferences];
     if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didToggleAudioMute:)]) {
         [self.controlDelegate monitorViewController:self didToggleAudioMute:_audioMuted];
     }
@@ -853,6 +1268,7 @@
     _rightRailExpanded = !_rightRailExpanded;
     _bottomToolbarView.rightRailExpanded = _rightRailExpanded;
     _rightControlRail.hidden = !_rightRailExpanded;
+    [self savePersistedPreferences];
     [UIView animateWithDuration:0.20 animations:^{
         [self.view setNeedsLayout];
         [self.view layoutIfNeeded];
@@ -865,12 +1281,20 @@
     }
 }
 
+- (void)bottomToolbarDidRequireHoldToStopHint:(CMBottomToolbarView *)toolbar {
+    [self showNonBlockingToast:CML(@"toast.rec_hold_hint") isError:NO];
+}
+
 #pragma mark - CMRightControlRailDelegate
 
 - (void)rightControlRailDidTriggerRecord:(CMRightControlRail *)rail {
     if ([self.controlDelegate respondsToSelector:@selector(monitorViewControllerDidToggleRecord:)]) {
         [self.controlDelegate monitorViewControllerDidToggleRecord:self];
     }
+}
+
+- (void)rightControlRailDidRequireHoldToStopHint:(CMRightControlRail *)rail {
+    [self showNonBlockingToast:CML(@"toast.rec_hold_hint") isError:NO];
 }
 
 - (void)rightControlRail:(CMRightControlRail *)rail didSelectZoomPreset:(float)zoomFactor {
@@ -921,6 +1345,11 @@
                    port:(uint16_t)port
              deviceName:(NSString *)deviceName
                     pin:(NSString *)pin {
+    [CMConnectionSheetView saveLastConnectedCameraHost:host port:port deviceName:deviceName];
+    [_connectionSheetView clearConnectionError];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
+                                       category:@"CONN"
+                                        message:[NSString stringWithFormat:@"Request connect %@:%u (%@)", host, (unsigned)port, deviceName ?: @""]];
     if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didRequestConnectHost:port:deviceName:pin:)]) {
         [self.controlDelegate monitorViewController:self
                               didRequestConnectHost:host

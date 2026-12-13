@@ -61,6 +61,14 @@
     return (NSInteger)llroundf(self.batteryPercentage);
 }
 
+- (BOOL)cameraLutEnabled {
+    return (self.selectedLUT.length > 0 && (self.isDisplayLUT || self.isRecordLUT));
+}
+
+- (nullable NSString *)cameraLutName {
+    return self.cameraLutEnabled ? self.selectedLUT : nil;
+}
+
 - (void)applyDecodedProperty:(const cm_pb_property_t *)prop {
     if (!prop || !prop->has_value) return;
 
@@ -254,8 +262,11 @@
         case CM_PB_PROP_LUT:
             if (prop->selected_lut[0]) {
                 self.selectedLUT = [NSString stringWithUTF8String:prop->selected_lut];
+            } else {
+                self.selectedLUT = nil;
             }
             self.isDisplayLUT = prop->is_display_lut;
+            self.isRecordLUT = prop->is_record_lut;
             break;
 
         default:

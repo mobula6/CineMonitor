@@ -2,6 +2,7 @@
 #import "../Protocol/CMBonjourDiscovery.h"
 #import "../Protocol/CMRemoteController.h"
 #import "../Media/CMWebRTCEngine.h"
+#import "../UI/CMDiagnosticLogger.h"
 #import <mach/mach.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdio.h>
@@ -34,34 +35,19 @@
 
 @end
 
-static double CMCurrentProcessRSSMB(void) {
-    struct mach_task_basic_info info;
-    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
-        return (double)info.resident_size / (1024.0 * 1024.0);
+static NSString *CMSessionStateName(CMSessionState state) {
+    switch (state) {
+        case CMSessionStateIdle:           return @"Idle";
+        case CMSessionStateConnecting:     return @"Connecting";
+        case CMSessionStateAuthenticating: return @"Authenticating";
+        case CMSessionStateNegotiating:    return @"Negotiating";
+        case CMSessionStateConnected:      return @"Connected";
+        case CMSessionStatePreviewing:     return @"Previewing";
+        case CMSessionStateReconnecting:   return @"Reconnecting";
+        case CMSessionStateDisconnected:   return @"Disconnected";
+        case CMSessionStateError:          return @"Error";
     }
-    return 0.0;
-}
-
-static double CMCurrentProcessCPUPercent(void) {
-    thread_array_t threadList = NULL;
-    mach_msg_type_number_t threadCount = 0;
-    if (task_threads(mach_task_self(), &threadList, &threadCount) != KERN_SUCCESS) {
-        return 0.0;
-    }
-    double totalCPU = 0.0;
-    for (mach_msg_type_number_t i = 0; i < threadCount; i++) {
-        thread_info_data_t thinfo;
-        mach_msg_type_number_t infoCount = THREAD_INFO_MAX;
-        if (thread_info(threadList[i], THREAD_BASIC_INFO, (thread_info_t)thinfo, &infoCount) == KERN_SUCCESS) {
-            thread_basic_info_t basic = (thread_basic_info_t)thinfo;
-            if (!(basic->flags & TH_FLAGS_IDLE)) {
-                totalCPU += (double)basic->cpu_usage / (double)TH_USAGE_SCALE * 100.0;
-            }
-        }
-    }
-    vm_deallocate(mach_task_self(), (vm_address_t)threadList, threadCount * sizeof(thread_t));
-    return totalCPU;
+    return @"Unknown";
 }
 
 @implementation CMSessionCoordinator
@@ -77,6 +63,15 @@ static double CMCurrentProcessCPUPercent(void) {
     _bonjour.delegate = self;
 
     _webrtcEngine = [[CMWebRTCEngine alloc] init];
+    _webrtcEngine.audioEngine.monitorVolume = monitorVC.monitorVolume;
+    [_webrtcEngine setAudioMuted:monitorVC.audioMuted];
+    // Default to proven A10X optimal 3T SLICE-only (60.4 fps offline, 0-frame thread latency)
+    // unless overridden by runtime A/B env var CM_HEVC_THREAD_MODE.
+    if ([NSProcessInfo processInfo].environment[@"CM_HEVC_THREAD_MODE"].length == 0) {
+        _webrtcEngine.videoDecoder.hevcThreadCount = 3;
+        _webrtcEngine.videoDecoder.hevcThreadMode = CMHEVCThreadModeSliceOnly;
+    }
+
     _remoteController = [[CMRemoteController alloc] initWithControllerName:@"CineMonitor-iPad"];
     _remoteController.delegate = self;
     _remoteController.webrtcTransport = _webrtcEngine;
@@ -95,8 +90,11 @@ static double CMCurrentProcessCPUPercent(void) {
     _perfLogFile = fopen(logPath.UTF8String, "w");
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
-        fprintf(_perfLogFile, "[BOOT] CineMonitor session coordinator initialized\n");
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.3.0 session coordinator initialized\n");
     }
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
+                                       category:@"App"
+                                        message:@"CineMonitor v0.3.0 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
@@ -161,22 +159,71 @@ static double CMCurrentProcessCPUPercent(void) {
         });
     };
 
-    // 4. 1Hz WebRTC & Decoder Telemetry
+    // 4. 1Hz Unified Pipeline Telemetry
     _webrtcEngine.statsHandler = ^(CMMediaStats stats) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.latestStats = stats;
         dispatch_async(dispatch_get_main_queue(), ^{
             [strongSelf refreshHUD];
+            [strongSelf publishDiagnosticSnapshot];
         });
     };
 
     _webrtcEngine.stateHandler = ^(CMWebRTCState state, NSError * _Nullable err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf logLine:[NSString stringWithFormat:@"[WEBRTC] state=%ld err=%@",
-                             (long)state, err.localizedDescription ?: @""]];
+        NSString *msg = [NSString stringWithFormat:@"[WEBRTC] state=%ld err=%@",
+                         (long)state, err.localizedDescription ?: @""];
+        [strongSelf logLine:msg];
+        [[CMDiagnosticLogger sharedLogger] logLevel:(err ? CMDiagLogLevelError : CMDiagLogLevelInfo)
+                                           category:@"WebRTC"
+                                            message:msg];
     };
+}
+
+- (void)publishDiagnosticSnapshot {
+    CMMediaStats st = self.latestStats;
+    CMMediaPipelineStats p = st.pipeline;
+
+    CMDiagnosticSnapshot *snap = [[CMDiagnosticSnapshot alloc] init];
+    snap.protocolPath = @"Blackmagic Remote v5.0 (WS + WebRTC)";
+    snap.codecPath = (st.activeVideoCodec == CMMediaVideoCodecH264)
+        ? @"H.264 (VideoToolbox HW) + Opus 48kHz"
+        : @"HEVC Main (FFmpeg NEON) + Opus 48kHz";
+    snap.cameraName = self.remoteController.cameraState.deviceName ?: (self.pendingDeviceName ?: @"--");
+    snap.cameraHost = self.pendingHost ?: @"--";
+    snap.sessionStateText = CMSessionStateName(self.latestSessionState);
+
+    snap.videoWidth = (int)(st.videoWidth > 0 ? st.videoWidth : self.lastVideoWidth);
+    snap.videoHeight = (int)(st.videoHeight > 0 ? st.videoHeight : self.lastVideoHeight);
+    snap.effectiveFPS = st.videoFps;
+    snap.bitrateMbps = (st.videoBitrateKbps + st.audioBitrateKbps) / 1000.0;
+    snap.rttMs = (NSInteger)llround(st.rttMs);
+
+    snap.udpPacketsRx = p.udpPacketsRx;
+    snap.srtpOk = p.srtpOk;
+    snap.srtpFail = p.srtpFail;
+    snap.rtpVideoRx = p.rtpVideoRx;
+    snap.rtpSeqGaps = p.rtpSeqGaps;
+    snap.rtpReordered = p.rtpReordered;
+    snap.rtpDuplicates = p.rtpDuplicates;
+    snap.auAssembledOk = p.auAssembledOk;
+    snap.auDroppedIncomplete = p.auDroppedIncomplete;
+    snap.auDroppedWaitingIrap = p.auDroppedWaitingIrap;
+    snap.auDroppedBackpressure = p.auDroppedBackpressure;
+    snap.hevcFramesSent = p.hevcFramesSent;
+    snap.hevcFramesOut = p.hevcFramesOut;
+    snap.hevcFramesCorrupt = p.hevcFramesCorrupt;
+    snap.hevcDecodeAvgMs = p.hevcDecodeAvgMs;
+    snap.hevcDecodeP95Ms = p.hevcDecodeP95Ms;
+    snap.hevcDecodeMaxMs = p.hevcDecodeMaxMs;
+    snap.pliSentCount = p.pliSentCount;
+    snap.audioFramesRx = p.audioFramesRx;
+    snap.audioUnderruns = p.audioUnderruns;
+    snap.audioOverruns = p.audioOverruns;
+
+    [self.monitorViewController updateDiagnosticSnapshot:snap];
 }
 
 - (void)startPerfTimer {
@@ -196,26 +243,47 @@ static double CMCurrentProcessCPUPercent(void) {
         s.intervalPushMsSum = 0.0;
         s.intervalPushCount = 0;
 
-        double rssMB = CMCurrentProcessRSSMB();
-        double cpuPct = CMCurrentProcessCPUPercent();
+        double rssMB = [CMDiagnosticLogger currentMemoryRSSMB];
+        double cpuPct = [CMDiagnosticLogger currentProcessCPUPercent];
         CMMediaStats st = s.latestStats;
+        CMMediaPipelineStats p = st.pipeline;
         double bitrateMbps = (st.videoBitrateKbps + st.audioBitrateKbps) / 1000.0;
 
         NSString *line = [NSString stringWithFormat:
-            @"[PERF] state=%ld fps=%llu stats_fps=%.1f res=%dx%d push_ms=%.2f bitrate_mbps=%.2f rtt_ms=%.0f rss_mb=%.1f cpu_pct=%.1f frames_rx=%llu frames_dropped=%u pli=%u codec=%ld",
+            @"[PERF] state=%ld fps=%llu stats_fps=%.1f res=%dx%d push_ms=%.2f bitrate=%.2f rss=%.1f cpu=%.1f "
+             "net(udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu) "
+             "au(ok=%llu inc=%llu irap=%llu bp=%llu) "
+             "dec(sent=%llu out=%llu corrupt=%llu avg=%.2f p95=%.2f max=%.2f q=%d) "
+             "recov(pli=%llu avg=%.0f max=%.0f) aud(rx=%llu und=%llu ovr=%llu)",
             (long)s.latestSessionState,
             (unsigned long long)fps,
             st.videoFps,
             s.lastVideoWidth, s.lastVideoHeight,
             avgPushMs,
             bitrateMbps,
-            st.rttMs,
             rssMB,
             cpuPct,
-            (unsigned long long)s.totalFramesRx,
-            st.droppedFrames,
-            st.pliCount,
-            (long)st.activeVideoCodec];
+            (unsigned long long)p.udpPacketsRx,
+            (unsigned long long)p.srtpOk,
+            (unsigned long long)p.srtpFail,
+            (unsigned long long)p.rtpVideoRx,
+            (unsigned long long)p.rtpSeqGaps,
+            (unsigned long long)p.rtpReordered,
+            (unsigned long long)p.rtpDuplicates,
+            (unsigned long long)p.rtpSeqWraps,
+            (unsigned long long)p.auAssembledOk,
+            (unsigned long long)p.auDroppedIncomplete,
+            (unsigned long long)p.auDroppedWaitingIrap,
+            (unsigned long long)p.auDroppedBackpressure,
+            (unsigned long long)p.hevcFramesSent,
+            (unsigned long long)p.hevcFramesOut,
+            (unsigned long long)p.hevcFramesCorrupt,
+            p.hevcDecodeAvgMs, p.hevcDecodeP95Ms, p.hevcDecodeMaxMs, p.decodeQueueDepth,
+            (unsigned long long)p.pliSentCount,
+            p.keyframeRecoveryAvgMs, p.keyframeRecoveryMaxMs,
+            (unsigned long long)p.audioFramesRx,
+            (unsigned long long)p.audioUnderruns,
+            (unsigned long long)p.audioOverruns];
         [s logLine:line];
     });
     dispatch_resume(_perfTimer);
@@ -224,8 +292,7 @@ static double CMCurrentProcessCPUPercent(void) {
 - (void)start {
     [self.bonjour startDiscovery];
 
-    // Optional runtime environment auto-connect for automated field/bench testing.
-    // PIN is never hardcoded in source or Info.plist.
+    // Optional runtime environment auto-connect for automated bench testing (never hardcoded).
     NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
     NSString *debugHost = env[@"CM_DEBUG_HOST"];
     NSString *debugPin = env[@"CM_DEBUG_PIN"];
@@ -241,7 +308,9 @@ static double CMCurrentProcessCPUPercent(void) {
         [self.remoteController connectToHost:debugHost port:debugPort pin:debugPin];
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.monitorViewController presentConnectionSheet];
+            if (![self.monitorViewController attemptAutoConnectLastCameraIfEnabled]) {
+                [self.monitorViewController presentConnectionSheet];
+            }
         });
     }
 }
@@ -295,7 +364,10 @@ static double CMCurrentProcessCPUPercent(void) {
           didChangeState:(CMSessionState)state
                   detail:(nullable NSString *)detail {
     self.latestSessionState = state;
-    [self logLine:[NSString stringWithFormat:@"[SESSION] state=%ld detail=%@", (long)state, detail ?: @""]];
+    NSString *msg = [NSString stringWithFormat:@"[SESSION] state=%ld(%@) detail=%@",
+                     (long)state, CMSessionStateName(state), detail ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo category:@"Session" message:msg];
 
     if (state == CMSessionStateReconnecting) {
         self.reconnectAttempt++;
@@ -306,40 +378,26 @@ static double CMCurrentProcessCPUPercent(void) {
         self.reconnectAttempt = 0;
         if (!self.previewRequestedForCurrentSession) {
             self.previewRequestedForCurrentSession = YES;
-            [self logLine:@"[SESSION] Connected -> requesting 30fps stereo preview stream"];
-            [controller startPreviewWithFPS:30 audioChannels:2];
-
-            if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_CTRL"] isEqualToString:@"1"]) {
-                __weak typeof(self) weakSelf = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) s = weakSelf;
-                    if (!s) return;
-                    CMCameraState *st = s.remoteController.cameraState;
-                    [s logLine:[NSString stringWithFormat:@"[CTRL_TEST] before: iso=%u(auto=%d) wb=%uK(auto=%d) lens=%@ zoom=%.2f",
-                                st.iso, st.isoAuto, st.whiteBalanceKelvin, st.whiteBalanceAuto, st.activeCameraId ?: @"", st.zoomFactor]];
-                    [s.remoteController setWhiteBalanceKelvin:5600 isAuto:NO];
-                    [s logLine:@"[CTRL_TEST] sent setWhiteBalanceKelvin:5600 isAuto:NO"];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
-                        CMCameraState *st2 = s.remoteController.cameraState;
-                        [s logLine:[NSString stringWithFormat:@"[CTRL_TEST] after_wb5600: wb=%uK(auto=%d)",
-                                    st2.whiteBalanceKelvin, st2.whiteBalanceAuto]];
-                        [s.remoteController setWhiteBalanceKelvin:5600 isAuto:YES];
-                        [s logLine:@"[CTRL_TEST] restored WB Auto"];
-                    });
-                });
-            }
+            [self logLine:@"[SESSION] Connected -> requesting preview stream per profile"];
+            [controller startPreviewWithFPS:0 audioChannels:2];
         }
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (state == CMSessionStateConnected || state == CMSessionStatePreviewing) {
             [self.monitorViewController dismissConnectionSheet];
-        } else if (state == CMSessionStateError && [detail.lowercaseString containsString:@"auth"]) {
-            [self.monitorViewController notifyPINAuthFailed:detail ?: @"PIN 认证失败"];
+        } else if (state == CMSessionStateError) {
+            if ([detail.lowercaseString containsString:@"auth"] || [detail containsString:@"密码"] || [detail containsString:@"PIN"]) {
+                [self.monitorViewController notifyPINAuthFailed:detail ?: @"PIN 认证失败"];
+            } else {
+                [self.monitorViewController notifyConnectionFailedWithReason:detail ?: @"连接失败"
+                                                                        host:self.pendingHost
+                                                                        port:self.pendingPort
+                                                                  deviceName:self.pendingDeviceName];
+            }
         }
         [self refreshHUD];
+        [self publishDiagnosticSnapshot];
     });
 }
 
@@ -354,7 +412,37 @@ static double CMCurrentProcessCPUPercent(void) {
 - (void)remoteController:(CMRemoteController *)controller
      didReceiveErrorCode:(int32_t)errorCode
                  message:(NSString *)message {
-    [self logLine:[NSString stringWithFormat:@"[PROTO_ERR] code=%d msg=%@", errorCode, message ?: @""]];
+    NSString *msg = [NSString stringWithFormat:@"[PROTO_ERR] code=%d msg=%@", errorCode, message ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Protocol" message:msg];
+}
+
+- (void)remoteController:(CMRemoteController *)controller
+    didFailWriteProperty:(cm_pb_property_id_t)propertyId
+              statusCode:(int32_t)statusCode
+                  reason:(NSString *)reason {
+    NSString *msg = [NSString stringWithFormat:@"[WRITE_FAIL] prop=%d code=%d reason=%@",
+                     (int)propertyId, statusCode, reason ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Control" message:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.monitorViewController notifyParameterWriteFailedWithReason:reason
+                                                             revertState:controller.cameraState];
+    });
+}
+
+- (void)remoteController:(CMRemoteController *)controller
+ didFailRecordingCommand:(BOOL)isStart
+              statusCode:(int32_t)statusCode
+                  reason:(NSString *)reason {
+    NSString *msg = [NSString stringWithFormat:@"[REC_FAIL] start=%d code=%d reason=%@",
+                     isStart ? 1 : 0, statusCode, reason ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelError category:@"Record" message:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.monitorViewController showNonBlockingToast:reason isError:YES];
+        [self refreshHUD];
+    });
 }
 
 #pragma mark - CMMonitorControlDelegate
@@ -457,6 +545,14 @@ static double CMCurrentProcessCPUPercent(void) {
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAudioMute:(BOOL)muted {
     [self.webrtcEngine setAudioMuted:muted];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeMonitorVolume:(float)volume {
+    self.webrtcEngine.audioEngine.monitorVolume = volume;
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile {
+    [self.remoteController applyPreviewProfile:profile];
 }
 
 @end

@@ -36,13 +36,17 @@ static uint64_t cm_audio_now_ms(void) {
 }
 
 typedef struct {
-    float           *samples;     // Interleaved stereo Float32 (CM_AUDIO_RING_FRAMES * channels)
-    uint32_t         channels;
-    uint32_t         sampleRate;
-    _Atomic uint32_t writeFrame;  // Monotonic frame index
-    _Atomic uint32_t readFrame;   // Monotonic frame index
-    _Atomic bool     muted;
-    float            lastGain;    // For click-free fade-out/fade-in on underrun/mute
+    float            *samples;     // Interleaved stereo Float32 (CM_AUDIO_RING_FRAMES * channels)
+    uint32_t          channels;
+    uint32_t          sampleRate;
+    _Atomic uint32_t  writeFrame;  // Monotonic frame index
+    _Atomic uint32_t  readFrame;   // Monotonic frame index
+    _Atomic bool      muted;
+    _Atomic float     volume;      // 0.0 .. 1.0 independent monitor gain
+    _Atomic uint64_t  framesRx;
+    _Atomic uint64_t  underruns;
+    _Atomic uint64_t  overruns;
+    float             lastGain;    // For click-free fade-out/fade-in on underrun/mute/volume
 } CMAudioRingBuffer;
 
 static inline uint32_t ring_available_frames(const CMAudioRingBuffer *rb) {
@@ -67,6 +71,7 @@ static void ring_push_frames(CMAudioRingBuffer *rb, const float *interleaved, ui
     if (avail > maxFrames) {
         uint32_t skip = avail - targetFrames;
         atomic_fetch_add_explicit(&rb->readFrame, skip, memory_order_release);
+        atomic_fetch_add_explicit(&rb->overruns, 1, memory_order_relaxed);
     }
 
     uint32_t freeSpace = ring_free_frames(rb);
@@ -109,13 +114,17 @@ static OSStatus CMAudioRenderCallback(void *inRefCon,
     }
 
     bool isMuted = atomic_load_explicit(&rb->muted, memory_order_relaxed);
+    float vol    = atomic_load_explicit(&rb->volume, memory_order_relaxed);
+    if (vol < 0.0f) vol = 0.0f;
+    if (vol > 1.0f) vol = 1.0f;
+
     uint32_t w = atomic_load_explicit(&rb->writeFrame, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&rb->readFrame, memory_order_relaxed);
     uint32_t avail = w - r;
 
     uint32_t toRead = (avail < inNumberFrames) ? avail : inNumberFrames;
     float gain = rb->lastGain;
-    float targetGain = (isMuted || avail < inNumberFrames) ? 0.0f : 1.0f;
+    float targetGain = (isMuted || avail < inNumberFrames) ? 0.0f : vol;
     float step = (toRead > 0) ? ((targetGain - gain) / (float)toRead) : 0.0f;
 
     for (uint32_t i = 0; i < toRead; i++) {
@@ -134,6 +143,9 @@ static OSStatus CMAudioRenderCallback(void *inRefCon,
     if (toRead < inNumberFrames) {
         memset(outBuf + toRead * ch, 0, (size_t)(inNumberFrames - toRead) * ch * sizeof(float));
         gain = 0.0f;
+        if (atomic_load_explicit(&rb->framesRx, memory_order_relaxed) > 0) {
+            atomic_fetch_add_explicit(&rb->underruns, 1, memory_order_relaxed);
+        }
     }
     rb->lastGain = gain;
     return noErr;
@@ -177,7 +189,12 @@ static OSStatus CMAudioRenderCallback(void *inRefCon,
         atomic_init(&_ring.writeFrame, 0);
         atomic_init(&_ring.readFrame, 0);
         atomic_init(&_ring.muted, false);
+        atomic_init(&_ring.volume, 1.0f);
+        atomic_init(&_ring.framesRx, 0);
+        atomic_init(&_ring.underruns, 0);
+        atomic_init(&_ring.overruns, 0);
         _ring.lastGain   = 0.0f;
+        _monitorVolume   = 1.0f;
 
         _decodeScratch = (float *)calloc((size_t)CM_AUDIO_MAX_DECODE_FRM * _channels, sizeof(float));
         _leftScratch   = (float *)calloc((size_t)CM_AUDIO_MAX_DECODE_FRM, sizeof(float));
@@ -217,6 +234,25 @@ static OSStatus CMAudioRenderCallback(void *inRefCon,
 - (void)setMuted:(BOOL)muted {
     _muted = muted;
     atomic_store_explicit(&_ring.muted, muted ? true : false, memory_order_relaxed);
+}
+
+- (void)setMonitorVolume:(float)monitorVolume {
+    if (monitorVolume < 0.0f) monitorVolume = 0.0f;
+    if (monitorVolume > 1.0f) monitorVolume = 1.0f;
+    _monitorVolume = monitorVolume;
+    atomic_store_explicit(&_ring.volume, monitorVolume, memory_order_relaxed);
+}
+
+- (uint64_t)audioFramesRx {
+    return atomic_load_explicit(&_ring.framesRx, memory_order_relaxed);
+}
+
+- (uint64_t)audioUnderruns {
+    return atomic_load_explicit(&_ring.underruns, memory_order_relaxed);
+}
+
+- (uint64_t)audioOverruns {
+    return atomic_load_explicit(&_ring.overruns, memory_order_relaxed);
 }
 
 - (int32_t)currentBufferMs {
@@ -420,6 +456,7 @@ static inline float linear_to_dbfs(float mag) {
         outFrames = writeIdx;
     }
 
+    atomic_fetch_add_explicit(&_ring.framesRx, 1, memory_order_relaxed);
     [self computeMetersForInterleaved:_decodeScratch frames:outFrames];
     ring_push_frames(&_ring, _decodeScratch, outFrames);
 #else

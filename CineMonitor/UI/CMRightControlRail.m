@@ -6,6 +6,7 @@
 #import "CMRightControlRail.h"
 #import "CMTheme.h"
 #import "CMVectorIcons.h"
+#import "CMLocalization.h"
 
 #pragma mark - Vertical Physical Tick Focus Wheel
 
@@ -163,7 +164,7 @@
 
     // Zoom section
     _zoomHeaderLabel = [[UILabel alloc] init];
-    _zoomHeaderLabel.attributedText = [CMTheme microLabelString:@"ZOOM" color:[CMTheme textSecondaryColor]];
+    _zoomHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.zoom") color:[CMTheme textSecondaryColor]];
     _zoomHeaderLabel.textAlignment = NSTextAlignmentCenter;
     [self addSubview:_zoomHeaderLabel];
 
@@ -188,7 +189,7 @@
 
     // Focus section
     _focusHeaderLabel = [[UILabel alloc] init];
-    _focusHeaderLabel.attributedText = [CMTheme microLabelString:@"FOCUS" color:[CMTheme textSecondaryColor]];
+    _focusHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.focus") color:[CMTheme textSecondaryColor]];
     _focusHeaderLabel.textAlignment = NSTextAlignmentCenter;
     [self addSubview:_focusHeaderLabel];
 
@@ -246,7 +247,7 @@
     _fineFocusButton.layer.borderWidth = kCMHairlineWidth;
     _fineFocusButton.layer.borderColor = [CMTheme hairlineColor].CGColor;
     _fineFocusButton.titleLabel.font = [CMTheme toolLabelFont];
-    [_fineFocusButton setTitle:@"FINE" forState:UIControlStateNormal];
+    [_fineFocusButton setTitle:CML(@"rail.fine") forState:UIControlStateNormal];
     [_fineFocusButton setTitleColor:[CMTheme textSecondaryColor] forState:UIControlStateNormal];
     [_fineFocusButton addTarget:self action:@selector(handleFineTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_fineFocusButton];
@@ -350,13 +351,20 @@
     }
 }
 
+- (void)reloadLocalizedStrings {
+    _zoomHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.zoom") color:[CMTheme textSecondaryColor]];
+    _focusHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.focus") color:[CMTheme textSecondaryColor]];
+    [_fineFocusButton setTitle:CML(@"rail.fine") forState:UIControlStateNormal];
+    [self updateAFMFAppearance];
+}
+
 - (void)updateAFMFAppearance {
     if (_autoFocusEnabled) {
-        [_afmfButton setTitle:@"AF" forState:UIControlStateNormal];
+        [_afmfButton setTitle:CML(@"rail.af") forState:UIControlStateNormal];
         [_afmfButton setTitleColor:[CMTheme safeGreenColor] forState:UIControlStateNormal];
         _afmfButton.layer.borderColor = [[CMTheme safeGreenColor] colorWithAlphaComponent:0.6].CGColor;
     } else {
-        [_afmfButton setTitle:@"MF" forState:UIControlStateNormal];
+        [_afmfButton setTitle:CML(@"rail.mf") forState:UIControlStateNormal];
         [_afmfButton setTitleColor:[CMTheme paramAmberColor] forState:UIControlStateNormal];
         _afmfButton.layer.borderColor = [[CMTheme paramAmberColor] colorWithAlphaComponent:0.6].CGColor;
     }
@@ -377,6 +385,9 @@
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [CMTheme animatePressFeedbackOnView:self->_recordButton pressed:NO];
         });
+        if ([self.delegate respondsToSelector:@selector(rightControlRailDidRequireHoldToStopHint:)]) {
+            [self.delegate rightControlRailDidRequireHoldToStopHint:self];
+        }
         return;
     }
     if ([self.delegate respondsToSelector:@selector(rightControlRailDidTriggerRecord:)]) {

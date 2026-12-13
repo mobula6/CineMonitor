@@ -5,6 +5,7 @@
 
 #import "CMScopeOverlayView.h"
 #import "CMTheme.h"
+#import "CMLocalization.h"
 #import <math.h>
 
 #pragma mark - Draggable Floating Scope Canvas (Histogram / Luma Waveform)
@@ -65,15 +66,15 @@
     _scopeMode = scopeMode;
     switch (scopeMode) {
         case CMScopeModeHistogramLuma:
-            _headerLabel.text = @"HISTOGRAM · LUMA";
+            _headerLabel.text = CML(@"scope.hist_luma");
             _waveformImageView.hidden = YES;
             break;
         case CMScopeModeHistogramRGB:
-            _headerLabel.text = @"HISTOGRAM · RGB";
+            _headerLabel.text = CML(@"scope.hist_rgb");
             _waveformImageView.hidden = YES;
             break;
         case CMScopeModeWaveformLuma:
-            _headerLabel.text = @"WAVEFORM · IRE";
+            _headerLabel.text = CML(@"scope.wave_ire");
             _waveformImageView.hidden = NO;
             break;
         default:
@@ -229,6 +230,7 @@
 @property (nonatomic, strong) UIView *zoomPiPContainer;
 @property (nonatomic, strong) UIView *zoomPiPViewportBox;
 @property (nonatomic, strong) UILabel *zoomBadgeLabel;
+@property (nonatomic, strong) UILabel *frozenBannerLabel;
 @property (nonatomic, assign) CGPoint scopeCustomOrigin;
 @property (nonatomic, assign) BOOL scopeManuallyPositioned;
 @end
@@ -290,6 +292,18 @@
     _zoomBadgeLabel.hidden = YES;
     [self addSubview:_zoomBadgeLabel];
 
+    _frozenBannerLabel = [[UILabel alloc] init];
+    _frozenBannerLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _frozenBannerLabel.textColor = [CMTheme canvasBlackColor];
+    _frozenBannerLabel.backgroundColor = [[CMTheme warnOrangeColor] colorWithAlphaComponent:0.92];
+    _frozenBannerLabel.textAlignment = NSTextAlignmentCenter;
+    _frozenBannerLabel.layer.cornerRadius = 3.0;
+    _frozenBannerLabel.clipsToBounds = YES;
+    _frozenBannerLabel.text = CML(@"viewport.frozen_banner");
+    _frozenBannerLabel.hidden = YES;
+    _frozenBannerLabel.userInteractionEnabled = NO;
+    [self addSubview:_frozenBannerLabel];
+
     return self;
 }
 
@@ -327,10 +341,11 @@
         _scopeWindow.frame = f;
     }
 
-    // Focus Zoom PiP top-right
+    // Focus Zoom PiP top-right (widened for "监看放大 2.0x")
     CGFloat pipW = 96.0, pipH = 54.0;
     _zoomPiPContainer.frame = CGRectMake(b.size.width - pipW - 14.0, 14.0, pipW, pipH);
-    _zoomBadgeLabel.frame = CGRectMake(b.size.width - 54.0 - 14.0, 14.0 + pipH + 6.0, 54.0, 20.0);
+    _zoomBadgeLabel.frame = CGRectMake(b.size.width - 104.0 - 14.0, 14.0 + pipH + 6.0, 104.0, 22.0);
+    _frozenBannerLabel.frame = CGRectMake((b.size.width - 280.0) * 0.5, 16.0, 280.0, 30.0);
 
     [self rebuildGuidesPath];
     [self updateZoomPiPBox];
@@ -351,11 +366,18 @@
     _zoomPiPContainer.hidden = !zoomed;
     _zoomBadgeLabel.hidden = !zoomed;
     if (zoomed) {
-        _zoomBadgeLabel.text = [NSString stringWithFormat:@"%.1fx", config.zoomScale];
+        _zoomBadgeLabel.text = [NSString stringWithFormat:CML(@"viewport.monitor_zoom_badge"), config.zoomScale];
         [self updateZoomPiPBox];
     }
 
+    _frozenBannerLabel.hidden = !config.isSignalLost;
+    _frozenBannerLabel.text = CML(@"viewport.frozen_banner");
+
     [self rebuildGuidesPath];
+}
+
+- (void)reloadLocalizedStrings {
+    [self applyRenderConfig:_config];
 }
 
 - (void)updateZoomPiPBox {

@@ -56,6 +56,8 @@ typedef NS_ENUM(NSInteger, CMConnectionStatus) {
 @protocol CMTopBarViewDelegate <NSObject>
 - (void)topBarView:(CMTopBarView *)topBar didSelectParamSlot:(CMTopParamSlot)slot;
 - (void)topBarViewDidTapConnectionOrSettings:(CMTopBarView *)topBar;
+@optional
+- (void)topBarViewDidTapSettings:(CMTopBarView *)topBar;
 @end
 
 @interface CMTopBarView : UIView
@@ -64,6 +66,7 @@ typedef NS_ENUM(NSInteger, CMConnectionStatus) {
 @property (nonatomic, assign) CMTopParamSlot activeSlot;
 
 - (void)updateWithTelemetry:(CMCameraHUDTelemetry *)telemetry;
+- (void)reloadLocalizedStrings;
 
 @end
 

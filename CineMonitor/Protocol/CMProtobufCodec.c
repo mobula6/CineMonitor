@@ -396,8 +396,13 @@ typedef struct {
 static bool rd_varint(pb_reader_t *r, uint64_t *out) {
     uint64_t v = 0;
     int shift = 0;
-    while (r->p < r->end && shift < 64) {
+    int count = 0;
+    while (r->p < r->end && count < 10) {
         uint8_t b = *r->p++;
+        count++;
+        if (count == 10 && b > 1) {
+            return false; // Overflow beyond 64-bit unsigned integer
+        }
         v |= (uint64_t)(b & 0x7F) << shift;
         if ((b & 0x80) == 0) {
             *out = v;
@@ -811,10 +816,12 @@ bool cm_pb_decode_subordinate_messages(const uint8_t *data, size_t len,
     if (!data || len == 0 || !cb) return false;
     pb_reader_t r = {data, data + len};
     uint64_t tag;
-    while (r.p < r.end && rd_varint(&r, &tag)) {
+    while (r.p < r.end) {
+        if (!rd_varint(&r, &tag)) return false;
         uint32_t f = (uint32_t)(tag >> 3), wt = (uint32_t)(tag & 7);
         const uint8_t *mp = NULL; size_t ml = 0;
-        if (f == 1 && wt == WT_LEN && rd_len(&r, &mp, &ml)) {
+        if (f == 1 && wt == WT_LEN) {
+            if (!rd_len(&r, &mp, &ml)) return false;
             cm_pb_subordinate_msg_t msg;
             decode_subordinate_msg(mp, ml, &msg);
             cb(&msg, userdata);

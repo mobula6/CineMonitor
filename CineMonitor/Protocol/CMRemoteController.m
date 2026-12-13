@@ -60,6 +60,8 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
 @property (nonatomic, assign) BOOL dcOpen;
 @property (nonatomic, assign) BOOL helloCompleted;
 @property (nonatomic, assign) BOOL recCommandInFlight;
+@property (nonatomic, assign) BOOL recCommandIsStart;
+@property (nonatomic, assign) uint64_t recCommandSeq;
 @property (nonatomic, assign) uint64_t nextMsgId;
 @property (nonatomic, assign) uint64_t sessionGen;
 
@@ -433,6 +435,16 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
             }
             self.cameraState.supportedVideoCodecs = codecs;
 
+            // Remember last connected camera metadata (PIN stays strictly in Keychain).
+            if (self.targetHost.length > 0) {
+                NSString *camKey = [NSString stringWithFormat:@"manual-%@:%u",
+                                    self.targetHost.lowercaseString, (unsigned)self.targetPort];
+                [CMRemoteAuth saveLastConnectedCameraWithKey:camKey
+                                                        host:self.targetHost
+                                                        port:self.targetPort
+                                                  deviceName:self.cameraState.deviceName];
+            }
+
             [self startHeartbeatTimer];
             [self readAllPropertiesInternal];
             [self updateSessionState:CMSessionStateConnected detail:self.cameraState.deviceName];
@@ -454,7 +466,17 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
                 writtenPropNum = self.pendingWritePropIds.firstObject;
                 [self.pendingWritePropIds removeObjectAtIndex:0];
             }
-            if (m->has_property) {
+            if (m->status_code != 0 && m->status_code != 1) {
+                // Write rejected/failed on camera -> always roll back via ReadPropertyRequest and report reason.
+                cm_pb_property_id_t pid = writtenPropNum ? (cm_pb_property_id_t)writtenPropNum.intValue : CM_PB_PROP_UNSPECIFIED;
+                if (m->has_property) {
+                    [self.cameraState applyDecodedProperty:&m->property];
+                    [self notifyPropertyUpdate:m->property.id];
+                } else if (pid != CM_PB_PROP_UNSPECIFIED) {
+                    [self sendReadProperty:pid];
+                }
+                [self notifyWriteFailureForProperty:pid statusCode:m->status_code];
+            } else if (m->has_property) {
                 [self.cameraState applyDecodedProperty:&m->property];
                 [self notifyPropertyUpdate:m->property.id];
             } else if (writtenPropNum != nil) {
@@ -480,10 +502,16 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
         case CM_PB_SUB_START_RECORDING_RESPONSE:
         case CM_PB_SUB_STOP_RECORDING_RESPONSE:
-        case CM_PB_SUB_PAUSE_RECORDING_RESPONSE:
+        case CM_PB_SUB_PAUSE_RECORDING_RESPONSE: {
+            BOOL wasStart = (m->kind == CM_PB_SUB_START_RECORDING_RESPONSE);
             self.recCommandInFlight = NO;
+            if (m->status_code != 0 && m->status_code != 1) {
+                [self notifyRecordingFailureIsStart:wasStart statusCode:m->status_code];
+            }
+            // Always read back authoritative recording state from camera (never optimistic).
             [self sendReadProperty:CM_PB_PROP_RECORDING_STATE];
             break;
+        }
 
         case CM_PB_SUB_DISCONNECT_EVENT:
             [self teardownSessionClean:NO scheduleReconnect:self.wantConnected];
@@ -546,11 +574,27 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     return CM_PB_CODEC_H265_MAIN;
 }
 
+- (uint32_t)resolvedPreviewFPSForExplicitFPS:(uint32_t)fps {
+    if (fps > 0) return fps;
+    switch (self.previewProfile) {
+        case CMPreviewProfile1080p24: return 24;
+        case CMPreviewProfile1080p30: return 30;
+        case CMPreviewProfile1080p60: return 60;
+        case CMPreviewProfileAutoCap30:
+        default: {
+            uint32_t camFps = (self.cameraState.fpsDen > 0)
+                ? (self.cameraState.fpsNum / self.cameraState.fpsDen) : 30;
+            if (camFps == 0) camFps = 30;
+            return (camFps > 30) ? 30 : camFps;
+        }
+    }
+}
+
 - (void)startPreviewWithFPS:(uint32_t)fps audioChannels:(uint32_t)audioChannels {
     dispatch_async(self.stateQueue, ^{
         if (!self.dcOpen) return;
-        uint32_t num = fps ? fps : (self.cameraState.fpsNum ? self.cameraState.fpsNum : 30);
-        uint32_t den = fps ? 1 : (self.cameraState.fpsDen ? self.cameraState.fpsDen : 1);
+        uint32_t num = [self resolvedPreviewFPSForExplicitFPS:fps];
+        uint32_t den = 1;
         cm_pb_buf_t buf;
         cm_pb_buf_init(&buf);
         if (cm_pb_encode_start_preview(&buf, ++self.nextMsgId,
@@ -559,6 +603,34 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
             [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
         }
         cm_pb_buf_free(&buf);
+    });
+}
+
+- (void)applyPreviewProfile:(CMPreviewProfile)profile {
+    dispatch_async(self.stateQueue, ^{
+        self.previewProfile = profile;
+        if (!self.dcOpen) return;
+        BOOL wasPreviewing = (self.sessionState == CMSessionStatePreviewing);
+        uint64_t gen = self.sessionGen;
+        if (wasPreviewing) {
+            cm_pb_buf_t stopBuf;
+            cm_pb_buf_init(&stopBuf);
+            if (cm_pb_encode_stop_preview(&stopBuf, ++self.nextMsgId)) {
+                [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:stopBuf.data length:stopBuf.len]];
+            }
+            cm_pb_buf_free(&stopBuf);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), self.stateQueue, ^{
+                if (self.sessionGen != gen || !self.dcOpen) return;
+                uint32_t num = [self resolvedPreviewFPSForExplicitFPS:0];
+                cm_pb_buf_t startBuf;
+                cm_pb_buf_init(&startBuf);
+                if (cm_pb_encode_start_preview(&startBuf, ++self.nextMsgId,
+                                               [self preferredVideoCodecForIOS10], num, 1, 2)) {
+                    [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:startBuf.data length:startBuf.len]];
+                }
+                cm_pb_buf_free(&startBuf);
+            });
+        }
     });
 }
 
@@ -617,10 +689,22 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     });
 }
 
+- (void)armRecordingInFlightGuardIsStart:(BOOL)isStart {
+    self.recCommandInFlight = YES;
+    self.recCommandIsStart = isStart;
+    uint64_t seq = ++self.recCommandSeq;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), self.stateQueue, ^{
+        if (self.recCommandInFlight && self.recCommandSeq == seq) {
+            self.recCommandInFlight = NO;
+            [self sendReadProperty:CM_PB_PROP_RECORDING_STATE];
+        }
+    });
+}
+
 - (void)startRecordingWithDimScreen:(BOOL)dimScreen {
     dispatch_async(self.stateQueue, ^{
         if (!self.dcOpen || self.recCommandInFlight || self.cameraState.isRecording) return;
-        self.recCommandInFlight = YES;
+        [self armRecordingInFlightGuardIsStart:YES];
         cm_pb_buf_t buf;
         cm_pb_buf_init(&buf);
         if (cm_pb_encode_start_recording(&buf, ++self.nextMsgId, dimScreen)) {
@@ -635,7 +719,7 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 - (void)stopRecording {
     dispatch_async(self.stateQueue, ^{
         if (!self.dcOpen || self.recCommandInFlight) return;
-        self.recCommandInFlight = YES;
+        [self armRecordingInFlightGuardIsStart:NO];
         cm_pb_buf_t buf;
         cm_pb_buf_init(&buf);
         if (cm_pb_encode_stop_recording(&buf, ++self.nextMsgId)) {
@@ -650,7 +734,7 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 - (void)pauseRecording {
     dispatch_async(self.stateQueue, ^{
         if (!self.dcOpen || self.recCommandInFlight) return;
-        self.recCommandInFlight = YES;
+        [self armRecordingInFlightGuardIsStart:NO];
         cm_pb_buf_t buf;
         cm_pb_buf_init(&buf);
         if (cm_pb_encode_pause_recording(&buf, ++self.nextMsgId)) {
@@ -779,6 +863,36 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
         NSString *msgCopy = [message copy];
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate remoteController:self didReceiveErrorCode:code message:msgCopy];
+        });
+    }
+}
+
+- (void)notifyWriteFailureForProperty:(cm_pb_property_id_t)propId statusCode:(int32_t)statusCode {
+    NSString *reason = @"相机拒绝修改参数，已恢复真实值";
+    switch (statusCode) {
+        case 2: reason = @"参数值超出范围或当前镜头不支持，已恢复真实值"; break;
+        case 3: reason = @"当前模式下该参数为只读，无法修改"; break;
+        case 4: reason = @"参数修改存在告警，已回读相机状态"; break;
+        case 5: reason = @"该修改需要在相机端确认"; break;
+        default: break;
+    }
+    id<CMRemoteControllerDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(remoteController:didFailWriteProperty:statusCode:reason:)]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [delegate remoteController:self didFailWriteProperty:propId statusCode:statusCode reason:reason];
+        });
+    }
+}
+
+- (void)notifyRecordingFailureIsStart:(BOOL)isStart statusCode:(int32_t)statusCode {
+    NSString *reason = isStart ? @"开始录制失败" : @"停止录制失败";
+    if (isStart && statusCode == 3) {
+        reason = @"相机存储空间已满，无法开始录制";
+    }
+    id<CMRemoteControllerDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(remoteController:didFailRecordingCommand:statusCode:reason:)]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [delegate remoteController:self didFailRecordingCommand:isStart statusCode:statusCode reason:reason];
         });
     }
 }

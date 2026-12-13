@@ -22,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Feed 256x128 luma waveform density grid (row 0 = 0 IRE, row 127 = 100 IRE).
 - (void)updateWaveformGrid:(const uint32_t *)grid;
 
+- (void)reloadLocalizedStrings;
+
 @end
 
 NS_ASSUME_NONNULL_END

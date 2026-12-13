@@ -33,6 +33,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t videoWidth;
 @property (nonatomic, readonly) uint32_t videoHeight;
 
+/// Runtime-configurable FFmpeg HEVC threading (default 3 threads, Frame+Slice).
+@property (nonatomic, assign) int hevcThreadCount;
+@property (nonatomic, assign) CMHEVCThreadMode hevcThreadMode;
+
 /// Configure or reconfigure H.264 VideoToolbox session from raw SPS & PPS NAL units.
 - (BOOL)configureH264WithSPS:(const uint8_t *)sps
                    spsLength:(size_t)spsLength
@@ -54,6 +58,17 @@ NS_ASSUME_NONNULL_BEGIN
                       length:(size_t)length
                        ptsUs:(uint64_t)ptsUs
                   isKeyframe:(BOOL)isKeyframe;
+
+/// Mark decoder as requiring the next IRAP/IDR keyframe (e.g. after backpressure drop).
+- (void)markNeedsKeyframe;
+
+/// Snapshot decode counters and rolling latency stats (ms/frame).
+- (void)getDecodeStatsSent:(uint64_t * _Nullable)outSent
+                       out:(uint64_t * _Nullable)outEmitted
+                   corrupt:(uint64_t * _Nullable)outCorrupt
+                     avgMs:(double * _Nullable)outAvgMs
+                     p95Ms:(double * _Nullable)outP95Ms
+                     maxMs:(double * _Nullable)outMaxMs;
 
 /// Flush pending frames and reset decoder state.
 - (void)reset;

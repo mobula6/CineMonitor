@@ -19,8 +19,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, copy, nullable) CMAudioLevelsHandler levelsHandler;
 @property (nonatomic, assign) BOOL muted;
+/// Independent monitor playback gain (0.0 to 1.0, default 1.0). Applied in real-time AudioUnit callback.
+@property (nonatomic, assign) float monitorVolume;
 @property (nonatomic, readonly) BOOL isRunning;
 @property (nonatomic, readonly) int32_t currentBufferMs;
+@property (nonatomic, readonly) uint64_t audioFramesRx;
+@property (nonatomic, readonly) uint64_t audioUnderruns;
+@property (nonatomic, readonly) uint64_t audioOverruns;
 
 /// Initialize audio engine for given sample rate (default 48000) and channels (default 2).
 - (instancetype)initWithSampleRate:(double)sampleRate channels:(uint32_t)channels;

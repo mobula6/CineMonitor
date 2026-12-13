@@ -6,27 +6,28 @@
 #import "CMTopBarView.h"
 #import "CMTheme.h"
 #import "CMVectorIcons.h"
+#import "CMLocalization.h"
 
 @implementation CMCameraHUDTelemetry
 
 + (instancetype)defaultStandbyTelemetry {
     CMCameraHUDTelemetry *t = [[CMCameraHUDTelemetry alloc] init];
     t.connectionStatus = CMConnectionStatusDisconnected;
-    t.deviceName = @"NO CAMERA";
+    t.deviceName = CML(@"hud.no_camera");
     t.batteryPercent = -1;
     t.storageText = @"-- GB";
     t.networkRTTMs = 0;
     t.bitrateMbps = 0.0;
     t.receivedFPS = 0.0;
-    t.fpsText = @"24.00";
-    t.shutterText = @"180.0°";
-    t.lensText = @"24mm f/1.6";
+    t.fpsText = @"--";
+    t.shutterText = @"--";
+    t.lensText = @"--";
     t.timecodeText = @"00:00:00:00";
-    t.formatSubtitle = @"STBY · 1080p 24";
-    t.isoText = @"800";
-    t.wbText = @"5600K";
+    t.formatSubtitle = CML(@"hud.status.waiting_hint");
+    t.isoText = @"--";
+    t.wbText = @"--";
     t.tintText = @"0";
-    t.codecBadgeText = @"H.264";
+    t.codecBadgeText = @"HEVC";
     t.colorSpaceBadgeText = @"Rec.709";
     t.isRecording = NO;
     return t;
@@ -111,7 +112,9 @@
 @property (nonatomic, strong) UILabel *storageLabel;
 @property (nonatomic, strong) UILabel *networkLabel;
 @property (nonatomic, strong) UIButton *settingsButton;
+@property (nonatomic, strong) UIButton *connectButton;
 @property (nonatomic, strong) UIView *statusDivider;
+@property (nonatomic, strong) CMCameraHUDTelemetry *lastTelemetry;
 
 // Parameter strip (76pt)
 @property (nonatomic, strong) CMTopParamButton *fpsBtn;
@@ -187,13 +190,20 @@
     [self addSubview:_networkLabel];
 
     _settingsButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    UIImage *gear = [CMVectorIcons iconOfType:CMVectorIconSettings size:CGSizeMake(16, 16) color:[CMTheme textPrimaryColor]];
+    UIImage *gear = [CMVectorIcons iconOfType:CMVectorIconSettings size:CGSizeMake(14, 14) color:[CMTheme textPrimaryColor]];
     [_settingsButton setImage:gear forState:UIControlStateNormal];
-    [_settingsButton setTitle:@" CAM" forState:UIControlStateNormal];
     _settingsButton.titleLabel.font = [CMTheme toolLabelFont];
     [_settingsButton setTitleColor:[CMTheme textPrimaryColor] forState:UIControlStateNormal];
-    [_settingsButton addTarget:self action:@selector(handleConnectionTap) forControlEvents:UIControlEventTouchUpInside];
+    [_settingsButton addTarget:self action:@selector(handleSettingsTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_settingsButton];
+
+    _connectButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIImage *link = [CMVectorIcons iconOfType:CMVectorIconLink size:CGSizeMake(14, 14) color:[CMTheme assistCyanColor]];
+    [_connectButton setImage:link forState:UIControlStateNormal];
+    _connectButton.titleLabel.font = [CMTheme toolLabelFont];
+    [_connectButton setTitleColor:[CMTheme assistCyanColor] forState:UIControlStateNormal];
+    [_connectButton addTarget:self action:@selector(handleConnectionTap) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_connectButton];
 
     _statusDivider = [[UIView alloc] init];
     _statusDivider.backgroundColor = [CMTheme hairlineColor];
@@ -201,11 +211,12 @@
 }
 
 - (void)setupParamRow {
-    _fpsBtn     = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotFPS title:@"FPS"];
-    _shutterBtn = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotShutter title:@"SHUTTER"];
-    _lensBtn    = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotLens title:@"LENS / IRIS"];
-    _isoBtn     = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotISO title:@"ISO"];
-    _wbBtn      = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotWB title:@"WB"];
+    _fpsBtn     = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotFPS title:CML(@"hud.param.fps")];
+    _shutterBtn = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotShutter title:CML(@"hud.param.shutter")];
+    _lensBtn    = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotLens title:CML(@"hud.param.lens")];
+    _isoBtn     = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotISO title:CML(@"hud.param.iso")];
+    _wbBtn      = [[CMTopParamButton alloc] initWithSlot:CMTopParamSlotWB title:CML(@"hud.param.wb")];
+    [self reloadLocalizedStrings];
 
     NSArray<CMTopParamButton *> *btns = @[_fpsBtn, _shutterBtn, _lensBtn, _isoBtn, _wbBtn];
     for (CMTopParamButton *b in btns) {
@@ -295,8 +306,9 @@
     _storageIconView.frame = CGRectMake(336, (statusH - 12) * 0.5, 14, 12);
     _storageLabel.frame = CGRectMake(354, 0, 170, statusH);
 
-    _settingsButton.frame = CGRectMake(W - 84, 0, 72, statusH);
-    _networkLabel.frame = CGRectMake(W - 356, 0, 260, statusH);
+    _settingsButton.frame = CGRectMake(W - 72, 0, 62, statusH);
+    _connectButton.frame = CGRectMake(W - 140, 0, 62, statusH);
+    _networkLabel.frame = CGRectMake(W - 412, 0, 264, statusH);
     _statusDivider.frame = CGRectMake(0, statusH - kCMHairlineWidth, W, kCMHairlineWidth);
 
     // 2. Parameter Row (76pt) — proportional scaling around 1112pt baseline
@@ -354,8 +366,22 @@
     [_wbBtn setSlotSelected:(activeSlot == CMTopParamSlotWB)];
 }
 
+- (void)reloadLocalizedStrings {
+    [_settingsButton setTitle:[NSString stringWithFormat:@" %@", CML(@"hud.settings_button")] forState:UIControlStateNormal];
+    [_connectButton setTitle:[NSString stringWithFormat:@" %@", CML(@"hud.cam_button")] forState:UIControlStateNormal];
+    _fpsBtn.microLabel.attributedText = [CMTheme microLabelString:CML(@"hud.param.fps") color:[CMTheme textSecondaryColor]];
+    _shutterBtn.microLabel.attributedText = [CMTheme microLabelString:CML(@"hud.param.shutter") color:[CMTheme textSecondaryColor]];
+    _lensBtn.microLabel.attributedText = [CMTheme microLabelString:CML(@"hud.param.lens") color:[CMTheme textSecondaryColor]];
+    _isoBtn.microLabel.attributedText = [CMTheme microLabelString:CML(@"hud.param.iso") color:[CMTheme textSecondaryColor]];
+    _wbBtn.microLabel.attributedText = [CMTheme microLabelString:CML(@"hud.param.wb") color:[CMTheme textSecondaryColor]];
+    if (_lastTelemetry) {
+        [self updateWithTelemetry:_lastTelemetry];
+    }
+}
+
 - (void)updateWithTelemetry:(CMCameraHUDTelemetry *)t {
     if (!t) return;
+    _lastTelemetry = t;
 
     // Connection dot & device name
     switch (t.connectionStatus) {
@@ -370,7 +396,8 @@
             _statusDot.backgroundColor = [CMTheme textDisabledColor];
             break;
     }
-    [_deviceButton setTitle:(t.deviceName.length ? t.deviceName : @"NO CAMERA") forState:UIControlStateNormal];
+    NSString *devTitle = t.deviceName.length ? t.deviceName : CML(@"hud.no_camera");
+    [_deviceButton setTitle:devTitle forState:UIControlStateNormal];
 
     // Battery
     if (t.batteryPercent >= 0) {
@@ -407,29 +434,50 @@
     _isoBtn.valueLabel.text = t.isoText ?: @"--";
     _wbBtn.valueLabel.text = t.wbText ?: @"--";
     _wbBtn.subValueLabel.text = (t.tintText.length > 0 && ![t.tintText isEqualToString:@"0"])
-        ? [NSString stringWithFormat:@"TINT %@", t.tintText]
+        ? [NSString stringWithFormat:CML(@"hud.param.tint"), t.tintText]
         : @"";
 
-    // Timecode / Reconnecting capsule
+    // Timecode / Disconnected / Reconnecting capsule
     if (t.connectionStatus == CMConnectionStatusReconnecting) {
         _reconnectCapsule.hidden = NO;
-        _reconnectCapsule.text = [NSString stringWithFormat:@"SIGNAL LOST · RECONNECTING (%ld)",
+        _reconnectCapsule.text = [NSString stringWithFormat:CML(@"hud.status.reconnecting_banner"),
                                   (long)MAX(1, t.reconnectAttempt)];
         _timecodeLabel.hidden = YES;
         _formatSubLabel.hidden = YES;
         _recDotView.hidden = YES;
+    } else if (t.connectionStatus == CMConnectionStatusDisconnected) {
+        _reconnectCapsule.hidden = YES;
+        _timecodeLabel.hidden = NO;
+        _formatSubLabel.hidden = NO;
+        _timecodeLabel.text = CML(@"hud.status.waiting_camera");
+        _timecodeLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+        _timecodeLabel.textColor = [CMTheme textSecondaryColor];
+        _recDotView.hidden = YES;
+        _formatSubLabel.text = CML(@"hud.status.waiting_hint");
+        _formatSubLabel.textColor = [CMTheme textDisabledColor];
+    } else if (t.connectionStatus == CMConnectionStatusConnecting) {
+        _reconnectCapsule.hidden = YES;
+        _timecodeLabel.hidden = NO;
+        _formatSubLabel.hidden = NO;
+        _timecodeLabel.text = CML(@"hud.status.connecting");
+        _timecodeLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+        _timecodeLabel.textColor = [CMTheme warnOrangeColor];
+        _recDotView.hidden = YES;
+        _formatSubLabel.text = t.deviceName ?: @"";
+        _formatSubLabel.textColor = [CMTheme textSecondaryColor];
     } else {
         _reconnectCapsule.hidden = YES;
         _timecodeLabel.hidden = NO;
         _formatSubLabel.hidden = NO;
+        _timecodeLabel.font = [CMTheme timecodeFont];
         _timecodeLabel.text = t.timecodeText ?: @"00:00:00:00";
         _timecodeLabel.textColor = t.isRecording ? [CMTheme recordRedColor] : [CMTheme textPrimaryColor];
         _recDotView.hidden = !t.isRecording;
-        _formatSubLabel.text = t.formatSubtitle ?: @"STBY";
+        _formatSubLabel.text = t.formatSubtitle ?: CML(@"hud.status.stby");
         _formatSubLabel.textColor = t.isRecording ? [CMTheme recordRedColor] : [CMTheme textSecondaryColor];
     }
 
-    _codecTopLabel.text = t.codecBadgeText ?: @"H.264";
+    _codecTopLabel.text = t.codecBadgeText ?: @"HEVC";
     _codecBottomLabel.text = t.colorSpaceBadgeText ?: @"Rec.709";
 }
 
@@ -448,6 +496,14 @@
 - (void)handleConnectionTap {
     if ([self.delegate respondsToSelector:@selector(topBarViewDidTapConnectionOrSettings:)]) {
         [self.delegate topBarViewDidTapConnectionOrSettings:self];
+    }
+}
+
+- (void)handleSettingsTap {
+    if ([self.delegate respondsToSelector:@selector(topBarViewDidTapSettings:)]) {
+        [self.delegate topBarViewDidTapSettings:self];
+    } else {
+        [self handleConnectionTap];
     }
 }
 

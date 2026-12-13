@@ -6,6 +6,23 @@
 #import "CMVideoDecoder.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+
+static double cm_dec_now_ms_f(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    return ((double)mach_absolute_time() * (double)tb.numer / (double)tb.denom) / 1e6;
+}
+
+static int cm_cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
 
 #if __has_include(<libavcodec/avcodec.h>)
 #define CM_HAS_FFMPEG_HEVC 1
@@ -57,7 +74,15 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
     CMVideoFormatDescriptionRef _formatDesc;
     NSData *_lastSPS;
     NSData *_lastPPS;
-    BOOL _needsKeyframe;
+    _Atomic bool _needsKeyframe;
+
+    // Rolling 64-frame decode latency ring + exact bucketed counters
+    double   _latSamples[64];
+    int      _latCount;
+    int      _latHead;
+    _Atomic uint64_t _framesSent;
+    _Atomic uint64_t _framesOut;
+    _Atomic uint64_t _framesCorrupt;
 
 #if CM_HAS_FFMPEG_HEVC
     // FFmpeg HEVC ARM64 NEON state
@@ -79,7 +104,21 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
         _session = NULL;
         _formatDesc = NULL;
         _activeCodec = CMMediaVideoCodecUnknown;
-        _needsKeyframe = YES;
+        atomic_init(&_needsKeyframe, true);
+        atomic_init(&_framesSent, 0);
+        atomic_init(&_framesOut, 0);
+        atomic_init(&_framesCorrupt, 0);
+        _hevcThreadCount = 3;
+        _hevcThreadMode  = CMHEVCThreadModeFrameAndSlice;
+
+        NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
+        if (env[@"CM_HEVC_THREADS"].length > 0) {
+            int t = env[@"CM_HEVC_THREADS"].intValue;
+            if (t >= 1 && t <= 4) _hevcThreadCount = t;
+        }
+        NSString *modeStr = env[@"CM_HEVC_THREAD_MODE"].lowercaseString;
+        if ([modeStr isEqualToString:@"frame"])      _hevcThreadMode = CMHEVCThreadModeFrameOnly;
+        else if ([modeStr isEqualToString:@"slice"]) _hevcThreadMode = CMHEVCThreadModeSliceOnly;
 #if CM_HAS_FFMPEG_HEVC
         _hevcCtx = NULL;
         _hevcFrame = NULL;
@@ -302,9 +341,16 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
         return NO;
     }
 
-    // Tuned for iPad Pro 10.5 A10X Fusion (3 Hurricane cores) + minimum latency
-    _hevcCtx->thread_count    = 3;
-    _hevcCtx->thread_type     = FF_THREAD_SLICE | FF_THREAD_FRAME;
+    // Tuned for iPad Pro 10.5 A10X Fusion (3 Hurricane cores) + runtime A/B overrides
+    int threads = (_hevcThreadCount >= 1 && _hevcThreadCount <= 4) ? _hevcThreadCount : 3;
+    _hevcCtx->thread_count = threads;
+    if (_hevcThreadMode == CMHEVCThreadModeFrameOnly) {
+        _hevcCtx->thread_type = FF_THREAD_FRAME;
+    } else if (_hevcThreadMode == CMHEVCThreadModeSliceOnly) {
+        _hevcCtx->thread_type = FF_THREAD_SLICE;
+    } else {
+        _hevcCtx->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
+    }
     _hevcCtx->flags          |= AV_CODEC_FLAG_LOW_DELAY;
     _hevcCtx->flags2         |= AV_CODEC_FLAG2_FAST;
     _hevcCtx->err_recognition = AV_EF_CAREFUL;
@@ -340,7 +386,7 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
     if (!_hevcCtx && ![self configureHEVC]) {
         return NO;
     }
-    if (_needsKeyframe && !isKeyframe) {
+    if (atomic_load_explicit(&_needsKeyframe, memory_order_relaxed) && !isKeyframe) {
         return NO;
     }
 
@@ -351,6 +397,8 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
     memcpy(_hevcPkt->data, annexBData, length);
     _hevcPkt->pts = (int64_t)ptsUs;
 
+    double t0 = cm_dec_now_ms_f();
+    atomic_fetch_add_explicit(&_framesSent, 1, memory_order_relaxed);
     int ret = avcodec_send_packet(_hevcCtx, _hevcPkt);
     av_packet_unref(_hevcPkt);
     if (ret < 0) {
@@ -371,7 +419,8 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
                          (_hevcFrame->decode_error_flags != 0);
         if (isCorrupt) {
             av_frame_unref(_hevcFrame);
-            _needsKeyframe = YES;
+            atomic_fetch_add_explicit(&_framesCorrupt, 1, memory_order_relaxed);
+            atomic_store_explicit(&_needsKeyframe, true, memory_order_relaxed);
             if (self.corruptFrameHandler) {
                 self.corruptFrameHandler();
             }
@@ -382,6 +431,12 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
             _hevcFrame->format == AV_PIX_FMT_YUVJ420P) {
             self.videoWidth  = (uint32_t)_hevcFrame->width;
             self.videoHeight = (uint32_t)_hevcFrame->height;
+
+            double dtMs = cm_dec_now_ms_f() - t0;
+            _latSamples[_latHead] = dtMs;
+            _latHead = (_latHead + 1) & 63;
+            if (_latCount < 64) _latCount++;
+            atomic_fetch_add_explicit(&_framesOut, 1, memory_order_relaxed);
 
             CMYUV420PFrameHandler handler = self.yuv420pFrameHandler;
             if (handler && _hevcFrame->data[0] && _hevcFrame->data[1] && _hevcFrame->data[2]) {
@@ -398,7 +453,7 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
     }
 
     if (isKeyframe) {
-        _needsKeyframe = NO;
+        atomic_store_explicit(&_needsKeyframe, false, memory_order_relaxed);
     }
     return emitted;
 #else
@@ -410,8 +465,42 @@ static void CMVideoDecoderOutputCallback(void *decompressionOutputRefCon,
 #endif
 }
 
+- (void)markNeedsKeyframe {
+    atomic_store_explicit(&_needsKeyframe, true, memory_order_relaxed);
+}
+
+- (void)getDecodeStatsSent:(uint64_t * _Nullable)outSent
+                       out:(uint64_t * _Nullable)outEmitted
+                   corrupt:(uint64_t * _Nullable)outCorrupt
+                     avgMs:(double * _Nullable)outAvgMs
+                     p95Ms:(double * _Nullable)outP95Ms
+                     maxMs:(double * _Nullable)outMaxMs {
+    if (outSent)    *outSent    = atomic_load_explicit(&_framesSent, memory_order_relaxed);
+    if (outEmitted) *outEmitted = atomic_load_explicit(&_framesOut, memory_order_relaxed);
+    if (outCorrupt) *outCorrupt = atomic_load_explicit(&_framesCorrupt, memory_order_relaxed);
+
+    int n = _latCount;
+    if (n <= 0) {
+        if (outAvgMs) *outAvgMs = 0.0;
+        if (outP95Ms) *outP95Ms = 0.0;
+        if (outMaxMs) *outMaxMs = 0.0;
+        return;
+    }
+    double tmp[64];
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        tmp[i] = _latSamples[i];
+        sum += tmp[i];
+    }
+    qsort(tmp, (size_t)n, sizeof(double), cm_cmp_double);
+    int p95Idx = (int)((n - 1) * 0.95);
+    if (outAvgMs) *outAvgMs = sum / (double)n;
+    if (outP95Ms) *outP95Ms = tmp[p95Idx];
+    if (outMaxMs) *outMaxMs = tmp[n - 1];
+}
+
 - (void)reset {
-    _needsKeyframe = YES;
+    atomic_store_explicit(&_needsKeyframe, true, memory_order_relaxed);
     if (_session) {
         VTDecompressionSessionWaitForAsynchronousFrames(_session);
     }

@@ -72,11 +72,15 @@ static inline uint16_t CMFloatToHalf(float f) {
     CADisplayLink *_displayLink;
     uint32_t _frameCounter;
     CGSize _drawableSize;
+    double _lastRenderDurationMs;
+    double _averageRenderDurationMs;
 }
 
 @property (nonatomic, copy, readwrite, nullable) NSString *loadedLUTName;
 @property (nonatomic, readwrite) BOOL isReady;
 @property (nonatomic, readwrite, nullable) NSError *initializationError;
+@property (nonatomic, readwrite) double lastRenderDurationMs;
+@property (nonatomic, readwrite) double averageRenderDurationMs;
 
 @end
 
@@ -319,9 +323,14 @@ static inline uint16_t CMFloatToHalf(float f) {
                    height:(int)h {
     if (!self.isReady || !y || !u || !v || w <= 0 || h <= 0) return;
 
-    // Synchronous upload into persistent Metal texture slot on renderQueue so caller's
-    // FFmpeg AVFrame pointers remain valid during replaceRegion without extra CPU malloc/memcpy.
+    // Audit Note (iOS 10.3.3 A10X):
+    // MTLBuffer.newTextureWithDescriptor:offset:bytesPerRow: requires iOS 11+
+    // minimumLinearTextureAlignmentForPixelFormat: and FFmpeg AVFrame planes are not
+    // page-aligned for newBufferWithBytesNoCopy:. Using replaceRegion: into our persistent
+    // 2-slot MTLStorageModeShared texture pool performs exactly 1 plane copy (~3.1MB/frame
+    // @1080p, ~0.60-0.66ms total with Metal encode) with zero per-frame allocation.
     dispatch_sync(_renderQueue, ^{
+        CFTimeInterval t0 = CACurrentMediaTime();
         [self ensureYUV420PPoolForWidth:w height:h];
         int slot = self->_yuvWriteSlot;
         int cw = MAX(1, w >> 1);
@@ -345,6 +354,12 @@ static inline uint16_t CMFloatToHalf(float f) {
         self->_hasYUV420PFrame = YES;
         self->_activePixelFormat = 1; // YUV420P
         [self drawCurrentSourceOnRenderQueue];
+
+        double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
+        self->_lastRenderDurationMs = elapsedMs;
+        self->_averageRenderDurationMs = (self->_averageRenderDurationMs <= 0.001)
+            ? elapsedMs
+            : (self->_averageRenderDurationMs * 0.90 + elapsedMs * 0.10);
     });
 }
 
@@ -366,6 +381,27 @@ static inline uint16_t CMFloatToHalf(float f) {
             CVMetalTextureCacheFlush(self->_textureCache, 0);
         }
         [self drawCurrentSourceOnRenderQueue];
+    });
+}
+
+- (void)releaseTransientResources {
+    [self setInteractiveHighRefreshEnabled:NO];
+    dispatch_async(_renderQueue, ^{
+        if (self->_lastPixelBuffer) {
+            CVPixelBufferRelease(self->_lastPixelBuffer);
+            self->_lastPixelBuffer = NULL;
+        }
+        for (int i = 0; i < 2; i++) {
+            self->_yuvPoolY[i] = nil;
+            self->_yuvPoolU[i] = nil;
+            self->_yuvPoolV[i] = nil;
+        }
+        self->_yuvPoolWidth = 0;
+        self->_yuvPoolHeight = 0;
+        self->_hasYUV420PFrame = NO;
+        if (self->_textureCache) {
+            CVMetalTextureCacheFlush(self->_textureCache, 0);
+        }
     });
 }
 

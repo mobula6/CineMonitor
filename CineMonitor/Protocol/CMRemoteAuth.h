@@ -37,6 +37,16 @@ extern const int CMRemoteProtoMinor; // 0
 + (nullable NSString *)loadPINForCameraKey:(NSString *)cameraKey;
 + (BOOL)deletePINForCameraKey:(NSString *)cameraKey;
 
+#pragma mark - Last Connected Camera Memory (NSUserDefaults, No PIN Stored)
+
++ (void)saveLastConnectedCameraWithKey:(NSString *)cameraKey
+                                  host:(NSString *)host
+                                  port:(uint16_t)port
+                            deviceName:(nullable NSString *)deviceName;
+/// Returns dictionary with keys @"cameraKey", @"host", @"port", @"deviceName", or nil.
++ (nullable NSDictionary<NSString *, id> *)loadLastConnectedCamera;
++ (void)clearLastConnectedCamera;
+
 @end
 
 NS_ASSUME_NONNULL_END

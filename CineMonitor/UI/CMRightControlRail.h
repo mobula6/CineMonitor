@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)rightControlRail:(CMRightControlRail *)rail didToggleAutoFocus:(BOOL)autoFocus;
 - (void)rightControlRailDidTapCleanFeed:(CMRightControlRail *)rail;
 - (void)rightControlRail:(CMRightControlRail *)rail didChangeInteractiveGestureActive:(BOOL)active;
+@optional
+- (void)rightControlRailDidRequireHoldToStopHint:(CMRightControlRail *)rail;
 @end
 
 @interface CMRightControlRail : UIView
@@ -29,6 +31,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL autoFocusEnabled;
 @property (nonatomic, assign) float currentZoomFactor;      // e.g. 0.5, 1.0, 2.0
 @property (nonatomic, assign) float currentFocusNormalized; // 0.0 .. 1.0
+
+- (void)reloadLocalizedStrings;
 
 @end
 

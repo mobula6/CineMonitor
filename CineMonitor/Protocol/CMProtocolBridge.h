@@ -33,6 +33,17 @@ typedef NS_ENUM(NSInteger, CMRemoteVideoCodec) {
     CMRemoteVideoCodecH265Main422_10 = 4
 };
 
+/// Real protocol-backed preview frame rate profile (StartPreviewRequest.frame_rate).
+/// Note: Blackmagic Camera Remote Protocol v5.0 does NOT support changing preview resolution
+/// (always 1080p on iPhone 13); only preview frame rate is independently controllable without
+/// altering local recording FPS.
+typedef NS_ENUM(NSInteger, CMPreviewProfile) {
+    CMPreviewProfileAutoCap30 = 0, // Follow camera FPS up to 30fps (recommended for A10X)
+    CMPreviewProfile1080p24   = 1, // Fixed 24fps preview (lowest CPU/thermal load)
+    CMPreviewProfile1080p30   = 2, // Fixed 30fps preview
+    CMPreviewProfile1080p60   = 3  // Fixed 60fps preview (high A10X soft-decode load)
+};
+
 /// Delegate callbacks from the WebRTC transport back into CMRemoteController.
 @protocol CMWebRTCTransportDelegate <NSObject>
 

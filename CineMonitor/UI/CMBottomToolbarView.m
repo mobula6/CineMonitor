@@ -6,6 +6,7 @@
 #import "CMBottomToolbarView.h"
 #import "CMTheme.h"
 #import "CMVectorIcons.h"
+#import "CMLocalization.h"
 
 #pragma mark - Dual-Channel Peak-Hold Audio Meter
 
@@ -212,21 +213,21 @@ static inline CGFloat CMDBToNormalized(float db) {
     [self addSubview:_topDivider];
 
     NSArray *defs = @[
-        @[@(CMMonitorToolPeaking),    @(CMVectorIconPeaking),    @"PEAK"],
-        @[@(CMMonitorToolZebra),      @(CMVectorIconZebra),      @"ZEBRA"],
-        @[@(CMMonitorToolFalseColor), @(CMVectorIconFalseColor), @"FALSE"],
-        @[@(CMMonitorToolHistogram),  @(CMVectorIconHistogram),  @"HIST"],
-        @[@(CMMonitorToolWaveform),   @(CMVectorIconWaveform),   @"WAVE"],
-        @[@(CMMonitorToolFrameGuide), @(CMVectorIconFrameGuide), @"FRAME"],
-        @[@(CMMonitorToolLUT),        @(CMVectorIconLUT),        @"LUT"],
-        @[@(CMMonitorToolTransform),  @(CMVectorIconTransform),  @"XFORM"]
+        @[@(CMMonitorToolPeaking),    @(CMVectorIconPeaking),    @"tool.peak"],
+        @[@(CMMonitorToolZebra),      @(CMVectorIconZebra),      @"tool.zebra"],
+        @[@(CMMonitorToolFalseColor), @(CMVectorIconFalseColor), @"tool.false_color"],
+        @[@(CMMonitorToolHistogram),  @(CMVectorIconHistogram),  @"tool.histogram"],
+        @[@(CMMonitorToolWaveform),   @(CMVectorIconWaveform),   @"tool.waveform"],
+        @[@(CMMonitorToolFrameGuide), @(CMVectorIconFrameGuide), @"tool.frame"],
+        @[@(CMMonitorToolLUT),        @(CMVectorIconLUT),        @"tool.lut"],
+        @[@(CMMonitorToolTransform),  @(CMVectorIconTransform),  @"tool.transform"]
     ];
 
     NSMutableArray<CMToolButton *> *btns = [NSMutableArray arrayWithCapacity:defs.count];
     for (NSArray *d in defs) {
         CMToolButton *b = [[CMToolButton alloc] initWithToolType:[d[0] integerValue]
                                                         iconType:[d[1] integerValue]
-                                                           title:d[2]];
+                                                           title:CML(d[2])];
         [b addTarget:self action:@selector(handleToolTap:) forControlEvents:UIControlEventTouchUpInside];
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleToolLongPress:)];
         lp.minimumPressDuration = 0.35;
@@ -240,10 +241,10 @@ static inline CGFloat CMDBToNormalized(float db) {
     [_audioMeter addTarget:self action:@selector(handleAudioTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_audioMeter];
 
-    _cleanButton = [self makeActionButtonWithIcon:CMVectorIconCleanFeed title:@"CLEAN" action:@selector(handleCleanTap)];
+    _cleanButton = [self makeActionButtonWithIcon:CMVectorIconCleanFeed title:CML(@"tool.clean") action:@selector(handleCleanTap)];
     [self addSubview:_cleanButton];
 
-    _railButton = [self makeActionButtonWithIcon:CMVectorIconControlRail title:@"RAIL" action:@selector(handleRailTap)];
+    _railButton = [self makeActionButtonWithIcon:CMVectorIconControlRail title:CML(@"tool.rail") action:@selector(handleRailTap)];
     [self addSubview:_railButton];
 
     // Large tactile bottom-right REC button (visible in Standard Zero-Occlusion mode)
@@ -253,6 +254,9 @@ static inline CGFloat CMDBToNormalized(float db) {
     _recordButton.layer.borderWidth = 2.5;
     _recordButton.layer.borderColor = [CMTheme textPrimaryColor].CGColor;
     [_recordButton addTarget:self action:@selector(handleRecordTap) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *recHold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleRecordLongPress:)];
+    recHold.minimumPressDuration = 0.35;
+    [_recordButton addGestureRecognizer:recHold];
     [self addSubview:_recordButton];
 
     _recordInnerCore = [[UIView alloc] init];
@@ -342,6 +346,18 @@ static inline CGFloat CMDBToNormalized(float db) {
 }
 
 #pragma mark - State Sync
+
+- (void)reloadLocalizedStrings {
+    NSArray<NSString *> *keys = @[
+        @"tool.peak", @"tool.zebra", @"tool.false_color", @"tool.histogram",
+        @"tool.waveform", @"tool.frame", @"tool.lut", @"tool.transform"
+    ];
+    for (NSUInteger i = 0; i < _toolButtons.count && i < keys.count; i++) {
+        _toolButtons[i].titleLabel.text = CML(keys[i]);
+    }
+    [_cleanButton setTitle:CML(@"tool.clean") forState:UIControlStateNormal];
+    [_railButton setTitle:CML(@"tool.rail") forState:UIControlStateNormal];
+}
 
 - (void)syncWithRenderConfig:(CMRenderConfig)config {
     _toolButtons[CMMonitorToolPeaking].toolActive    = config.peakingEnabled;
@@ -434,8 +450,22 @@ static inline CGFloat CMDBToNormalized(float db) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [CMTheme animatePressFeedbackOnView:self->_recordButton pressed:NO];
     });
+    if (_isRecording && _recordSafetyLockEnabled) {
+        if ([self.delegate respondsToSelector:@selector(bottomToolbarDidRequireHoldToStopHint:)]) {
+            [self.delegate bottomToolbarDidRequireHoldToStopHint:self];
+        }
+        return;
+    }
     if ([self.delegate respondsToSelector:@selector(bottomToolbarDidTapRecord:)]) {
         [self.delegate bottomToolbarDidTapRecord:self];
+    }
+}
+
+- (void)handleRecordLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan && _isRecording && _recordSafetyLockEnabled) {
+        if ([self.delegate respondsToSelector:@selector(bottomToolbarDidTapRecord:)]) {
+            [self.delegate bottomToolbarDidTapRecord:self];
+        }
     }
 }
 

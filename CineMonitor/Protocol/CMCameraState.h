@@ -86,6 +86,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL activeCameraAuto;
 @property (nonatomic, copy) NSArray<CMLensInfo *> *availableLenses;
 @property (nonatomic, assign) float aperture;
+/// Real camera optical/digital zoom factor (distinct from local monitor magnification).
 @property (nonatomic, assign) float zoomFactor;
 @property (nonatomic, assign) BOOL focusAuto;
 @property (nonatomic, assign) BOOL focusLocked;
@@ -104,13 +105,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *audioSourceName;
 @property (nonatomic, assign) uint32_t audioChannels;
 
-// Misc
+// Misc & Camera-Side LUT State (for double-LUT warning)
 @property (nonatomic, assign) int32_t orientation;
 @property (nonatomic, assign) BOOL isVerticalVideo;
 @property (nonatomic, assign) BOOL lightEnabled;
 @property (nonatomic, assign) uint32_t lightValue;
 @property (nonatomic, copy, nullable) NSString *selectedLUT;
 @property (nonatomic, assign) BOOL isDisplayLUT;
+@property (nonatomic, assign) BOOL isRecordLUT;
+/// YES when the camera itself is actively applying a display or record LUT.
+@property (nonatomic, assign, readonly) BOOL cameraLutEnabled;
+/// Active camera-side LUT name if cameraLutEnabled is YES.
+@property (nonatomic, copy, readonly, nullable) NSString *cameraLutName;
 
 /// Apply a decoded Protobuf property update.
 - (void)applyDecodedProperty:(const cm_pb_property_t *)prop;

@@ -46,9 +46,28 @@ NS_ASSUME_NONNULL_BEGIN
 /// Dismiss PIN modal on success.
 - (void)dismissPINPrompt;
 
-/// Keychain helpers for saving/loading pairing PINs at runtime (never hardcoded).
+/// Display a non-blocking error banner with one-tap Retry & Re-pair actions.
+- (void)showConnectionError:(NSString *)reason
+                    forHost:(nullable NSString *)host
+                       port:(uint16_t)port
+                 deviceName:(nullable NSString *)name;
+
+/// Clear any displayed error banner.
+- (void)clearConnectionError;
+
+/// Refresh localized labels when language changes.
+- (void)reloadLocalizedStrings;
+
+/// Keychain helpers for saving/loading/clearing pairing PINs at runtime (never hardcoded).
 + (void)savePIN:(NSString *)pin forHost:(NSString *)host;
 + (nullable NSString *)savedPINForHost:(NSString *)host;
++ (void)deletePINForHost:(NSString *)host;
+
+/// Persist and query last connected camera for launch auto-connect.
++ (void)saveLastConnectedCameraHost:(NSString *)host port:(uint16_t)port deviceName:(nullable NSString *)name;
++ (nullable NSString *)lastConnectedCameraHost;
++ (uint16_t)lastConnectedCameraPort;
++ (nullable NSString *)lastConnectedCameraName;
 
 @end
 

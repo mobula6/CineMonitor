@@ -2,9 +2,10 @@
 //  CMRightControlRail.h
 //  CineMonitor
 //
-//  88pt Collapsible Right High-Frequency Control Rail (v0.4.0):
+//  88pt Collapsible Right High-Frequency Control Rail (v0.4.1):
 //  Clean Feed, Tactile REC button, Dedicated Front/Rear Camera toggle,
-//  Continuous Stepless Vertical Zoom Slider + Dynamic Optical Stops,
+//  Native 120Hz Vertical CMZoomRulerView + Live Readout + Lens Badge +
+//  Dynamic Physical Optical Stops wired to unified CMZoomController,
 //  and Physical Manual Focus Wheel.
 //
 
@@ -18,8 +19,11 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol CMRightControlRailDelegate <NSObject>
 - (void)rightControlRailDidTriggerRecord:(CMRightControlRail *)rail;
 - (void)rightControlRailDidToggleFrontRearCamera:(CMRightControlRail *)rail;
-- (void)rightControlRail:(CMRightControlRail *)rail didSelectZoomPreset:(float)zoomFactor;
-- (void)rightControlRail:(CMRightControlRail *)rail didChangeFocusNormalized:(float)focusValue; // 0.0 (near) .. 1.0 (inf)
+- (void)rightControlRailDidBeginZoomInteraction:(CMRightControlRail *)rail;
+- (void)rightControlRail:(CMRightControlRail *)rail didUpdateTargetGlobalZoom:(float)globalZoom;
+- (void)rightControlRail:(CMRightControlRail *)rail didEndZoomInteractionWithFinalZoom:(float)globalZoom;
+- (void)rightControlRail:(CMRightControlRail *)rail didJumpToGlobalZoom:(float)globalZoom;
+- (void)rightControlRail:(CMRightControlRail *)rail didChangeFocusNormalized:(float)focusValue;
 - (void)rightControlRail:(CMRightControlRail *)rail didToggleAutoFocus:(BOOL)autoFocus;
 - (void)rightControlRailDidTapCleanFeed:(CMRightControlRail *)rail;
 - (void)rightControlRail:(CMRightControlRail *)rail didChangeInteractiveGestureActive:(BOOL)active;
@@ -31,13 +35,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, weak, nullable) id<CMRightControlRailDelegate> delegate;
 @property (nonatomic, assign) BOOL isRecording;
-@property (nonatomic, assign) BOOL recordSafetyLockEnabled; // Require 0.35s hold to stop when YES
+@property (nonatomic, assign) BOOL recordSafetyLockEnabled;
 @property (nonatomic, assign) BOOL autoFocusEnabled;
-@property (nonatomic, assign) float currentZoomFactor;      // Real camera zoom factor
-@property (nonatomic, assign) float currentFocusNormalized; // 0.0 .. 1.0
+@property (nonatomic, assign) float currentZoomFactor;
+@property (nonatomic, assign) float currentFocusNormalized;
+@property (nonatomic, assign, readonly) BOOL isZoomInteracting;
 
 /// Sync front/rear state, dynamic optical stops, real min/max zoom bounds, and focus from CMCameraState.
 - (void)syncWithCameraState:(CMCameraState *)state;
+
+/// Update local zoom readout immediately when top zoom ruler is being dragged.
+- (void)mirrorLiveZoomFromPeer:(float)zoomFactor;
 
 - (void)reloadLocalizedStrings;
 

@@ -1,6 +1,7 @@
 #import "CMSessionCoordinator.h"
 #import "../Protocol/CMBonjourDiscovery.h"
 #import "../Protocol/CMRemoteController.h"
+#import "../Protocol/CMZoomController.h"
 #import "../Media/CMWebRTCEngine.h"
 #import "../UI/CMDiagnosticLogger.h"
 #import <mach/mach.h>
@@ -9,6 +10,7 @@
 
 @interface CMSessionCoordinator () <CMBonjourDiscoveryDelegate,
                                     CMRemoteControllerDelegate,
+                                    CMZoomControllerDelegate,
                                     CMMonitorControlDelegate>
 
 @property (nonatomic, strong) CMMonitorViewController *monitorViewController;
@@ -32,6 +34,7 @@
 @property (nonatomic, assign) int lastVideoWidth;
 @property (nonatomic, assign) int lastVideoHeight;
 @property (nonatomic, assign) FILE *perfLogFile;
+@property (nonatomic, assign) NSInteger writeFailCount;
 
 @end
 
@@ -74,6 +77,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
 
     _remoteController = [[CMRemoteController alloc] initWithControllerName:@"CineMonitor-iPad"];
     _remoteController.delegate = self;
+    _remoteController.zoomController.delegate = self;
     _remoteController.webrtcTransport = _webrtcEngine;
     _webrtcEngine.transportDelegate = _remoteController;
 
@@ -90,11 +94,11 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _perfLogFile = fopen(logPath.UTF8String, "w");
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.0 session coordinator initialized\n");
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.1 session coordinator initialized\n");
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.4.0 initialized"];
+                                        message:@"CineMonitor v0.4.1 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
@@ -425,6 +429,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     didFailWriteProperty:(cm_pb_property_id_t)propertyId
               statusCode:(int32_t)statusCode
                   reason:(NSString *)reason {
+    self.writeFailCount++;
     NSString *msg = [NSString stringWithFormat:@"[WRITE_FAIL] prop=%d code=%d reason=%@",
                      (int)propertyId, statusCode, reason ?: @""];
     [self logLine:msg];
@@ -433,6 +438,13 @@ static NSString *CMSessionStateName(CMSessionState state) {
         [self.monitorViewController notifyParameterWriteFailedWithReason:reason
                                                              revertState:controller.cameraState];
     });
+}
+
+#pragma mark - CMZoomControllerDelegate
+
+- (void)zoomControllerDidUpdateState:(CMZoomController *)controller {
+    [self.monitorViewController setLensLocked:controller.isLensLocked];
+    [self refreshHUD];
 }
 
 - (void)remoteController:(CMRemoteController *)controller
@@ -531,12 +543,38 @@ static NSString *CMSessionStateName(CMSessionState state) {
     }
 }
 
+- (void)monitorViewControllerDidBeginZoomInteraction:(CMMonitorViewController *)vc {
+    [self.remoteController beginZoomInteraction];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didUpdateTargetGlobalZoom:(float)globalZoom {
+    [self.remoteController updateTargetGlobalZoom:globalZoom];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didEndZoomInteractionWithFinalZoom:(float)globalZoom {
+    [self.remoteController endZoomInteractionWithFinalGlobalZoom:globalZoom];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didJumpToGlobalZoom:(float)globalZoom {
+    [self.remoteController jumpToGlobalZoom:globalZoom];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectPhysicalLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens {
+    [self.remoteController selectPhysicalLensCameraId:cameraId lockLens:lockLens];
+    [self.monitorViewController setLensLocked:self.remoteController.zoomController.isLensLocked];
+}
+
+- (void)monitorViewControllerDidEnableAutoLensSwitching:(CMMonitorViewController *)vc {
+    [self.remoteController enableAutoLensSwitching];
+    [self.monitorViewController setLensLocked:NO];
+}
+
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectZoomFactor:(float)zoomFactor {
-    [self.remoteController setZoomFactor:zoomFactor];
+    [self.remoteController jumpToGlobalZoom:zoomFactor];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectLensCameraId:(NSString *)cameraId {
-    [self.remoteController selectCameraId:cameraId];
+    [self.remoteController selectPhysicalLensCameraId:cameraId lockLens:NO];
 }
 
 - (void)monitorViewControllerDidToggleFrontRearCamera:(CMMonitorViewController *)vc {
@@ -565,34 +603,102 @@ static NSString *CMSessionStateName(CMSessionState state) {
                     st.activeCameraId ?: @"", st.isFrontCameraActive ? 1 : 0,
                     st.zoomFactor, st.currentZoomMin, st.currentZoomMax]];
 
-        // Step 1: Continuous zoom 0.5x -> 0.8x -> 1.0x -> 1.5x -> 2.0x (verify 1.0x NEVER switches to front)
-        NSArray<NSNumber *> *zoomSteps = @[@0.5, @0.8, @1.0, @1.5, @2.0, @1.0];
-        for (NSUInteger i = 0; i < zoomSteps.count; i++) {
-            float targetZ = zoomSteps[i].floatValue;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 2 + 1) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [s.remoteController setZoomFactor:targetZ];
+        // Helper to log current cameraId + zoom + writeFailCount
+        void (^logZoomStep)(NSString *tag, float target) = ^(NSString *tag, float target) {
+            CMCameraState *cur = s.remoteController.cameraState;
+            CMZoomController *zc = s.remoteController.zoomController;
+            [s logLine:[NSString stringWithFormat:@"[%@] target=%.2fx -> actual=%.2fx active=%@ front=%d locked=%d eq=%umm writeFails=%ld",
+                        tag, target, cur.zoomFactor, cur.activeCameraId ?: @"",
+                        cur.isFrontCameraActive ? 1 : 0, zc.isLensLocked ? 1 : 0,
+                        zc.equivalentFocalLengthMm, (long)s.writeFailCount]];
+        };
+
+        // Case 1: Up-switch 0.5 -> 0.8 -> 1.0 -> 1.5 -> 2.0 (Lens13mm -> Lens24mm)
+        NSArray<NSNumber *> *upSteps = @[@0.5, @0.8, @1.0, @1.5, @2.0];
+        double t = 1.0;
+        for (NSNumber *n in upSteps) {
+            float z = n.floatValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [s.remoteController jumpToGlobalZoom:z];
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 2 + 2) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                CMCameraState *cur = s.remoteController.cameraState;
-                [s logLine:[NSString stringWithFormat:@"[ZOOM_TEST] target=%.2fx -> actual=%.2fx active=%@ front=%d",
-                            targetZ, cur.zoomFactor, cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                logZoomStep(@"UP_SWITCH", z);
             });
+            t += 1.6;
         }
 
-        // Step 2: Front <-> Rear toggle test
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Case 2: Down-switch 2.0 -> 1.0 -> 0.8 -> 0.55 -> 0.5 (Lens24mm -> Lens13mm, 0 out-of-range errors!)
+        NSArray<NSNumber *> *downSteps = @[@1.0, @0.8, @0.55, @0.5];
+        for (NSNumber *n in downSteps) {
+            float z = n.floatValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [s.remoteController jumpToGlobalZoom:z];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                logZoomStep(@"DOWN_SWITCH", z);
+            });
+            t += 1.6;
+        }
+
+        // Case 3: Critical 0.55x -> 1.0x re-up-switch (MUST switch back to Lens24mm!)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController jumpToGlobalZoom:0.55f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.4) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"REUP_PRE", 0.55f);
+            [s.remoteController jumpToGlobalZoom:1.0f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 2.8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"REUP_POST", 1.0f);
+        });
+        t += 3.2;
+
+        // Case 4: Rapid bidirectional drag burst (begin -> 8 updates @ 45ms -> end at 1.25x)
+        NSArray<NSNumber *> *burst = @[@0.55, @0.72, @0.91, @1.12, @1.45, @0.85, @0.60, @1.25];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController beginZoomInteraction];
+            for (NSUInteger i = 0; i < burst.count; i++) {
+                float bz = burst[i].floatValue;
+                BOOL isLast = (i + 1 == burst.count);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 45) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (isLast) {
+                        [s.remoteController endZoomInteractionWithFinalGlobalZoom:bz];
+                    } else {
+                        [s.remoteController updateTargetGlobalZoom:bz];
+                    }
+                });
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"RAPID_DRAG", 1.25f);
+        });
+        t += 2.2;
+
+        // Case 5: Quick buttons (0.5x & 1x) + Front <-> Rear toggle
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s.remoteController jumpToGlobalZoom:0.5f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.4) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"QUICK_0.5X", 0.5f);
+            [s.remoteController jumpToGlobalZoom:1.0f];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 2.8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"QUICK_1.0X", 1.0f);
             [s.remoteController toggleFrontRearCamera];
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            CMCameraState *cur = s.remoteController.cameraState;
-            [s logLine:[NSString stringWithFormat:@"[FRONT_TEST] after toggle1 -> active=%@ front=%d zoom=%.2fx",
-                        cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0, cur.zoomFactor]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 4.4) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"FRONT_ON", 1.0f);
             [s.remoteController toggleFrontRearCamera];
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            CMCameraState *cur = s.remoteController.cameraState;
-            [s logLine:[NSString stringWithFormat:@"[FRONT_TEST] after toggle2 -> active=%@ front=%d zoom=%.2fx",
-                        cur.activeCameraId ?: @"", cur.isFrontCameraActive ? 1 : 0, cur.zoomFactor]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 6.0) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            logZoomStep(@"FRONT_OFF", 1.0f);
+            [s logLine:[NSString stringWithFormat:@"[VERIFY_DONE] totalWriteFails=%ld", (long)s.writeFailCount]];
+            if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_OPEN_TOP_ZOOM"] isEqualToString:@"1"]) {
+                if ([s.monitorViewController respondsToSelector:@selector(topBarView:didSelectParamSlot:)]) {
+                    [(id<CMTopBarViewDelegate>)s.monitorViewController topBarView:(CMTopBarView *)[NSNull null]
+                                                               didSelectParamSlot:CMTopParamSlotLens];
+                }
+            }
         });
     });
 }

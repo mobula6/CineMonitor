@@ -38,9 +38,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)monitorViewController:(CMMonitorViewController *)vc
           didToggleAutoForParam:(CMTopParamSlot)slot
                        isAuto:(BOOL)isAuto;
+// Unified v0.4.1 Bidirectional Cross-Lens & Continuous Zoom State Machine Hooks
+- (void)monitorViewControllerDidBeginZoomInteraction:(CMMonitorViewController *)vc;
+- (void)monitorViewController:(CMMonitorViewController *)vc didUpdateTargetGlobalZoom:(float)globalZoom;
+- (void)monitorViewController:(CMMonitorViewController *)vc didEndZoomInteractionWithFinalZoom:(float)globalZoom;
+- (void)monitorViewController:(CMMonitorViewController *)vc didJumpToGlobalZoom:(float)globalZoom;
+- (void)monitorViewController:(CMMonitorViewController *)vc didSelectPhysicalLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens;
+- (void)monitorViewControllerDidEnableAutoLensSwitching:(CMMonitorViewController *)vc;
+- (void)monitorViewControllerDidToggleFrontRearCamera:(CMMonitorViewController *)vc;
+
+// Backwards-compatible legacy aliases
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectZoomFactor:(float)zoomFactor;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectLensCameraId:(NSString *)cameraId;
-- (void)monitorViewControllerDidToggleFrontRearCamera:(CMMonitorViewController *)vc;
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAutoFocus:(BOOL)autoFocus;
 - (void)monitorViewController:(CMMonitorViewController *)vc didTapFocusAtNormalizedPoint:(CGPoint)normalizedPoint;
@@ -82,6 +91,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Update top HUD telemetry (FPS, Shutter, ISO, WB, Timecode, Battery, Storage, Network, Reconnect).
 - (void)updateTelemetry:(CMCameraHUDTelemetry *)telemetry;
+
+/// Update lens-locked state from CMZoomController (distinguishes Auto Switch vs Locked single lens).
+- (void)setLensLocked:(BOOL)locked;
 
 /// Update bottom dual-channel audio meter (dBFS: -60.0 .. 0.0).
 - (void)updateAudioLevelLeftDB:(float)leftDB

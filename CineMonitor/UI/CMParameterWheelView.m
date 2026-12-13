@@ -4,6 +4,7 @@
 //
 
 #import "CMParameterWheelView.h"
+#import "CMZoomRulerView.h"
 #import "CMTheme.h"
 #import "CMLocalization.h"
 
@@ -45,14 +46,24 @@
 
 @interface CMParameterWheelView () <UIScrollViewDelegate>
 @property (nonatomic, assign, readwrite) CMTopParamSlot activeSlot;
+
+// Left summary (for non-lens params)
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *autoButton;
 @property (nonatomic, strong) UILabel *liveValueLabel;
+
+// Center presets & standard ruler (FPS/Shutter/ISO/WB)
 @property (nonatomic, strong) UIView *presetsContainer;
 @property (nonatomic, strong) NSArray<UIButton *> *presetButtons;
 @property (nonatomic, strong) UIScrollView *rulerScrollView;
 @property (nonatomic, strong) CMHorizontalTickTrackView *tickTrack;
 @property (nonatomic, strong) UIView *centerNeedle;
+
+// Dedicated Lens/Zoom 120Hz ruler + directly-above-needle center readout
+@property (nonatomic, strong) UILabel *zoomCenterReadoutLabel;
+@property (nonatomic, strong) UILabel *zoomCenterLensBadge;
+@property (nonatomic, strong) CMZoomRulerView *zoomRulerView;
+
 @property (nonatomic, strong) UIButton *doneButton;
 @property (nonatomic, strong) UIView *bottomDivider;
 
@@ -61,6 +72,9 @@
 @property (nonatomic, copy) NSArray<CMCameraLens *> *dynamicLenses;
 @property (nonatomic, copy, nullable) NSString *activeLensCameraId;
 @property (nonatomic, assign) BOOL lensPickerMode;
+@property (nonatomic, assign) BOOL isLensLocked;
+@property (nonatomic, assign) BOOL hasAutoChip;
+
 @property (nonatomic, assign) double minValue;
 @property (nonatomic, assign) double maxValue;
 @property (nonatomic, assign) double stepValue;
@@ -101,6 +115,7 @@ static const CGFloat kCMTickSpacing = 12.0;
     _presetsContainer = [[UIView alloc] init];
     [self addSubview:_presetsContainer];
 
+    // Standard linear ruler (FPS/Shutter/ISO/WB)
     _rulerScrollView = [[UIScrollView alloc] init];
     _rulerScrollView.showsHorizontalScrollIndicator = NO;
     _rulerScrollView.showsVerticalScrollIndicator = NO;
@@ -121,6 +136,50 @@ static const CGFloat kCMTickSpacing = 12.0;
     _centerNeedle.userInteractionEnabled = NO;
     [self addSubview:_centerNeedle];
 
+    // Dedicated 120Hz Zoom Ruler + Center-Above-Needle Readout
+    _zoomCenterReadoutLabel = [[UILabel alloc] init];
+    _zoomCenterReadoutLabel.font = [UIFont monospacedDigitSystemFontOfSize:22.0 weight:UIFontWeightBold];
+    _zoomCenterReadoutLabel.textColor = [CMTheme paramAmberColor];
+    _zoomCenterReadoutLabel.textAlignment = NSTextAlignmentRight;
+    _zoomCenterReadoutLabel.hidden = YES;
+    [self addSubview:_zoomCenterReadoutLabel];
+
+    _zoomCenterLensBadge = [[UILabel alloc] init];
+    _zoomCenterLensBadge.font = [CMTheme telemetryFont];
+    _zoomCenterLensBadge.textColor = [CMTheme textPrimaryColor];
+    _zoomCenterLensBadge.textAlignment = NSTextAlignmentLeft;
+    _zoomCenterLensBadge.hidden = YES;
+    [self addSubview:_zoomCenterLensBadge];
+
+    _zoomRulerView = [[CMZoomRulerView alloc] initWithOrientation:CMZoomRulerOrientationHorizontal];
+    _zoomRulerView.hidden = YES;
+    __weak typeof(self) weakSelf = self;
+    _zoomRulerView.onBeginInteraction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && [s.delegate respondsToSelector:@selector(parameterWheelDidBeginZoomInteraction:)]) {
+            [s.delegate parameterWheelDidBeginZoomInteraction:s];
+        }
+    };
+    _zoomRulerView.onZoomChanged = ^(float targetZoom) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_currentValue = targetZoom;
+        s->_zoomCenterReadoutLabel.text = [NSString stringWithFormat:@"%.2fx", targetZoom];
+        if ([s.delegate respondsToSelector:@selector(parameterWheel:didUpdateTargetGlobalZoom:)]) {
+            [s.delegate parameterWheel:s didUpdateTargetGlobalZoom:targetZoom];
+        }
+    };
+    _zoomRulerView.onEndInteraction = ^(float finalZoom) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_currentValue = finalZoom;
+        s->_zoomCenterReadoutLabel.text = [NSString stringWithFormat:@"%.2fx", finalZoom];
+        if ([s.delegate respondsToSelector:@selector(parameterWheel:didEndZoomInteractionWithFinalZoom:)]) {
+            [s.delegate parameterWheel:s didEndZoomInteractionWithFinalZoom:finalZoom];
+        }
+    };
+    [self addSubview:_zoomRulerView];
+
     _doneButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _doneButton.backgroundColor = [CMTheme surfaceHighlightColor];
     _doneButton.layer.cornerRadius = 3.0;
@@ -139,11 +198,29 @@ static const CGFloat kCMTickSpacing = 12.0;
     return self;
 }
 
+- (BOOL)isZoomInteracting {
+    return _lensPickerMode && _zoomRulerView.isInteracting;
+}
+
+- (void)applyModeVisibility {
+    BOOL lens = _lensPickerMode;
+    _titleLabel.hidden = lens;
+    _liveValueLabel.hidden = lens;
+    _autoButton.hidden = lens || !_supportsAuto;
+    _rulerScrollView.hidden = lens;
+    _centerNeedle.hidden = lens;
+
+    _zoomCenterReadoutLabel.hidden = !lens;
+    _zoomCenterLensBadge.hidden = !lens;
+    _zoomRulerView.hidden = !lens;
+}
+
 - (void)configureForSlot:(CMTopParamSlot)slot currentValue:(double)currentValue isAuto:(BOOL)isAuto {
     _activeSlot = slot;
     _isAuto = isAuto;
     _lensPickerMode = NO;
     _dynamicLenses = @[];
+    _hasAutoChip = NO;
 
     NSString *title = @"PARAM";
     switch (slot) {
@@ -162,13 +239,14 @@ static const CGFloat kCMTickSpacing = 12.0;
             _supportsAuto = YES;
             break;
         case CMTopParamSlotLens:
-            // Fallback when camera state has not yet reported physical lenses
-            title = CML(@"wheel.title.lens");
-            _presetValues = @[@1.0];
-            _presetTitles = @[@"1.0x"];
-            _minValue = 0.5; _maxValue = 10.0; _stepValue = 0.1;
-            _supportsAuto = NO;
-            break;
+            [self configureForLensPickerWithLenses:@[]
+                                    activeCameraId:nil
+                                      isLensLocked:NO
+                                        zoomFactor:(float)currentValue
+                                           zoomMin:0.5f
+                                           zoomMax:15.0f
+                                      opticalStops:@[@0.5, @1.0]];
+            return;
         case CMTopParamSlotISO:
             title = CML(@"wheel.title.iso");
             _presetValues = @[@50, @100, @200, @400, @800, @1600, @3200];
@@ -189,7 +267,7 @@ static const CGFloat kCMTickSpacing = 12.0;
 
     _currentValue = fmax(_minValue, fmin(_maxValue, currentValue));
     _titleLabel.attributedText = [CMTheme microLabelString:title color:[CMTheme textSecondaryColor]];
-    _autoButton.hidden = !_supportsAuto;
+    [self applyModeVisibility];
     [self updateAutoButtonStyle];
     [self rebuildPresetButtons];
     [self updateLiveValueText];
@@ -200,18 +278,28 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (void)configureForLensPickerWithLenses:(NSArray<CMCameraLens *> *)lenses
                           activeCameraId:(nullable NSString *)activeCameraId
+                            isLensLocked:(BOOL)isLensLocked
                               zoomFactor:(float)zoomFactor
                                  zoomMin:(float)zoomMin
-                                 zoomMax:(float)zoomMax {
+                                 zoomMax:(float)zoomMax
+                            opticalStops:(NSArray<NSNumber *> *)opticalStops {
     _activeSlot = CMTopParamSlotLens;
     _lensPickerMode = YES;
     _isAuto = NO;
     _supportsAuto = NO;
+    _isLensLocked = isLensLocked;
     _dynamicLenses = [lenses copy] ?: @[];
     _activeLensCameraId = [activeCameraId copy];
 
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<NSNumber *> *vals = [NSMutableArray array];
+
+    // First chip: Auto Cross-Lens Switching mode (distinct from locking a single lens)
+    _hasAutoChip = (_dynamicLenses.count > 1);
+    if (_hasAutoChip) {
+        [titles addObject:CML(@"lens.auto_switch_chip")];
+        [vals addObject:@(0.0)];
+    }
     for (CMCameraLens *lens in _dynamicLenses) {
         [titles addObject:(lens.displayName.length ? lens.displayName : lens.displayLabel)];
         [vals addObject:@(lens.opticalZoomFactor > 0.05f ? lens.opticalZoomFactor : 1.0f)];
@@ -219,18 +307,59 @@ static const CGFloat kCMTickSpacing = 12.0;
     _presetTitles = titles;
     _presetValues = vals;
 
-    _minValue = fmax(0.25, (double)zoomMin);
-    _maxValue = fmax(_minValue + 0.1, (double)zoomMax);
-    _stepValue = 0.1;
-    _currentValue = fmax(_minValue, fmin(_maxValue, (double)zoomFactor));
+    [_zoomRulerView configureMinZoom:zoomMin maxZoom:zoomMax opticalStops:opticalStops];
+    _currentValue = fmax(zoomMin, fmin(zoomMax, zoomFactor));
+    [_zoomRulerView setZoomFromUserAction:(float)_currentValue animated:NO];
 
-    _titleLabel.attributedText = [CMTheme microLabelString:CML(@"lens.menu_title") color:[CMTheme textSecondaryColor]];
-    _autoButton.hidden = YES;
+    [self applyModeVisibility];
     [self rebuildPresetButtons];
-    [self updateLiveValueText];
+    [self updateZoomCenterReadout];
     [self setNeedsLayout];
-    [self layoutIfNeeded];
-    [self scrollRulerToValue:_currentValue animated:NO];
+}
+
+- (void)syncLensStateFromCamera:(CMCameraState *)state isLensLocked:(BOOL)isLensLocked {
+    if (!_lensPickerMode || !state) return;
+    _isLensLocked = isLensLocked;
+    _activeLensCameraId = [state.activeCameraId copy];
+
+    [_zoomRulerView configureMinZoom:state.currentZoomMin
+                             maxZoom:state.currentZoomMax
+                        opticalStops:(state.isFrontCameraActive ? @[@1.0] : state.rearOpticalZoomStops)];
+
+    if (!_zoomRulerView.isInteracting && state.zoomFactor > 0.1f) {
+        _currentValue = state.zoomFactor;
+        [_zoomRulerView setZoomFromCamera:state.zoomFactor animated:YES];
+    }
+    [self updateZoomCenterReadout];
+    [self updatePresetHighlights];
+}
+
+- (void)updateZoomCenterReadout {
+    _zoomCenterReadoutLabel.text = [NSString stringWithFormat:@"%.2fx", _currentValue];
+
+    CMCameraLens *activeLens = nil;
+    for (CMCameraLens *l in _dynamicLenses) {
+        if (_activeLensCameraId.length && [l.cameraId isEqualToString:_activeLensCameraId]) {
+            activeLens = l;
+            break;
+        }
+    }
+    NSString *lensDesc = @"--";
+    if (activeLens) {
+        if (activeLens.isFront) {
+            lensDesc = CML(@"lens.front_camera");
+        } else if (activeLens.equivalentFocalLengthMm > 0) {
+            NSString *kindName = (activeLens.lensKind == CMCameraLensKindUltraWide) ? CML(@"lens.ultra_wide")
+                : ((activeLens.lensKind == CMCameraLensKindTelephoto) ? CML(@"lens.tele") : CML(@"lens.wide"));
+            lensDesc = [NSString stringWithFormat:@"%@ · %umm", kindName, activeLens.equivalentFocalLengthMm];
+        } else {
+            lensDesc = activeLens.displayLabel;
+        }
+    }
+    NSString *modeTag = (activeLens && activeLens.isFront)
+        ? @""
+        : [NSString stringWithFormat:@" · %@", _isLensLocked ? CML(@"lens.mode_locked") : CML(@"lens.mode_auto")];
+    _zoomCenterLensBadge.text = [NSString stringWithFormat:@"%@%@", lensDesc, modeTag];
 }
 
 - (void)rebuildPresetButtons {
@@ -246,6 +375,8 @@ static const CGFloat kCMTickSpacing = 12.0;
         b.layer.borderWidth = kCMHairlineWidth;
         b.layer.borderColor = [CMTheme hairlineColor].CGColor;
         b.titleLabel.font = [CMTheme telemetryFont];
+        b.titleLabel.adjustsFontSizeToFitWidth = YES;
+        b.titleLabel.minimumScaleFactor = 0.8;
         [b setTitle:_presetTitles[i] forState:UIControlStateNormal];
         [b setTitleColor:[CMTheme textPrimaryColor] forState:UIControlStateNormal];
         [b addTarget:self action:@selector(handlePresetTap:) forControlEvents:UIControlEventTouchUpInside];
@@ -260,9 +391,40 @@ static const CGFloat kCMTickSpacing = 12.0;
     [super layoutSubviews];
     CGFloat W = self.bounds.size.width;
     CGFloat H = self.bounds.size.height;
+    CGFloat rightW = 86.0;
 
+    if (_lensPickerMode) {
+        // Lens / Zoom Panel Layout:
+        // Top row (y: 6..32): Dynamic physical lenses + Auto Switch chip
+        // Middle row (y: 34..60): LARGE centered live zoom readout DIRECTLY above the center needle!
+        // Bottom row (y: 62..H-6): Full-width 120Hz CMZoomRulerView
+        CGFloat padX = 16.0;
+        CGFloat contentW = W - padX - rightW - 18.0;
+
+        _presetsContainer.frame = CGRectMake(padX, 6.0, contentW, 28.0);
+        if (_presetButtons.count > 0) {
+            CGFloat gap = 6.0;
+            CGFloat btnW = floor((contentW - gap * (_presetButtons.count - 1)) / _presetButtons.count);
+            for (NSUInteger i = 0; i < _presetButtons.count; i++) {
+                _presetButtons[i].frame = CGRectMake(i * (btnW + gap), 0, btnW, 28.0);
+            }
+        }
+
+        CGFloat rulerCenterX = padX + contentW * 0.5;
+        _zoomCenterReadoutLabel.frame = CGRectMake(rulerCenterX - 110.0, 35.0, 96.0, 26.0);
+        _zoomCenterLensBadge.frame = CGRectMake(rulerCenterX - 6.0, 38.0, 260.0, 22.0);
+
+        CGFloat rulerY = 63.0;
+        CGFloat rulerH = MAX(32.0, H - rulerY - 6.0);
+        _zoomRulerView.frame = CGRectMake(padX, rulerY, contentW, rulerH);
+
+        _doneButton.frame = CGRectMake(W - rightW - 10.0, (H - 44.0) * 0.5, rightW, 44.0);
+        _bottomDivider.frame = CGRectMake(0, H - 1.5, W, 1.5);
+        return;
+    }
+
+    // Standard Non-Lens Parameter Panel Layout
     CGFloat leftW = 136.0;
-    CGFloat rightW = 92.0;
     CGFloat centerX = leftW + 8.0;
     CGFloat centerW = W - leftW - rightW - 24.0;
 
@@ -293,7 +455,6 @@ static const CGFloat kCMTickSpacing = 12.0;
     [_tickTrack setNeedsDisplay];
 
     _centerNeedle.frame = CGRectMake(centerX + centerW * 0.5 - 1.0, rulerY, 2.0, rulerH);
-
     _doneButton.frame = CGRectMake(W - rightW - 8.0, (H - 42.0) * 0.5, rightW, 42.0);
     _bottomDivider.frame = CGRectMake(0, H - 1.5, W, 1.5);
 }
@@ -304,7 +465,7 @@ static const CGFloat kCMTickSpacing = 12.0;
     switch (_activeSlot) {
         case CMTopParamSlotFPS:     return [NSString stringWithFormat:@"%.2f", val];
         case CMTopParamSlotShutter: return [NSString stringWithFormat:@"%.1f°", val];
-        case CMTopParamSlotLens:    return [NSString stringWithFormat:@"%.1fx", val];
+        case CMTopParamSlotLens:    return [NSString stringWithFormat:@"%.2fx", val];
         case CMTopParamSlotISO:     return [NSString stringWithFormat:@"%.0f", val];
         case CMTopParamSlotWB:      return [NSString stringWithFormat:@"%.0fK", val];
         default:                    return @"--";
@@ -318,7 +479,12 @@ static const CGFloat kCMTickSpacing = 12.0;
 - (void)reloadLocalizedStrings {
     [_doneButton setTitle:CML(@"wheel.done") forState:UIControlStateNormal];
     [self updateAutoButtonStyle];
-    if (_activeSlot != CMTopParamSlotNone) {
+    if (_lensPickerMode) {
+        [self updateZoomCenterReadout];
+        if (_hasAutoChip && _presetButtons.count > 0) {
+            [_presetButtons[0] setTitle:CML(@"lens.auto_switch_chip") forState:UIControlStateNormal];
+        }
+    } else if (_activeSlot != CMTopParamSlotNone) {
         [self configureForSlot:_activeSlot currentValue:_currentValue isAuto:_isAuto];
     }
 }
@@ -333,10 +499,18 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (void)updatePresetHighlights {
     if (_lensPickerMode) {
-        for (NSUInteger i = 0; i < _presetButtons.count && i < _dynamicLenses.count; i++) {
+        NSUInteger offset = _hasAutoChip ? 1 : 0;
+        if (_hasAutoChip && _presetButtons.count > 0) {
+            UIButton *autoChip = _presetButtons[0];
+            BOOL autoOn = !_isLensLocked;
+            autoChip.layer.borderColor = autoOn ? [CMTheme assistCyanColor].CGColor : [CMTheme hairlineColor].CGColor;
+            [autoChip setTitleColor:(autoOn ? [CMTheme assistCyanColor] : [CMTheme textSecondaryColor])
+                           forState:UIControlStateNormal];
+        }
+        for (NSUInteger i = 0; i < _dynamicLenses.count && (i + offset) < _presetButtons.count; i++) {
             CMCameraLens *lens = _dynamicLenses[i];
             BOOL match = (_activeLensCameraId.length > 0 && [lens.cameraId isEqualToString:_activeLensCameraId]);
-            UIButton *b = _presetButtons[i];
+            UIButton *b = _presetButtons[i + offset];
             b.layer.borderColor = match ? [CMTheme paramAmberColor].CGColor : [CMTheme hairlineColor].CGColor;
             [b setTitleColor:(match ? [CMTheme paramAmberColor] : [CMTheme textPrimaryColor]) forState:UIControlStateNormal];
         }
@@ -360,10 +534,11 @@ static const CGFloat kCMTickSpacing = 12.0;
     _programmaticScroll = NO;
 }
 
-#pragma mark - UIScrollViewDelegate (120Hz Ruler)
+#pragma mark - UIScrollViewDelegate (Standard Non-Lens Ruler)
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (_programmaticScroll || _stepValue <= 0) return;
+    if (_programmaticScroll || _lensPickerMode || _stepValue <= 0) return;
+    if (!scrollView.isDragging && !scrollView.isDecelerating) return;
     double stepIdx = round(scrollView.contentOffset.x / kCMTickSpacing);
     double val = fmax(_minValue, fmin(_maxValue, _minValue + stepIdx * _stepValue));
     if (fabs(val - _currentValue) < 1e-4) return;
@@ -384,15 +559,17 @@ static const CGFloat kCMTickSpacing = 12.0;
 }
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
-    if (!decelerate) {
+    if (!_lensPickerMode && !decelerate) {
         [self scrollRulerToValue:_currentValue animated:YES];
         [self emitCurrentValue];
     }
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
-    [self scrollRulerToValue:_currentValue animated:YES];
-    [self emitCurrentValue];
+    if (!_lensPickerMode) {
+        [self scrollRulerToValue:_currentValue animated:YES];
+        [self emitCurrentValue];
+    }
 }
 
 - (void)emitCurrentValue {
@@ -405,15 +582,28 @@ static const CGFloat kCMTickSpacing = 12.0;
 
 - (void)handlePresetTap:(UIButton *)sender {
     if (_lensPickerMode) {
-        if (sender.tag < 0 || (NSUInteger)sender.tag >= _dynamicLenses.count) return;
-        CMCameraLens *lens = _dynamicLenses[(NSUInteger)sender.tag];
+        if (_hasAutoChip && sender.tag == 0) {
+            _isLensLocked = NO;
+            [self updateZoomCenterReadout];
+            [self updatePresetHighlights];
+            if ([self.delegate respondsToSelector:@selector(parameterWheelDidEnableAutoLensSwitching:)]) {
+                [self.delegate parameterWheelDidEnableAutoLensSwitching:self];
+            }
+            return;
+        }
+        NSInteger lensIdx = sender.tag - (_hasAutoChip ? 1 : 0);
+        if (lensIdx < 0 || (NSUInteger)lensIdx >= _dynamicLenses.count) return;
+        CMCameraLens *lens = _dynamicLenses[(NSUInteger)lensIdx];
         _activeLensCameraId = [lens.cameraId copy];
+        _isLensLocked = !lens.isFront;
+        [self updateZoomCenterReadout];
         [self updatePresetHighlights];
-        if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectLensCameraId:)]) {
-            [self.delegate parameterWheel:self didSelectLensCameraId:lens.cameraId];
+        if ([self.delegate respondsToSelector:@selector(parameterWheel:didSelectLensCameraId:lockLens:)]) {
+            [self.delegate parameterWheel:self didSelectLensCameraId:lens.cameraId lockLens:!lens.isFront];
         }
         return;
     }
+
     if (sender.tag < 0 || (NSUInteger)sender.tag >= _presetValues.count) return;
     _currentValue = _presetValues[sender.tag].doubleValue;
     if (_isAuto && _supportsAuto) {

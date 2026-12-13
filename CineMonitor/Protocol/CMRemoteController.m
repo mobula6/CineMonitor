@@ -42,13 +42,14 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
     CM_PB_PROP_LUT,
 };
 
-@interface CMRemoteController () <CMWebSocketClientDelegate>
+@interface CMRemoteController () <CMWebSocketClientDelegate, CMZoomControllerTransport>
 
 @property (nonatomic, copy) NSString *controllerName;
 @property (nonatomic, copy) NSString *controllerUUID;
 @property (nonatomic, strong) dispatch_queue_t stateQueue;
 
 @property (nonatomic, strong, readwrite) CMCameraState *cameraState;
+@property (nonatomic, strong, readwrite) CMZoomController *zoomController;
 @property (nonatomic, assign, readwrite) CMSessionState sessionState;
 
 @property (nonatomic, copy, nullable) NSString *targetHost;
@@ -67,17 +68,11 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
 @property (nonatomic, assign) uint64_t sessionGen;
 
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *pendingWritePropIds;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *pendingWritePropByMsgId;
 @property (nonatomic, strong, nullable) dispatch_source_t heartbeatTimer;
 @property (nonatomic, assign) NSTimeInterval lastRxMonotonic;
 @property (nonatomic, assign) NSTimeInterval connectedAtMonotonic;
 @property (nonatomic, assign) NSTimeInterval reconnectBackoff;
-
-// Lens memory & stepless zoom coalescing
-@property (nonatomic, copy, nullable) NSString *lastRearCameraId;
-@property (nonatomic, assign) NSTimeInterval lastZoomSentMonotonic;
-@property (nonatomic, assign) BOOL hasPendingZoom;
-@property (nonatomic, assign) float pendingZoomFactor;
-@property (nonatomic, assign) uint64_t zoomFlushSeq;
 
 @end
 
@@ -92,9 +87,12 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
         _controllerUUID = [[NSUUID UUID] UUIDString];
         _stateQueue = dispatch_queue_create("com.cinemonitor.protocol.state", DISPATCH_QUEUE_SERIAL);
         _cameraState = [[CMCameraState alloc] init];
+        _zoomController = [[CMZoomController alloc] initWithCameraState:_cameraState stateQueue:_stateQueue];
+        _zoomController.transport = self;
         _sessionState = CMSessionStateIdle;
         _autoReconnect = YES;
         _pendingWritePropIds = [NSMutableArray array];
+        _pendingWritePropByMsgId = [NSMutableDictionary dictionary];
         _reconnectBackoff = 2.0;
     }
     return self;
@@ -134,6 +132,7 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     self.helloCompleted = NO;
     self.recCommandInFlight = NO;
     [self.pendingWritePropIds removeAllObjects];
+    [self.pendingWritePropByMsgId removeAllObjects];
 
     [self updateSessionState:CMSessionStateConnecting
                       detail:[NSString stringWithFormat:@"%@:%u", self.targetHost, (unsigned)self.targetPort]];
@@ -164,6 +163,7 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     self.wsAuthorized = NO;
     self.recCommandInFlight = NO;
     self.ws = nil;
+    [self.zoomController resetForDisconnect];
 
     // Reset backoff if previous session was healthy > 30s
     if (self.connectedAtMonotonic > 0 && (CACurrentMediaTime() - self.connectedAtMonotonic) > 30.0) {
@@ -463,28 +463,48 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
         case CM_PB_SUB_PROPERTY_CHANGED_EVENT: {
             if (m->has_property) {
                 [self.cameraState applyDecodedProperty:&m->property];
-                if (m->property.id == CM_PB_PROP_ACTIVE_CAM) {
-                    CMCameraLens *active = self.cameraState.activeLens;
-                    if (active && !active.isFront && !active.isAutoLens) {
-                        self.lastRearCameraId = active.cameraId;
-                    }
-                }
+                [self.zoomController handleCameraPropertyUpdated:m->property.id];
                 [self notifyPropertyUpdate:m->property.id];
             }
             break;
         }
 
         case CM_PB_SUB_WRITE_PROPERTY_RESPONSE: {
-            NSNumber *writtenPropNum = nil;
-            if (self.pendingWritePropIds.count > 0) {
-                writtenPropNum = self.pendingWritePropIds.firstObject;
-                [self.pendingWritePropIds removeObjectAtIndex:0];
+            cm_pb_property_id_t pid = CM_PB_PROP_UNSPECIFIED;
+            if (m->controller_message_id > 0) {
+                NSNumber *key = @(m->controller_message_id);
+                NSNumber *mapped = self.pendingWritePropByMsgId[key];
+                if (mapped != nil) {
+                    pid = (cm_pb_property_id_t)mapped.intValue;
+                    [self.pendingWritePropByMsgId removeObjectForKey:key];
+                    NSUInteger idx = [self.pendingWritePropIds indexOfObject:mapped];
+                    if (idx != NSNotFound) {
+                        [self.pendingWritePropIds removeObjectAtIndex:idx];
+                    }
+                }
             }
-            if (m->status_code != 0 && m->status_code != 1) {
+            if (pid == CM_PB_PROP_UNSPECIFIED && self.pendingWritePropIds.count > 0) {
+                NSNumber *writtenPropNum = self.pendingWritePropIds.firstObject;
+                [self.pendingWritePropIds removeObjectAtIndex:0];
+                pid = (cm_pb_property_id_t)writtenPropNum.intValue;
+            }
+            if (self.pendingWritePropByMsgId.count > 64) {
+                [self.pendingWritePropByMsgId removeAllObjects];
+                [self.pendingWritePropIds removeAllObjects];
+            }
+            BOOL ok = (m->status_code == 0 || m->status_code == 1);
+
+            if (pid == CM_PB_PROP_ACTIVE_CAM) {
+                [self.zoomController handleActiveCamWriteCompletedSuccess:ok];
+            } else if (pid == CM_PB_PROP_CAM_ZOOM) {
+                [self.zoomController handleZoomWriteCompletedSuccess:ok];
+            }
+
+            if (!ok) {
                 // Write rejected/failed on camera -> always roll back via ReadPropertyRequest and report reason.
-                cm_pb_property_id_t pid = writtenPropNum ? (cm_pb_property_id_t)writtenPropNum.intValue : CM_PB_PROP_UNSPECIFIED;
                 if (m->has_property) {
                     [self.cameraState applyDecodedProperty:&m->property];
+                    [self.zoomController handleCameraPropertyUpdated:m->property.id];
                     [self notifyPropertyUpdate:m->property.id];
                 } else if (pid != CM_PB_PROP_UNSPECIFIED) {
                     [self sendReadProperty:pid];
@@ -492,11 +512,14 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
                 [self notifyWriteFailureForProperty:pid statusCode:m->status_code];
             } else if (m->has_property) {
                 [self.cameraState applyDecodedProperty:&m->property];
+                [self.zoomController handleCameraPropertyUpdated:m->property.id];
                 [self notifyPropertyUpdate:m->property.id];
-            } else if (writtenPropNum != nil) {
-                // iOS Blackmagic Camera applies writes without echoing current_value or
-                // sending PropertyChangedEvent — explicitly read back the real value.
-                [self sendReadProperty:(cm_pb_property_id_t)writtenPropNum.intValue];
+            } else if (pid != CM_PB_PROP_UNSPECIFIED) {
+                // During active drag on zoom ruler, skip redundant readback of CAM_ZOOM on every tick;
+                // CMZoomController schedules a clean calibration readback 250ms after finger release.
+                if (!(self.zoomController.isInteracting && pid == CM_PB_PROP_CAM_ZOOM)) {
+                    [self sendReadProperty:pid];
+                }
             }
             break;
         }
@@ -689,14 +712,20 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
 #pragma mark - Camera Controls
 
+- (void)recordPendingWriteMsgId:(uint64_t)msgId propId:(cm_pb_property_id_t)propId {
+    [self.pendingWritePropIds addObject:@(propId)];
+    self.pendingWritePropByMsgId[@(msgId)] = @(propId);
+}
+
 - (void)sendEncodedWriteForPropId:(cm_pb_property_id_t)propId
                           encoder:(BOOL (^)(cm_pb_buf_t *buf, uint64_t msgId))encoder {
     dispatch_async(self.stateQueue, ^{
         if (!self.dcOpen) return;
         cm_pb_buf_t buf;
         cm_pb_buf_init(&buf);
-        if (encoder(&buf, ++self.nextMsgId)) {
-            [self.pendingWritePropIds addObject:@(propId)];
+        uint64_t msgId = ++self.nextMsgId;
+        if (encoder(&buf, msgId)) {
+            [self recordPendingWriteMsgId:msgId propId:propId];
             [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
         }
         cm_pb_buf_free(&buf);
@@ -866,154 +895,94 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
     }
 }
 
-- (void)commitZoomFactorInternal:(float)rawZoom {
+#pragma mark - CMZoomControllerTransport (Invoked on stateQueue)
+
+- (BOOL)zoomControllerIsConnected:(CMZoomController *)controller {
+    return self.dcOpen;
+}
+
+- (void)zoomController:(CMZoomController *)controller sendSelectCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto {
+    if (!self.dcOpen || cameraId.length == 0) return;
+    cm_pb_buf_t buf;
+    cm_pb_buf_init(&buf);
+    uint64_t msgId = ++self.nextMsgId;
+    if (cm_pb_encode_write_active_cam(&buf, msgId, cameraId.UTF8String, isAuto)) {
+        [self recordPendingWriteMsgId:msgId propId:CM_PB_PROP_ACTIVE_CAM];
+        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
+    }
+    cm_pb_buf_free(&buf);
+}
+
+- (void)zoomController:(CMZoomController *)controller sendZoomFactor:(float)globalZoom {
     if (!self.dcOpen) return;
-    float minZ = self.cameraState.currentZoomMin;
-    float maxZ = self.cameraState.currentZoomMax;
-    float clamped = MAX(minZ, MIN(maxZ, rawZoom));
-
-    CMCameraLens *active = self.cameraState.activeLens;
-    // If on rear camera and requested zoom falls below the active lens's minZoomFactor
-    // (e.g., dragging from 1.0x down to 0.7x while on Lens24mm), hand off to the rear wide lens
-    // that covers this zoom factor. NEVER touch front cameras.
-    if (active && !active.isFront && clamped + 0.01f < active.minZoomFactor) {
-        CMCameraLens *targetRear = nil;
-        for (CMCameraLens *cand in self.cameraState.availableLenses) {
-            if (cand.isFront || cand.isAutoLens || cand.isDisabled || cand.isUnavailable) continue;
-            if (clamped >= cand.minZoomFactor - 0.01f && clamped <= cand.maxZoomFactor + 0.01f) {
-                targetRear = cand;
-                break;
-            }
-        }
-        if (targetRear && ![targetRear.cameraId isEqualToString:active.cameraId]) {
-            self.lastRearCameraId = targetRear.cameraId;
-            cm_pb_buf_t lensBuf;
-            cm_pb_buf_init(&lensBuf);
-            if (cm_pb_encode_write_active_cam(&lensBuf, ++self.nextMsgId, targetRear.cameraId.UTF8String, false)) {
-                [self.pendingWritePropIds addObject:@(CM_PB_PROP_ACTIVE_CAM)];
-                [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:lensBuf.data length:lensBuf.len]];
-            }
-            cm_pb_buf_free(&lensBuf);
-        }
+    cm_pb_buf_t buf;
+    cm_pb_buf_init(&buf);
+    uint64_t msgId = ++self.nextMsgId;
+    if (cm_pb_encode_write_zoom(&buf, msgId, globalZoom)) {
+        [self recordPendingWriteMsgId:msgId propId:CM_PB_PROP_CAM_ZOOM];
+        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
     }
+    cm_pb_buf_free(&buf);
+}
 
-    cm_pb_buf_t zoomBuf;
-    cm_pb_buf_init(&zoomBuf);
-    if (cm_pb_encode_write_zoom(&zoomBuf, ++self.nextMsgId, clamped)) {
-        [self.pendingWritePropIds addObject:@(CM_PB_PROP_CAM_ZOOM)];
-        [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:zoomBuf.data length:zoomBuf.len]];
+- (void)zoomController:(CMZoomController *)controller readLightweightZoomState:(BOOL)includeFullCapabilities {
+    if (!self.dcOpen) return;
+    [self sendReadProperty:CM_PB_PROP_ACTIVE_CAM];
+    [self sendReadProperty:CM_PB_PROP_CAM_ZOOM];
+    [self sendReadProperty:CM_PB_PROP_CAM_APERTURE];
+    if (includeFullCapabilities) {
+        [self readPostLensSwitchCapabilitiesInternal];
     }
-    cm_pb_buf_free(&zoomBuf);
-    self.lastZoomSentMonotonic = CACurrentMediaTime();
+}
+
+#pragma mark - Unified Zoom & Lens Forwarding API
+
+- (void)beginZoomInteraction {
+    [self.zoomController beginZoomInteraction];
+}
+
+- (void)updateTargetGlobalZoom:(float)globalZoom {
+    [self.zoomController updateTargetGlobalZoom:globalZoom];
+}
+
+- (void)endZoomInteractionWithFinalGlobalZoom:(float)globalZoom {
+    [self.zoomController endZoomInteractionWithFinalGlobalZoom:globalZoom];
+}
+
+- (void)jumpToGlobalZoom:(float)globalZoom {
+    [self.zoomController jumpToGlobalZoom:globalZoom];
+}
+
+- (void)selectPhysicalLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens {
+    [self.zoomController selectPhysicalLensCameraId:cameraId lockLens:lockLens];
+}
+
+- (void)enableAutoLensSwitching {
+    [self.zoomController enableAutoLensSwitching];
 }
 
 - (void)setZoomFactor:(float)zoomFactor {
-    dispatch_async(self.stateQueue, ^{
-        if (!self.dcOpen) return;
-        NSTimeInterval now = CACurrentMediaTime();
-        const NSTimeInterval kZoomThrottleSec = 0.08; // 12.5 Hz coalesced updates
-        self.pendingZoomFactor = zoomFactor;
-        if ((now - self.lastZoomSentMonotonic) >= kZoomThrottleSec) {
-            self.hasPendingZoom = NO;
-            self.zoomFlushSeq++;
-            [self commitZoomFactorInternal:zoomFactor];
-        } else {
-            // Coalesce high-frequency drags and guarantee final value commit.
-            self.hasPendingZoom = YES;
-            uint64_t seq = ++self.zoomFlushSeq;
-            NSTimeInterval delay = MAX(0.02, kZoomThrottleSec - (now - self.lastZoomSentMonotonic));
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), self.stateQueue, ^{
-                if (self.zoomFlushSeq == seq && self.hasPendingZoom) {
-                    self.hasPendingZoom = NO;
-                    [self commitZoomFactorInternal:self.pendingZoomFactor];
-                }
-            });
-        }
-    });
+    [self.zoomController jumpToGlobalZoom:zoomFactor];
 }
 
 - (void)selectCameraId:(NSString *)cameraId {
-    if (cameraId.length == 0) return;
-    BOOL isAuto = [cameraId isEqualToString:@"LensAuto"];
-    [self setActiveCameraId:cameraId isAuto:isAuto];
+    [self.zoomController selectPhysicalLensCameraId:cameraId lockLens:NO];
 }
 
 - (void)setActiveCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto {
-    NSString *cid = [cameraId copy];
-    dispatch_async(self.stateQueue, ^{
-        if (!self.dcOpen || cid.length == 0) return;
-        for (CMCameraLens *lens in self.cameraState.availableLenses) {
-            if ([lens.cameraId isEqualToString:cid] && !lens.isFront && !lens.isAutoLens) {
-                self.lastRearCameraId = cid;
-                break;
-            }
-        }
-        cm_pb_buf_t buf;
-        cm_pb_buf_init(&buf);
-        if (cm_pb_encode_write_active_cam(&buf, ++self.nextMsgId, cid.UTF8String, isAuto)) {
-            [self.pendingWritePropIds addObject:@(CM_PB_PROP_ACTIVE_CAM)];
-            [self.webrtcTransport sendDataChannelData:[NSData dataWithBytes:buf.data length:buf.len]];
-        }
-        cm_pb_buf_free(&buf);
-
-        uint64_t gen = self.sessionGen;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), self.stateQueue, ^{
-            if (self.sessionGen == gen && self.dcOpen) {
-                [self readPostLensSwitchCapabilitiesInternal];
-            }
-        });
-    });
+    if (isAuto) {
+        [self.zoomController enableAutoLensSwitching];
+    } else {
+        [self.zoomController selectPhysicalLensCameraId:cameraId lockLens:NO];
+    }
 }
 
 - (void)switchToFrontCamera:(BOOL)front {
-    dispatch_async(self.stateQueue, ^{
-        if (!self.dcOpen) return;
-        CMCameraLens *target = nil;
-        if (front) {
-            for (CMCameraLens *lens in self.cameraState.availableLenses) {
-                if (lens.isFront && !lens.isDisabled && !lens.isUnavailable) {
-                    target = lens;
-                    break;
-                }
-            }
-        } else {
-            // Prefer last used rear lens, else back main wide, else first rear lens.
-            if (self.lastRearCameraId.length > 0) {
-                for (CMCameraLens *lens in self.cameraState.availableLenses) {
-                    if ([lens.cameraId isEqualToString:self.lastRearCameraId] && !lens.isFront) {
-                        target = lens;
-                        break;
-                    }
-                }
-            }
-            if (!target) {
-                for (CMCameraLens *lens in self.cameraState.availableLenses) {
-                    if (!lens.isFront && lens.lensKind == CMCameraLensKindWideMain) {
-                        target = lens;
-                        break;
-                    }
-                }
-            }
-            if (!target) {
-                for (CMCameraLens *lens in self.cameraState.availableLenses) {
-                    if (!lens.isFront && !lens.isAutoLens) {
-                        target = lens;
-                        break;
-                    }
-                }
-            }
-        }
-        if (target.cameraId.length > 0) {
-            [self selectCameraId:target.cameraId];
-        } else {
-            [self notifyWriteFailureForProperty:CM_PB_PROP_ACTIVE_CAM statusCode:2];
-        }
-    });
+    [self.zoomController switchToFrontCamera:front];
 }
 
 - (void)toggleFrontRearCamera {
-    BOOL wantFront = !self.cameraState.isFrontCameraActive;
-    [self switchToFrontCamera:wantFront];
+    [self.zoomController toggleFrontRearCamera];
 }
 
 - (void)setLUTName:(nullable NSString *)lutName display:(BOOL)display record:(BOOL)record {

@@ -123,6 +123,12 @@
 "lens.wide" = "Wide";
 "lens.tele" = "Tele";
 "lens.front_camera" = "Front Cam";
+"lens.short_ultra_wide" = "UW";
+"lens.short_wide" = "WIDE";
+"lens.short_tele" = "TELE";
+"lens.auto_switch_chip" = "AUTO";
+"lens.mode_auto" = "Auto Lens";
+"lens.mode_locked" = "Locked";
 "lens.menu_title" = "PHYSICAL LENS";
 "lens.ev_title" = "EXPOSURE COMP (EV)";
 "lens.af_lock" = "AF-L";

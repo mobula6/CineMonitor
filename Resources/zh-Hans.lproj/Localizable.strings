@@ -123,6 +123,12 @@
 "lens.wide" = "广角主摄";
 "lens.tele" = "长焦";
 "lens.front_camera" = "前置摄像头";
+"lens.short_ultra_wide" = "超广";
+"lens.short_wide" = "主摄";
+"lens.short_tele" = "长焦";
+"lens.auto_switch_chip" = "自动切镜";
+"lens.mode_auto" = "自动切镜";
+"lens.mode_locked" = "已锁定";
 "lens.menu_title" = "物理镜头切换";
 "lens.ev_title" = "曝光补偿 EV";
 "lens.af_lock" = "对焦锁";

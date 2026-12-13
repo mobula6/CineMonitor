@@ -147,6 +147,7 @@
 
 @property (nonatomic, strong, nullable) CMCameraState *lastCameraState;
 @property (nonatomic, assign, readwrite) CMPreviewProfile preferredPreviewProfile;
+@property (nonatomic, assign) BOOL isLensLocked;
 
 @property (nonatomic, assign) BOOL cleanFeedActive;
 @property (nonatomic, assign) BOOL rightRailExpanded;
@@ -526,7 +527,7 @@
     CGFloat H = self.view.bounds.size.height;
 
     _topBarView.frame = CGRectMake(0, 0, W, kCMTopBarTotalHeight);
-    _parameterWheelView.frame = CGRectMake(0, kCMTopStatusHeight, W, kCMTopParamHeight + 16.0);
+    _parameterWheelView.frame = CGRectMake(0, kCMTopStatusHeight, W, kCMTopParamHeight + 34.0);
     _bottomToolbarView.frame = CGRectMake(0, H - kCMBottomBarTotalHeight, W, kCMBottomBarTotalHeight);
 
     CGFloat midY = kCMTopBarTotalHeight;
@@ -734,13 +735,23 @@
         }
     }
 
-    // Sync Right Control Rail (front/rear, dynamic optical stops, real zoom bounds, focus)
+    // Sync Right Control Rail & open Parameter Wheel (automatically ignores active drags)
     if (state.zoomFactor > 0.1f) {
         _cachedZoomFactor = state.zoomFactor;
     }
     [_rightControlRail syncWithCameraState:state];
+    if (!_parameterWheelView.hidden && _parameterWheelView.activeSlot == CMTopParamSlotLens) {
+        [_parameterWheelView syncLensStateFromCamera:state isLensLocked:_isLensLocked];
+    }
 
     [self updateTelemetry:t];
+}
+
+- (void)setLensLocked:(BOOL)locked {
+    _isLensLocked = locked;
+    if (_lastCameraState && !_parameterWheelView.hidden && _parameterWheelView.activeSlot == CMTopParamSlotLens) {
+        [_parameterWheelView syncLensStateFromCamera:_lastCameraState isLensLocked:_isLensLocked];
+    }
 }
 
 - (void)updateTelemetry:(CMCameraHUDTelemetry *)telemetry {
@@ -1041,11 +1052,16 @@
     }
     _topBarView.activeSlot = slot;
     if (slot == CMTopParamSlotLens && _lastCameraState && _lastCameraState.availableLenses.count > 0) {
+        NSArray<NSNumber *> *stops = _lastCameraState.isFrontCameraActive
+            ? @[@1.0]
+            : (_lastCameraState.rearOpticalZoomStops ?: @[@0.5, @1.0]);
         [_parameterWheelView configureForLensPickerWithLenses:_lastCameraState.availableLenses
                                                activeCameraId:_lastCameraState.activeCameraId
+                                                 isLensLocked:_isLensLocked
                                                    zoomFactor:(_lastCameraState.zoomFactor > 0.1f ? _lastCameraState.zoomFactor : (float)_cachedZoomFactor)
                                                       zoomMin:_lastCameraState.currentZoomMin
-                                                      zoomMax:_lastCameraState.currentZoomMax];
+                                                      zoomMax:_lastCameraState.currentZoomMax
+                                                 opticalStops:stops];
     } else {
         [_parameterWheelView configureForSlot:slot currentValue:curVal isAuto:isAuto];
     }
@@ -1148,10 +1164,46 @@
     }
 }
 
-- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectLensCameraId:(NSString *)cameraId {
+- (void)parameterWheel:(CMParameterWheelView *)wheel didSelectLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens {
     if (cameraId.length == 0) return;
-    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectLensCameraId:)]) {
+    _isLensLocked = lockLens;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectPhysicalLensCameraId:lockLens:)]) {
+        [self.controlDelegate monitorViewController:self didSelectPhysicalLensCameraId:cameraId lockLens:lockLens];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectLensCameraId:)]) {
         [self.controlDelegate monitorViewController:self didSelectLensCameraId:cameraId];
+    }
+}
+
+- (void)parameterWheelDidEnableAutoLensSwitching:(CMParameterWheelView *)wheel {
+    _isLensLocked = NO;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewControllerDidEnableAutoLensSwitching:)]) {
+        [self.controlDelegate monitorViewControllerDidEnableAutoLensSwitching:self];
+    }
+}
+
+- (void)parameterWheelDidBeginZoomInteraction:(CMParameterWheelView *)wheel {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewControllerDidBeginZoomInteraction:)]) {
+        [self.controlDelegate monitorViewControllerDidBeginZoomInteraction:self];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didUpdateTargetGlobalZoom:(float)globalZoom {
+    _cachedZoomFactor = globalZoom;
+    [_rightControlRail mirrorLiveZoomFromPeer:globalZoom];
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didUpdateTargetGlobalZoom:)]) {
+        [self.controlDelegate monitorViewController:self didUpdateTargetGlobalZoom:globalZoom];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+        [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
+    }
+}
+
+- (void)parameterWheel:(CMParameterWheelView *)wheel didEndZoomInteractionWithFinalZoom:(float)globalZoom {
+    _cachedZoomFactor = globalZoom;
+    [_rightControlRail mirrorLiveZoomFromPeer:globalZoom];
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didEndZoomInteractionWithFinalZoom:)]) {
+        [self.controlDelegate monitorViewController:self didEndZoomInteractionWithFinalZoom:globalZoom];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+        [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
     }
 }
 
@@ -1417,10 +1469,37 @@
     }
 }
 
-- (void)rightControlRail:(CMRightControlRail *)rail didSelectZoomPreset:(float)zoomFactor {
-    _cachedZoomFactor = zoomFactor;
-    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
-        [self.controlDelegate monitorViewController:self didSelectZoomFactor:zoomFactor];
+- (void)rightControlRailDidBeginZoomInteraction:(CMRightControlRail *)rail {
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewControllerDidBeginZoomInteraction:)]) {
+        [self.controlDelegate monitorViewControllerDidBeginZoomInteraction:self];
+    }
+}
+
+- (void)rightControlRail:(CMRightControlRail *)rail didUpdateTargetGlobalZoom:(float)globalZoom {
+    _cachedZoomFactor = globalZoom;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didUpdateTargetGlobalZoom:)]) {
+        [self.controlDelegate monitorViewController:self didUpdateTargetGlobalZoom:globalZoom];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+        [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
+    }
+}
+
+- (void)rightControlRail:(CMRightControlRail *)rail didEndZoomInteractionWithFinalZoom:(float)globalZoom {
+    _cachedZoomFactor = globalZoom;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didEndZoomInteractionWithFinalZoom:)]) {
+        [self.controlDelegate monitorViewController:self didEndZoomInteractionWithFinalZoom:globalZoom];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+        [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
+    }
+}
+
+- (void)rightControlRail:(CMRightControlRail *)rail didJumpToGlobalZoom:(float)globalZoom {
+    _cachedZoomFactor = globalZoom;
+    _isLensLocked = NO;
+    if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didJumpToGlobalZoom:)]) {
+        [self.controlDelegate monitorViewController:self didJumpToGlobalZoom:globalZoom];
+    } else if ([self.controlDelegate respondsToSelector:@selector(monitorViewController:didSelectZoomFactor:)]) {
+        [self.controlDelegate monitorViewController:self didSelectZoomFactor:globalZoom];
     }
 }
 

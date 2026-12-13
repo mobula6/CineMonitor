@@ -4,138 +4,11 @@
 //
 
 #import "CMRightControlRail.h"
+#import "CMZoomRulerView.h"
 #import "CMTheme.h"
 #import "CMVectorIcons.h"
 #import "CMLocalization.h"
 #import <math.h>
-
-#pragma mark - Continuous Stepless Vertical Camera Zoom Slider (Logarithmic Feel)
-
-@interface CMVerticalZoomSlider : UIControl
-@property (nonatomic, assign) float minZoom;
-@property (nonatomic, assign) float maxZoom;
-@property (nonatomic, assign) float zoomValue;
-@property (nonatomic, copy, nullable) void (^onZoomChanged)(float newZoom, BOOL isFinal);
-@property (nonatomic, copy, nullable) void (^onInteractionChanged)(BOOL active);
-@end
-
-@implementation CMVerticalZoomSlider {
-    BOOL _tracking;
-}
-
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (!self) return nil;
-    self.backgroundColor = [CMTheme surfaceColor];
-    self.layer.cornerRadius = 4.0;
-    self.layer.borderColor = [CMTheme hairlineColor].CGColor;
-    self.layer.borderWidth = kCMHairlineWidth;
-    self.clipsToBounds = YES;
-    _minZoom = 0.5f;
-    _maxZoom = 10.0f;
-    _zoomValue = 1.0f;
-    return self;
-}
-
-- (float)normalizedForZoom:(float)z {
-    float lo = fmaxf(0.25f, _minZoom);
-    float hi = fmaxf(lo + 0.1f, _maxZoom);
-    float clamped = fmaxf(lo, fminf(hi, z));
-    // Logarithmic scale gives cinema-grade precision around 0.5x..3.0x while reaching maxZoom
-    return logf(clamped / lo) / logf(hi / lo);
-}
-
-- (float)zoomForNormalized:(float)t {
-    float lo = fmaxf(0.25f, _minZoom);
-    float hi = fmaxf(lo + 0.1f, _maxZoom);
-    float ct = fmaxf(0.0f, fminf(1.0f, t));
-    float raw = lo * powf(hi / lo, ct);
-    // Round to 0.05x increments for clean display & stable camera commands
-    return fmaxf(lo, fminf(hi, roundf(raw * 20.0f) / 20.0f));
-}
-
-- (void)setZoomValue:(float)zoomValue {
-    if (_tracking) return; // Do not fight user finger while dragging
-    _zoomValue = fmaxf(_minZoom, fminf(_maxZoom, zoomValue));
-    [self setNeedsDisplay];
-}
-
-- (void)updateFromTouchY:(CGFloat)y isFinal:(BOOL)isFinal {
-    CGFloat pad = 10.0;
-    CGFloat usableH = MAX(10.0, self.bounds.size.height - pad * 2.0);
-    // Top = maxZoom, Bottom = minZoom
-    float norm = (float)(1.0 - ((y - pad) / usableH));
-    float nextZoom = [self zoomForNormalized:norm];
-    _zoomValue = nextZoom;
-    [self setNeedsDisplay];
-    if (self.onZoomChanged) self.onZoomChanged(nextZoom, isFinal);
-}
-
-- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
-    _tracking = YES;
-    self.layer.borderColor = [CMTheme paramAmberColor].CGColor;
-    if (self.onInteractionChanged) self.onInteractionChanged(YES);
-    [self updateFromTouchY:[touch locationInView:self].y isFinal:NO];
-    return YES;
-}
-
-- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
-    [self updateFromTouchY:[touch locationInView:self].y isFinal:NO];
-    return YES;
-}
-
-- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
-    _tracking = NO;
-    self.layer.borderColor = [CMTheme hairlineColor].CGColor;
-    [self updateFromTouchY:[touch locationInView:self].y isFinal:YES];
-    if (self.onInteractionChanged) self.onInteractionChanged(NO);
-}
-
-- (void)cancelTrackingWithEvent:(UIEvent *)event {
-    _tracking = NO;
-    self.layer.borderColor = [CMTheme hairlineColor].CGColor;
-    if (self.onZoomChanged) self.onZoomChanged(_zoomValue, YES);
-    if (self.onInteractionChanged) self.onInteractionChanged(NO);
-}
-
-- (void)drawRect:(CGRect)rect {
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) return;
-
-    CGFloat w = rect.size.width;
-    CGFloat h = rect.size.height;
-    CGFloat pad = 10.0;
-    CGFloat usableH = MAX(10.0, h - pad * 2.0);
-
-    // Subtle track groove
-    [[CMTheme canvasBlackColor] setFill];
-    CGContextFillRect(ctx, CGRectMake(w * 0.5 - 2.0, pad, 4.0, usableH));
-
-    // Tick marks along track
-    [[[CMTheme textSecondaryColor] colorWithAlphaComponent:0.55] setStroke];
-    CGContextSetLineWidth(ctx, 1.0);
-    for (int i = 0; i <= 10; i++) {
-        CGFloat ty = pad + (usableH * i / 10.0);
-        BOOL major = (i % 5 == 0);
-        CGFloat tw = major ? 16.0 : 8.0;
-        CGContextMoveToPoint(ctx, (w - tw) * 0.5, ty);
-        CGContextAddLineToPoint(ctx, (w + tw) * 0.5, ty);
-    }
-    CGContextStrokePath(ctx);
-
-    // Active fill from bottom to thumb
-    float norm = [self normalizedForZoom:_zoomValue];
-    CGFloat thumbY = pad + (1.0 - norm) * usableH;
-    [[[CMTheme paramAmberColor] colorWithAlphaComponent:0.35] setFill];
-    CGContextFillRect(ctx, CGRectMake(w * 0.5 - 2.0, thumbY, 4.0, (pad + usableH) - thumbY));
-
-    // Tactile amber thumb bar
-    [[CMTheme paramAmberColor] setFill];
-    UIBezierPath *thumb = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(6.0, thumbY - 4.0, w - 12.0, 8.0) cornerRadius:2.0];
-    [thumb fill];
-}
-
-@end
 
 #pragma mark - Vertical Physical Tick Focus Wheel
 
@@ -176,7 +49,7 @@
 
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     CGFloat curY = [touch locationInView:self].y;
-    CGFloat dy = _lastTouchY - curY; // Drag up -> increase focus towards infinity
+    CGFloat dy = _lastTouchY - curY;
     _lastTouchY = curY;
 
     CGFloat sensitivity = _fineMode ? 0.0008 : 0.0028;
@@ -237,17 +110,17 @@
 @property (nonatomic, strong) UIButton *recordButton;
 @property (nonatomic, strong) UIView *recordCore;
 
-// Dedicated Front/Rear + Continuous Stepless Zoom
+// Dedicated Front/Rear + 120Hz Continuous Vertical Zoom Ruler
 @property (nonatomic, strong) UIButton *frontRearButton;
-@property (nonatomic, strong) UILabel *zoomHeaderLabel;
 @property (nonatomic, strong) UILabel *zoomValueLabel;
-@property (nonatomic, strong) CMVerticalZoomSlider *zoomSlider;
+@property (nonatomic, strong) UILabel *lensShortBadge;
+@property (nonatomic, strong) CMZoomRulerView *zoomRuler;
 @property (nonatomic, strong) UIView *quickStopsContainer;
 @property (nonatomic, strong) NSArray<UIButton *> *quickStopButtons;
 @property (nonatomic, copy) NSArray<NSNumber *> *opticalStops;
 @property (nonatomic, assign) BOOL isFrontActive;
 @property (nonatomic, assign) BOOL canFlipFrontRear;
-@property (nonatomic, assign) CFTimeInterval lastZoomDispatchTime;
+@property (nonatomic, assign) CMCameraLensKind activeLensKind;
 
 // Focus
 @property (nonatomic, strong) UILabel *focusHeaderLabel;
@@ -267,7 +140,7 @@
     _currentZoomFactor = 1.0f;
     _currentFocusNormalized = 0.5f;
     _autoFocusEnabled = YES;
-    _opticalStops = @[@1.0];
+    _opticalStops = @[@0.5, @1.0];
 
     _leftDivider = [[UIView alloc] init];
     _leftDivider.backgroundColor = [CMTheme hairlineColor];
@@ -283,10 +156,10 @@
     [_cleanButton addTarget:self action:@selector(handleCleanTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_cleanButton];
 
-    // Large tactile REC button (62x62pt)
+    // Large tactile REC button (60x60pt)
     _recordButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _recordButton.backgroundColor = [CMTheme canvasBlackColor];
-    _recordButton.layer.cornerRadius = 31.0;
+    _recordButton.layer.cornerRadius = 30.0;
     _recordButton.layer.borderWidth = 2.5;
     _recordButton.layer.borderColor = [CMTheme textPrimaryColor].CGColor;
     [_recordButton addTarget:self action:@selector(handleRecordTap) forControlEvents:UIControlEventTouchUpInside];
@@ -312,42 +185,51 @@
     [_frontRearButton addTarget:self action:@selector(handleFrontRearTap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_frontRearButton];
 
-    // Continuous Camera Zoom Section
-    _zoomHeaderLabel = [[UILabel alloc] init];
-    _zoomHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.zoom") color:[CMTheme textSecondaryColor]];
-    _zoomHeaderLabel.textAlignment = NSTextAlignmentCenter;
-    [self addSubview:_zoomHeaderLabel];
-
+    // Live Zoom Readout + Active Lens Short Badge directly above ruler
     _zoomValueLabel = [[UILabel alloc] init];
-    _zoomValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _zoomValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:16.0 weight:UIFontWeightBold];
     _zoomValueLabel.textColor = [CMTheme paramAmberColor];
     _zoomValueLabel.textAlignment = NSTextAlignmentCenter;
     _zoomValueLabel.text = @"1.0x";
     [self addSubview:_zoomValueLabel];
 
-    _zoomSlider = [[CMVerticalZoomSlider alloc] init];
+    _lensShortBadge = [[UILabel alloc] init];
+    _lensShortBadge.font = [CMTheme toolLabelFont];
+    _lensShortBadge.textColor = [CMTheme textSecondaryColor];
+    _lensShortBadge.textAlignment = NSTextAlignmentCenter;
+    _lensShortBadge.text = CML(@"lens.short_wide");
+    [self addSubview:_lensShortBadge];
+
+    // Native 120Hz Continuous Vertical Zoom Ruler (0 drawRect, 0 Metal 120Hz overhead)
+    _zoomRuler = [[CMZoomRulerView alloc] initWithOrientation:CMZoomRulerOrientationVertical];
     __weak typeof(self) weakSelf = self;
-    _zoomSlider.onZoomChanged = ^(float newZoom, BOOL isFinal) {
+    _zoomRuler.onBeginInteraction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && [s.delegate respondsToSelector:@selector(rightControlRailDidBeginZoomInteraction:)]) {
+            [s.delegate rightControlRailDidBeginZoomInteraction:s];
+        }
+    };
+    _zoomRuler.onZoomChanged = ^(float targetZoom) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
-        s->_currentZoomFactor = newZoom;
-        s->_zoomValueLabel.text = [NSString stringWithFormat:@"%.1fx", newZoom];
+        s->_currentZoomFactor = targetZoom;
+        s->_zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", targetZoom];
         [s updateQuickStopHighlights];
-        CFTimeInterval now = CACurrentMediaTime();
-        if (isFinal || (now - s->_lastZoomDispatchTime >= (1.0 / 15.0))) {
-            s->_lastZoomDispatchTime = now;
-            if ([s.delegate respondsToSelector:@selector(rightControlRail:didSelectZoomPreset:)]) {
-                [s.delegate rightControlRail:s didSelectZoomPreset:newZoom];
-            }
+        if ([s.delegate respondsToSelector:@selector(rightControlRail:didUpdateTargetGlobalZoom:)]) {
+            [s.delegate rightControlRail:s didUpdateTargetGlobalZoom:targetZoom];
         }
     };
-    _zoomSlider.onInteractionChanged = ^(BOOL active) {
+    _zoomRuler.onEndInteraction = ^(float finalZoom) {
         __strong typeof(weakSelf) s = weakSelf;
-        if (s && [s.delegate respondsToSelector:@selector(rightControlRail:didChangeInteractiveGestureActive:)]) {
-            [s.delegate rightControlRail:s didChangeInteractiveGestureActive:active];
+        if (!s) return;
+        s->_currentZoomFactor = finalZoom;
+        s->_zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", finalZoom];
+        [s updateQuickStopHighlights];
+        if ([s.delegate respondsToSelector:@selector(rightControlRail:didEndZoomInteractionWithFinalZoom:)]) {
+            [s.delegate rightControlRail:s didEndZoomInteractionWithFinalZoom:finalZoom];
         }
     };
-    [self addSubview:_zoomSlider];
+    [self addSubview:_zoomRuler];
 
     _quickStopsContainer = [[UIView alloc] init];
     [self addSubview:_quickStopsContainer];
@@ -422,6 +304,10 @@
     return self;
 }
 
+- (BOOL)isZoomInteracting {
+    return _zoomRuler.isInteracting;
+}
+
 - (void)rebuildQuickStopButtons {
     for (UIButton *b in _quickStopButtons) [b removeFromSuperview];
     NSMutableArray *arr = [NSMutableArray array];
@@ -459,28 +345,29 @@
     _leftDivider.frame = CGRectMake(0, 0, kCMHairlineWidth, H);
 
     CGFloat y = 8.0;
-    _cleanButton.frame = CGRectMake(pad, y, innerW, 28.0);
-    y += 36.0;
+    _cleanButton.frame = CGRectMake(pad, y, innerW, 26.0);
+    y += 34.0;
 
-    CGFloat recSize = 60.0;
+    CGFloat recSize = 58.0;
     _recordButton.frame = CGRectMake((W - recSize) * 0.5, y, recSize, recSize);
     _recordButton.layer.cornerRadius = recSize * 0.5;
     [self layoutRecordCore];
-    y += recSize + 10.0;
+    y += recSize + 8.0;
 
     // Dedicated Front/Rear flip button
-    _frontRearButton.frame = CGRectMake(pad, y, innerW, 28.0);
-    y += 36.0;
+    _frontRearButton.frame = CGRectMake(pad, y, innerW, 26.0);
+    y += 32.0;
 
-    // Continuous Zoom section
-    _zoomHeaderLabel.frame = CGRectMake(4, y, W - 8, 12);
-    y += 14.0;
-    _zoomValueLabel.frame = CGRectMake(4, y, W - 8, 16);
+    // Live Zoom Readout + Active Lens Short Badge directly above ruler
+    _zoomValueLabel.frame = CGRectMake(2, y, W - 4, 18.0);
     y += 18.0;
+    _lensShortBadge.frame = CGRectMake(4, y, W - 8, 13.0);
+    y += 16.0;
 
-    CGFloat sliderH = 136.0;
-    _zoomSlider.frame = CGRectMake(pad + 6.0, y, innerW - 12.0, sliderH);
-    y += sliderH + 6.0;
+    // 120Hz Continuous Vertical Zoom Ruler
+    CGFloat rulerH = 148.0;
+    _zoomRuler.frame = CGRectMake(pad + 2.0, y, innerW - 4.0, rulerH);
+    y += rulerH + 6.0;
 
     CGFloat stopsH = (_quickStopButtons.count > 1 && !_isFrontActive) ? 24.0 : 0.0;
     _quickStopsContainer.frame = CGRectMake(pad, y, innerW, stopsH);
@@ -491,7 +378,7 @@
         for (NSUInteger i = 0; i < _quickStopButtons.count; i++) {
             _quickStopButtons[i].frame = CGRectMake(i * (bw + gap), 0, bw, stopsH);
         }
-        y += stopsH + 10.0;
+        y += stopsH + 8.0;
     } else {
         y += 6.0;
     }
@@ -499,26 +386,26 @@
     // Focus section
     _focusHeaderLabel.frame = CGRectMake(4, y, W - 8, 12);
     y += 14.0;
-    _afmfButton.frame = CGRectMake(pad, y, innerW, 26.0);
-    y += 28.0;
-    _focusValueLabel.frame = CGRectMake(4, y, W - 8, 14.0);
-    y += 16.0;
+    _afmfButton.frame = CGRectMake(pad, y, innerW, 24.0);
+    y += 26.0;
+    _focusValueLabel.frame = CGRectMake(4, y, W - 8, 13.0);
+    y += 15.0;
 
     CGFloat fineH = 24.0;
-    CGFloat wheelH = MAX(72.0, H - y - fineH - 12.0);
+    CGFloat wheelH = MAX(68.0, H - y - fineH - 10.0);
     _focusWheel.frame = CGRectMake(pad + 2.0, y, innerW - 4.0, wheelH);
-    y += wheelH + 6.0;
+    y += wheelH + 5.0;
     _fineFocusButton.frame = CGRectMake(pad, y, innerW, fineH);
 }
 
 - (void)layoutRecordCore {
     CGFloat s = _recordButton.bounds.size.width;
     if (_isRecording) {
-        CGFloat core = 22.0;
+        CGFloat core = 21.0;
         _recordCore.frame = CGRectMake((s - core) * 0.5, (s - core) * 0.5, core, core);
         _recordCore.layer.cornerRadius = 5.0;
     } else {
-        CGFloat core = 44.0;
+        CGFloat core = 42.0;
         _recordCore.frame = CGRectMake((s - core) * 0.5, (s - core) * 0.5, core, core);
         _recordCore.layer.cornerRadius = core * 0.5;
     }
@@ -529,32 +416,63 @@
 - (void)syncWithCameraState:(CMCameraState *)state {
     if (!state) return;
 
+    BOOL frontChanged = (_isFrontActive != state.isFrontCameraActive);
     _isFrontActive = state.isFrontCameraActive;
     _canFlipFrontRear = (state.hasFrontCamera && state.hasRearCamera);
     _frontRearButton.enabled = _canFlipFrontRear;
     _frontRearButton.alpha = _canFlipFrontRear ? 1.0 : 0.45;
     [self updateFrontRearAppearance];
 
-    // Strict real zoom bounds from active camera side
-    float zMin = fmaxf(0.25f, state.currentZoomMin);
-    float zMax = fmaxf(zMin + 0.1f, state.currentZoomMax);
-    _zoomSlider.minZoom = zMin;
-    _zoomSlider.maxZoom = zMax;
-    if (state.zoomFactor > 0.1f) {
-        self.currentZoomFactor = state.zoomFactor;
+    _activeLensKind = state.activeLens ? state.activeLens.lensKind : CMCameraLensKindUnknown;
+    [self updateLensShortBadge];
+
+    NSArray<NSNumber *> *stops = _isFrontActive ? @[@1.0] : (state.rearOpticalZoomStops ?: @[@1.0]);
+    [_zoomRuler configureMinZoom:state.currentZoomMin
+                         maxZoom:state.currentZoomMax
+                    opticalStops:stops];
+
+    // Never yank readout or ruler while user is actively dragging
+    if (!_zoomRuler.isInteracting && state.zoomFactor > 0.1f) {
+        _currentZoomFactor = state.zoomFactor;
+        [_zoomRuler setZoomFromCamera:state.zoomFactor animated:YES];
+        _zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", state.zoomFactor];
+        [self updateQuickStopHighlights];
     }
 
-    // Dynamic physical optical stops (e.g. @[0.5, 1.0] on iPhone 13)
     NSArray<NSNumber *> *newStops = state.rearOpticalZoomStops ?: @[@1.0];
     if (![newStops isEqualToArray:_opticalStops]) {
         _opticalStops = [newStops copy];
         [self rebuildQuickStopButtons];
-    } else {
+    } else if (frontChanged) {
         [self setNeedsLayout];
     }
 
     self.autoFocusEnabled = state.focusAuto;
     self.currentFocusNormalized = state.focusValue;
+}
+
+- (void)mirrorLiveZoomFromPeer:(float)zoomFactor {
+    if (_zoomRuler.isInteracting) return;
+    _currentZoomFactor = zoomFactor;
+    _zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", zoomFactor];
+    [_zoomRuler setZoomFromUserAction:zoomFactor animated:NO];
+    [self updateQuickStopHighlights];
+}
+
+- (void)updateLensShortBadge {
+    if (_isFrontActive || _activeLensKind == CMCameraLensKindFront) {
+        _lensShortBadge.text = CML(@"lens.front");
+        _lensShortBadge.textColor = [CMTheme paramAmberColor];
+    } else if (_activeLensKind == CMCameraLensKindUltraWide) {
+        _lensShortBadge.text = CML(@"lens.short_ultra_wide");
+        _lensShortBadge.textColor = [CMTheme assistCyanColor];
+    } else if (_activeLensKind == CMCameraLensKindTelephoto) {
+        _lensShortBadge.text = CML(@"lens.short_tele");
+        _lensShortBadge.textColor = [CMTheme textPrimaryColor];
+    } else {
+        _lensShortBadge.text = CML(@"lens.short_wide");
+        _lensShortBadge.textColor = [CMTheme textSecondaryColor];
+    }
 }
 
 - (void)setIsRecording:(BOOL)isRecording {
@@ -574,8 +492,10 @@
 
 - (void)setCurrentZoomFactor:(float)currentZoomFactor {
     _currentZoomFactor = currentZoomFactor;
-    _zoomSlider.zoomValue = currentZoomFactor;
-    _zoomValueLabel.text = [NSString stringWithFormat:@"%.1fx", currentZoomFactor];
+    if (!_zoomRuler.isInteracting) {
+        [_zoomRuler setZoomFromCamera:currentZoomFactor animated:NO];
+        _zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", currentZoomFactor];
+    }
     [self updateQuickStopHighlights];
 }
 
@@ -604,10 +524,10 @@
 }
 
 - (void)reloadLocalizedStrings {
-    _zoomHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.zoom") color:[CMTheme textSecondaryColor]];
     _focusHeaderLabel.attributedText = [CMTheme microLabelString:CML(@"rail.focus") color:[CMTheme textSecondaryColor]];
     [_fineFocusButton setTitle:CML(@"rail.fine") forState:UIControlStateNormal];
     [self updateFrontRearAppearance];
+    [self updateLensShortBadge];
     [self updateAFMFAppearance];
 }
 
@@ -668,9 +588,12 @@
 - (void)handleQuickStopTap:(UIButton *)sender {
     if (sender.tag < 0 || (NSUInteger)sender.tag >= _opticalStops.count) return;
     float targetZoom = _opticalStops[(NSUInteger)sender.tag].floatValue;
-    self.currentZoomFactor = targetZoom;
-    if ([self.delegate respondsToSelector:@selector(rightControlRail:didSelectZoomPreset:)]) {
-        [self.delegate rightControlRail:self didSelectZoomPreset:targetZoom];
+    _currentZoomFactor = targetZoom;
+    _zoomValueLabel.text = [NSString stringWithFormat:@"%.2fx", targetZoom];
+    [_zoomRuler setZoomFromUserAction:targetZoom animated:YES];
+    [self updateQuickStopHighlights];
+    if ([self.delegate respondsToSelector:@selector(rightControlRail:didJumpToGlobalZoom:)]) {
+        [self.delegate rightControlRail:self didJumpToGlobalZoom:targetZoom];
     }
 }
 

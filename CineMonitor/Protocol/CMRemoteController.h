@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import "CMProtocolBridge.h"
 #import "CMCameraState.h"
+#import "CMZoomController.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -45,6 +46,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) id<CMWebRTCTransport> webrtcTransport;
 
 @property (nonatomic, strong, readonly) CMCameraState *cameraState;
+@property (nonatomic, strong, readonly) CMZoomController *zoomController;
 @property (nonatomic, assign, readonly) CMSessionState sessionState;
 @property (nonatomic, assign) BOOL autoReconnect; // Default YES
 @property (nonatomic, assign) CMPreviewProfile previewProfile; // Default CMPreviewProfileAutoCap30
@@ -90,13 +92,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)lockExposureAndFocusAtNormalizedPointX:(float)x y:(float)y;
 - (void)unlockFocusAndExposure;
 
-/// Stepless continuous camera zoom with 80ms coalescing throttle + guaranteed final commit.
-/// Automatically hands off between rear physical lenses (e.g. Wide <-> Ultra-Wide) when needed,
-/// and NEVER switches to the front camera.
+/// Unified bidirectional zoom & lens interaction API (delegates to `zoomController`).
+- (void)beginZoomInteraction;
+- (void)updateTargetGlobalZoom:(float)globalZoom;
+- (void)endZoomInteractionWithFinalGlobalZoom:(float)globalZoom;
+- (void)jumpToGlobalZoom:(float)globalZoom;
+- (void)selectPhysicalLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens;
+- (void)enableAutoLensSwitching;
+
+/// Convenience single-shot zoom (forwards to `zoomController jumpToGlobalZoom:`).
 - (void)setZoomFactor:(float)zoomFactor;
 
-/// Switch to a specific physical cameraId from `cameraState.availableLenses`,
-/// then automatically re-read zoom range, focal length, aperture, focus & exposure ranges.
+/// Switch to a specific physical cameraId from `cameraState.availableLenses`.
 - (void)selectCameraId:(NSString *)cameraId;
 - (void)setActiveCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto;
 

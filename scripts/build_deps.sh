@@ -155,16 +155,16 @@ fetch_and_extract "opus-1.5.2" \
   cmake --install build-ios
 )
 
-echo "=== [6/6] FFmpeg 6.1.2 (LGPL 2.1+, HEVC decoder/parser + ARM64 NEON only) ==="
-FF_TAR="$SRC_CACHE/ffmpeg-6.1.2.tar.xz"
+echo "=== [6/6] FFmpeg 7.1.1 (LGPL 2.1+, HEVC decoder/parser + ARM64 NEON only) ==="
+FF_TAR="$SRC_CACHE/ffmpeg-7.1.1.tar.xz"
 if [ ! -f "$FF_TAR" ]; then
-  echo "  -> Downloading ffmpeg-6.1.2..."
-  curl -fL --retry 3 -o "$FF_TAR" "https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz"
+  echo "  -> Downloading ffmpeg-7.1.1..."
+  curl -fL --retry 3 -o "$FF_TAR" "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz"
 fi
-rm -rf "$SRC_CACHE/ffmpeg-6.1.2"
+rm -rf "$SRC_CACHE/ffmpeg-7.1.1"
 tar -xf "$FF_TAR" -C "$SRC_CACHE"
 (
-  cd "$SRC_CACHE/ffmpeg-6.1.2"
+  cd "$SRC_CACHE/ffmpeg-7.1.1"
   ./configure \
     --prefix="$PREFIX" \
     --enable-cross-compile \

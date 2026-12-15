@@ -80,7 +80,7 @@
 ```bash
 cd .
 
-# 1. 一键交叉编译全部 6 个三方 C 库（mbedtls/libjuice/libsrtp/usrsctp/libopus/FFmpeg 6.1.2 HEVC NEON）
+# 1. 一键交叉编译全部 6 个三方 C 库（mbedtls/libjuice/libsrtp/usrsctp/libopus/FFmpeg 7.1.1 HEVC NEON）
 ./scripts/build_deps.sh
 
 # 2. 全量编译打包正式 IPA（自动打包 zh-Hans.lproj / en.lproj）

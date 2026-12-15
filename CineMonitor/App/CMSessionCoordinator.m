@@ -127,7 +127,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
         NSDictionary<NSString *, NSString *> *bootEnv = [NSProcessInfo processInfo].environment;
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.3 recDiag=%d auto=%d envRec=%s envAuto=%s envHost=%d envPin=%d\n",
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.4 recDiag=%d auto=%d envRec=%s envAuto=%s envHost=%d envPin=%d\n",
                 _recDiagEnabled ? 1 : 0, _recordDiagAuto ? 1 : 0,
                 bootEnv[@"CM_REC_DIAG"] ? "yes" : "no",
                 bootEnv[@"CM_DEBUG_RECORD_DIAG"] ? "yes" : "no",
@@ -136,7 +136,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.4.3 initialized"];
+                                        message:@"CineMonitor v0.4.4 initialized"];
 }
 
 - (void)logLine:(NSString *)line {

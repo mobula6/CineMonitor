@@ -183,11 +183,11 @@ cmake --install build-ios
 
 ---
 
-### 6. `FFmpeg 6.1.2 LTS`（极致精简 LGPL 2.1+，仅 `hevc` 解码器 + ARM64 NEON）
+### 6. `FFmpeg 7.1.1 LTS`（极致精简 LGPL 2.1+，仅 `hevc` 解码器 + ARM64 NEON）
 
 ```bash
-# 下载源码: https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
-cd ffmpeg-6.1.2
+# 下载源码: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+cd ffmpeg-7.1.1
 
 ./configure \
   --target-os=darwin \

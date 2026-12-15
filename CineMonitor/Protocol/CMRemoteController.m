@@ -7,6 +7,7 @@
 #import "CMWebSocketClient.h"
 #import "CMRemoteAuth.h"
 #import <QuartzCore/QuartzCore.h>
+#include <string.h>
 
 static NSString * const kEmptySDPAnswer =
     @"v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE\r\n";
@@ -42,7 +43,21 @@ static const cm_pb_property_id_t kCorePropertyIds[] = {
     CM_PB_PROP_LUT,
 };
 
-@interface CMRemoteController () <CMWebSocketClientDelegate, CMZoomControllerTransport>
+@interface CMRemoteController () <CMWebSocketClientDelegate, CMZoomControllerTransport> {
+    struct {
+        uint64_t totalMessages;
+        uint64_t readPropResp;
+        uint64_t propChanged;
+        uint64_t sdpRequests;
+        uint64_t framesDroppedEvents;
+        uint64_t lastFramesDropped;
+        uint64_t recordingStateMsgs;
+        uint64_t recordingFormatMsgs;
+        uint64_t otherPropMsgs;
+        uint64_t propertyHistogram[64];
+    } _diag;
+    BOOL _diagEnabled;
+}
 
 @property (nonatomic, copy) NSString *controllerName;
 @property (nonatomic, copy) NSString *controllerUUID;
@@ -100,6 +115,8 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
         _pendingWritePropIds = [NSMutableArray array];
         _pendingWritePropByMsgId = [NSMutableDictionary dictionary];
         _reconnectBackoff = 2.0;
+        NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
+        _diagEnabled = [env[@"CM_REC_DIAG"] isEqualToString:@"1"] || [env[@"CM_DEBUG_RECORD_DIAG"] isEqualToString:@"1"];
     }
     return self;
 }
@@ -253,6 +270,12 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
         NSString *type = msg[@"type"];
         NSDictionary *payload = [msg[@"data"] isKindOfClass:[NSDictionary class]] ? msg[@"data"] : @{};
+        if (_diagEnabled && [type isKindOfClass:[NSString class]] &&
+            ([type isEqualToString:@"sdp_offer"] || [type isEqualToString:@"bye_message"])) {
+            id sdpVal = payload[@"value"];
+            NSUInteger sdpLen = [sdpVal isKindOfClass:[NSString class]] ? [(NSString *)sdpVal length] : 0;
+            [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] ws_%@ len=%lu", type, (unsigned long)sdpLen]];
+        }
 
         if ([type isEqualToString:@"hello_response"]) {
             NSDictionary *remoteInfo = [payload[@"info"] isKindOfClass:[NSDictionary class]] ? payload[@"info"] : @{};
@@ -425,6 +448,9 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 }
 
 - (void)handleSubordinateMessage:(const cm_pb_subordinate_msg_t *)m {
+    if (_diagEnabled) {
+        @synchronized(self) { _diag.totalMessages++; }
+    }
     switch (m->kind) {
         case CM_PB_SUB_HEARTBEAT_REQUEST: {
             cm_pb_buf_t buf;
@@ -469,6 +495,19 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
         case CM_PB_SUB_READ_PROPERTY_RESPONSE:
         case CM_PB_SUB_PROPERTY_CHANGED_EVENT: {
+            if (_diagEnabled) {
+                @synchronized(self) {
+                    if (m->kind == CM_PB_SUB_READ_PROPERTY_RESPONSE) _diag.readPropResp++;
+                    else _diag.propChanged++;
+                    if (m->has_property) {
+                        int pid = (int)m->property.id;
+                        if (pid >= 0 && pid < 64) _diag.propertyHistogram[pid]++;
+                        if (pid == CM_PB_PROP_RECORDING_STATE) _diag.recordingStateMsgs++;
+                        else if (pid == CM_PB_PROP_RECORDING_FORMAT) _diag.recordingFormatMsgs++;
+                        else _diag.otherPropMsgs++;
+                    }
+                }
+            }
             if (m->has_property) {
                 [self.cameraState applyDecodedProperty:&m->property];
                 [self.zoomController handleCameraPropertyUpdated:m->property.id];
@@ -559,6 +598,10 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 
         case CM_PB_SUB_WEBRTC_SDP_REQUEST: {
             if (m->sdp_ptr && m->sdp_len > 0) {
+                if (_diagEnabled) {
+                    @synchronized(self) { _diag.sdpRequests++; }
+                    [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] dc_sdp_request msgid=%llu len=%zu", (unsigned long long)m->message_id, m->sdp_len]];
+                }
                 NSString *sdp = [[NSString alloc] initWithBytes:m->sdp_ptr
                                                          length:m->sdp_len
                                                        encoding:NSUTF8StringEncoding];
@@ -566,6 +609,17 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
                     [self.webrtcTransport handleRemoteSDPOffer:sdp forSubordinateMsgId:m->message_id];
                     [self updateSessionState:CMSessionStatePreviewing detail:self.cameraState.deviceName];
                 }
+            }
+            break;
+        }
+
+        case CM_PB_SUB_FRAMES_DROPPED_EVENT: {
+            if (_diagEnabled) {
+                @synchronized(self) {
+                    _diag.framesDroppedEvents++;
+                    _diag.lastFramesDropped = m->frames_dropped;
+                }
+                [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] frames_dropped_event count=%llu", (unsigned long long)m->frames_dropped]];
             }
             break;
         }
@@ -1148,6 +1202,30 @@ static void cm_subordinate_trampoline(const cm_pb_subordinate_msg_t *msg, void *
 }
 
 #pragma mark - Delegate Notifications
+
+- (void)diagEmitEvent:(NSString *)line {
+    CMProtocolDiagLogHandler handler = self.diagEventHandler;
+    if (handler) handler(line);
+}
+
+- (CMProtocolDiagSnapshot)consumeDiagSnapshot {
+    CMProtocolDiagSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    @synchronized(self) {
+        snap.totalMessages = _diag.totalMessages;
+        snap.readPropResp = _diag.readPropResp;
+        snap.propChanged = _diag.propChanged;
+        snap.sdpRequests = _diag.sdpRequests;
+        snap.framesDroppedEvents = _diag.framesDroppedEvents;
+        snap.lastFramesDropped = _diag.lastFramesDropped;
+        snap.recordingStateMsgs = _diag.recordingStateMsgs;
+        snap.recordingFormatMsgs = _diag.recordingFormatMsgs;
+        snap.otherPropMsgs = _diag.otherPropMsgs;
+        memcpy(snap.propertyHistogram, _diag.propertyHistogram, sizeof(snap.propertyHistogram));
+        memset(&_diag, 0, sizeof(_diag));
+    }
+    return snap;
+}
 
 - (void)updateSessionState:(CMSessionState)state detail:(nullable NSString *)detail {
     self.sessionState = state;

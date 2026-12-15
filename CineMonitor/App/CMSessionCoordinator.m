@@ -27,6 +27,7 @@
 @property (nonatomic, copy, nullable) NSString *pendingDeviceName;
 
 @property (nonatomic, strong, nullable) dispatch_source_t perfTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t diagMainTimer;
 @property (nonatomic, assign) uint64_t totalFramesRx;
 @property (nonatomic, assign) uint64_t intervalFramesRx;
 @property (nonatomic, assign) double intervalPushMsSum;
@@ -35,6 +36,19 @@
 @property (nonatomic, assign) int lastVideoHeight;
 @property (nonatomic, assign) FILE *perfLogFile;
 @property (nonatomic, assign) NSInteger writeFailCount;
+
+// Recording-stutter diagnostics (opt-in via CM_REC_DIAG=1 / CM_DEBUG_RECORD_DIAG=1)
+@property (nonatomic, assign) BOOL recDiagEnabled;
+@property (nonatomic, assign) BOOL recordDiagAuto;
+@property (nonatomic, assign) BOOL recordDiagStarted;
+@property (nonatomic, assign) uint64_t recordDiagGen;
+@property (nonatomic, assign) BOOL recordDiagWeStartedRecording;
+@property (nonatomic, assign) BOOL recordDiagStopped;
+@property (nonatomic, assign) BOOL lastRecDiagRecordingState;
+@property (nonatomic, assign) uint64_t diagHudCalls;
+@property (nonatomic, assign) double diagHudTotalMs;
+@property (nonatomic, assign) double diagHudMaxMs;
+@property (nonatomic, assign) double diagMainLagMaxMs;
 
 @end
 
@@ -65,6 +79,11 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _bonjour = [[CMBonjourDiscovery alloc] init];
     _bonjour.delegate = self;
 
+    NSDictionary<NSString *, NSString *> *diagEnv = [NSProcessInfo processInfo].environment;
+    _recDiagEnabled = [diagEnv[@"CM_REC_DIAG"] isEqualToString:@"1"] ||
+                      [diagEnv[@"CM_DEBUG_RECORD_DIAG"] isEqualToString:@"1"];
+    _recordDiagAuto = [diagEnv[@"CM_DEBUG_RECORD_DIAG"] isEqualToString:@"1"];
+
     _webrtcEngine = [[CMWebRTCEngine alloc] init];
     _webrtcEngine.audioEngine.monitorVolume = monitorVC.monitorVolume;
     [_webrtcEngine setAudioMuted:monitorVC.audioMuted];
@@ -81,6 +100,19 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _remoteController.webrtcTransport = _webrtcEngine;
     _webrtcEngine.transportDelegate = _remoteController;
 
+    if (_recDiagEnabled) {
+        __weak typeof(self) weakSelf = self;
+        _webrtcEngine.diagEventHandler = ^(NSString *message) {
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s logLine:message];
+        };
+        _remoteController.diagEventHandler = ^(NSString *message) {
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s logLine:message];
+        };
+        [self startDiagMainLagProbe];
+    }
+
     [self openPerfLog];
     [self wireMediaCallbacks];
     [self startPerfTimer];
@@ -94,18 +126,27 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _perfLogFile = fopen(logPath.UTF8String, "w");
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.2 session coordinator initialized\n");
+        NSDictionary<NSString *, NSString *> *bootEnv = [NSProcessInfo processInfo].environment;
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.3 recDiag=%d auto=%d envRec=%s envAuto=%s envHost=%d envPin=%d\n",
+                _recDiagEnabled ? 1 : 0, _recordDiagAuto ? 1 : 0,
+                bootEnv[@"CM_REC_DIAG"] ? "yes" : "no",
+                bootEnv[@"CM_DEBUG_RECORD_DIAG"] ? "yes" : "no",
+                bootEnv[@"CM_DEBUG_HOST"].length > 0 ? 1 : 0,
+                bootEnv[@"CM_DEBUG_PIN"].length > 0 ? 1 : 0);
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.4.2 initialized"];
+                                        message:@"CineMonitor v0.4.3 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
-    if (_perfLogFile) {
-        fprintf(_perfLogFile, "%s\n", line.UTF8String);
+    if (!line) return;
+    @synchronized(self) {
+        if (_perfLogFile) {
+            fprintf(_perfLogFile, "%s\n", line.UTF8String);
+        }
+        fprintf(stderr, "%s\n", line.UTF8String);
     }
-    fprintf(stderr, "%s\n", line.UTF8String);
 }
 
 - (void)wireMediaCallbacks {
@@ -296,6 +337,9 @@ static NSString *CMSessionStateName(CMSessionState state) {
             (unsigned long long)p.audioUnderruns,
             (unsigned long long)p.audioOverruns];
         [s logLine:line];
+        if (s.recDiagEnabled) {
+            [s emitRecDiagLine];
+        }
     });
     dispatch_resume(_perfTimer);
 }
@@ -327,8 +371,17 @@ static NSString *CMSessionStateName(CMSessionState state) {
 }
 
 - (void)shutdownCleanly {
+    if (_recordDiagWeStartedRecording && !_recordDiagStopped) {
+        _recordDiagStopped = YES;
+        [self logLine:@"[DIAG_SAFETY_STOP] shutdown_before_stop"];
+        [self.remoteController stopRecording];
+    }
     [self.bonjour stopDiscovery];
     [self.remoteController disconnectCleanly:YES];
+    if (_diagMainTimer) {
+        dispatch_source_cancel(_diagMainTimer);
+        _diagMainTimer = nil;
+    }
     if (_perfTimer) {
         dispatch_source_cancel(_perfTimer);
         _perfTimer = nil;
@@ -339,7 +392,73 @@ static NSString *CMSessionStateName(CMSessionState state) {
     }
 }
 
+- (void)startDiagMainLagProbe {
+    if (!_recDiagEnabled || _diagMainTimer) return;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    _diagMainTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(_diagMainTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)),
+                              (uint64_t)(100 * NSEC_PER_MSEC),
+                              (uint64_t)(10 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_diagMainTimer, ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        CFTimeInterval t0 = CACurrentMediaTime();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            double lagMs = (CACurrentMediaTime() - t0) * 1000.0;
+            @synchronized(s) {
+                if (lagMs > s.diagMainLagMaxMs) s.diagMainLagMaxMs = lagMs;
+            }
+        });
+    });
+    dispatch_resume(_diagMainTimer);
+}
+
+- (void)emitRecDiagLine {
+    CMMediaDiagSnapshot m = [self.webrtcEngine consumeDiagSnapshot];
+    CMProtocolDiagSnapshot p = [self.remoteController consumeDiagSnapshot];
+    uint64_t hudCalls = 0;
+    double hudAvgMs = 0.0, hudMaxMs = 0.0, mainLagMaxMs = 0.0;
+    @synchronized(self) {
+        hudCalls = _diagHudCalls;
+        hudAvgMs = (_diagHudCalls > 0) ? (_diagHudTotalMs / (double)_diagHudCalls) : 0.0;
+        hudMaxMs = _diagHudMaxMs;
+        mainLagMaxMs = _diagMainLagMaxMs;
+        _diagHudCalls = 0;
+        _diagHudTotalMs = 0.0;
+        _diagHudMaxMs = 0.0;
+        _diagMainLagMaxMs = 0.0;
+    }
+    NSMutableString *hist = [NSMutableString string];
+    for (int i = 0; i < 64; i++) {
+        if (p.propertyHistogram[i] > 0) {
+            [hist appendFormat:@"%d:%llu,", i, (unsigned long long)p.propertyHistogram[i]];
+        }
+    }
+    double avgAuBytes = (m.auCount > 0) ? ((double)m.auBytesSum / (double)m.auCount) : 0.0;
+    NSString *line = [NSString stringWithFormat:
+        @"[DIAG] hud(calls=%llu avg_ms=%.2f max_ms=%.2f) main_lag_max_ms=%.2f "
+         "dc(total=%llu read=%llu chg=%llu recState=%llu recFmt=%llu other=%llu framesDropEvt=%llu lastFramesDrop=%llu sdpReq=%llu) "
+         "ph[%@] stream(ssrcChg=%llu ptChg=%llu seqReset=%llu srtpFail=%llu replayOld=%llu sdpReneg=%llu decReset=%llu bp=%llu engPli=%llu resChg=%llu) "
+         "mq(samples=%llu avg_ms=%.2f max_ms=%.2f) au(cnt=%llu avgB=%.0f maxB=%u maxPending=%u lastDropPending=%u lastDropB=%u) "
+         "now(ssrc=%u seq=%d pt=%d)",
+        (unsigned long long)hudCalls, hudAvgMs, hudMaxMs, mainLagMaxMs,
+        (unsigned long long)p.totalMessages, (unsigned long long)p.readPropResp, (unsigned long long)p.propChanged,
+        (unsigned long long)p.recordingStateMsgs, (unsigned long long)p.recordingFormatMsgs, (unsigned long long)p.otherPropMsgs,
+        (unsigned long long)p.framesDroppedEvents, (unsigned long long)p.lastFramesDropped, (unsigned long long)p.sdpRequests,
+        hist.length ? hist : @"-",
+        (unsigned long long)m.ssrcChanges, (unsigned long long)m.payloadTypeChanges, (unsigned long long)m.seqResets,
+        (unsigned long long)m.srtpFailCount, (unsigned long long)m.srtpReplayOldCount, (unsigned long long)m.sdpRenegotiations,
+        (unsigned long long)m.decoderResets, (unsigned long long)m.bpDrops, (unsigned long long)m.enginePliSent,
+        (unsigned long long)m.resChanges, (unsigned long long)m.mediaQueueSamples, m.mediaQueueWaitAvgMs, m.mediaQueueWaitMaxMs,
+        (unsigned long long)m.auCount, avgAuBytes, m.maxAuBytes, m.maxPending, m.lastDropPending, m.lastDropAuBytes,
+        m.lastSsrc, m.lastSeq, m.lastVideoPt];
+    [self logLine:line];
+}
+
 - (void)refreshHUD {
+    CFTimeInterval diagT0 = _recDiagEnabled ? CACurrentMediaTime() : 0.0;
     CMMediaStats st = self.latestStats;
     double bitrateMbps = (st.videoBitrateKbps + st.audioBitrateKbps) / 1000.0;
     [self.monitorViewController updateWithCameraState:self.remoteController.cameraState
@@ -348,6 +467,125 @@ static NSString *CMSessionStateName(CMSessionState state) {
                                           bitrateMbps:bitrateMbps
                                           receivedFPS:st.videoFps
                                      reconnectAttempt:self.reconnectAttempt];
+    if (_recDiagEnabled) {
+        double ms = (CACurrentMediaTime() - diagT0) * 1000.0;
+        @synchronized(self) {
+            _diagHudCalls++;
+            _diagHudTotalMs += ms;
+            if (ms > _diagHudMaxMs) _diagHudMaxMs = ms;
+        }
+    }
+}
+
+#pragma mark - Recording-stutter automated diagnostic sequence (CM_DEBUG_RECORD_DIAG=1)
+
+- (void)maybeStartRecordDiagOnPreviewing {
+    if (!_recordDiagAuto || _recordDiagStarted) return;
+    _recordDiagStarted = YES;
+    _recordDiagGen++;
+    uint64_t gen = _recordDiagGen;
+    [self logLine:[NSString stringWithFormat:@"[DIAG_PHASE] previewing_wait gen=%llu", (unsigned long long)gen]];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf recordDiagBeginIdleWithGen:gen];
+    });
+}
+
+- (void)recordDiagBeginIdleWithGen:(uint64_t)gen {
+    if (gen != _recordDiagGen) return;
+    if (_latestSessionState != CMSessionStatePreviewing) {
+        [self logLine:[NSString stringWithFormat:@"[DIAG_ABORT] not_previewing state=%ld", (long)_latestSessionState]];
+        return;
+    }
+    if (self.remoteController.cameraState.isRecording) {
+        [self logLine:@"[DIAG_ABORT] camera_already_recording"];
+        return;
+    }
+    [self logLine:@"[DIAG_PHASE] idle_start"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf recordDiagBeginRecordingWithGen:gen];
+    });
+}
+
+- (void)recordDiagBeginRecordingWithGen:(uint64_t)gen {
+    if (gen != _recordDiagGen) return;
+    if (_latestSessionState != CMSessionStatePreviewing) {
+        [self logLine:[NSString stringWithFormat:@"[DIAG_ABORT] not_previewing_before_rec state=%ld", (long)_latestSessionState]];
+        return;
+    }
+    if (self.remoteController.cameraState.isRecording) {
+        [self logLine:@"[DIAG_ABORT] camera_already_recording_before_rec"];
+        return;
+    }
+    [self logLine:@"[DIAG_PHASE] rec_start"];
+    _recordDiagWeStartedRecording = YES;
+    _recordDiagStopped = NO;
+    [self.remoteController startRecordingWithDimScreen:NO];
+    __weak typeof(self) weakSelf = self;
+    // Safety net: never leave the phone recording if confirmation/stop path fails.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || gen != s.recordDiagGen) return;
+        if (s.recordDiagWeStartedRecording && !s.recordDiagStopped) {
+            s.recordDiagStopped = YES;
+            [s logLine:@"[DIAG_SAFETY_STOP] rec_safety_timeout"];
+            [s.remoteController stopRecording];
+        }
+    });
+    [self recordDiagWaitRecording:YES retries:20 gen:gen];
+}
+
+- (void)recordDiagWaitRecording:(BOOL)want retries:(int)retries gen:(uint64_t)gen {
+    if (gen != _recordDiagGen) return;
+    BOOL actual = self.remoteController.cameraState.isRecording;
+    if (actual == want) {
+        __weak typeof(self) weakSelf = self;
+        if (want) {
+            [self logLine:@"[DIAG_PHASE] rec_confirmed"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf recordDiagEndRecordingWithGen:gen];
+            });
+        } else {
+            _recordDiagStopped = YES;
+            [self logLine:@"[DIAG_PHASE] stop_confirmed"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s || gen != s.recordDiagGen) return;
+                [s logLine:@"[DIAG_PHASE] diag_done"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [s.remoteController disconnectCleanly:YES];
+                });
+            });
+        }
+        return;
+    }
+    if (retries <= 0) {
+        if (want) {
+            [self logLine:@"[DIAG_ABORT] rec_confirm_timeout"];
+            if (!_recordDiagStopped) {
+                _recordDiagStopped = YES;
+                [self.remoteController stopRecording];
+            }
+        } else {
+            [self logLine:@"[DIAG_ABORT] stop_confirm_timeout"];
+            _recordDiagStopped = YES;
+        }
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [weakSelf recordDiagWaitRecording:want retries:retries - 1 gen:gen];
+    });
+}
+
+- (void)recordDiagEndRecordingWithGen:(uint64_t)gen {
+    if (gen != _recordDiagGen) return;
+    if (!_recordDiagWeStartedRecording || _recordDiagStopped) return;
+    [self logLine:@"[DIAG_PHASE] rec_end"];
+    _recordDiagStopped = YES;
+    [self.remoteController stopRecording];
+    [self recordDiagWaitRecording:NO retries:20 gen:gen];
 }
 
 #pragma mark - CMBonjourDiscoveryDelegate
@@ -415,12 +653,20 @@ static NSString *CMSessionStateName(CMSessionState state) {
         }
         [self refreshHUD];
         [self publishDiagnosticSnapshot];
+        if (state == CMSessionStatePreviewing) {
+            [self maybeStartRecordDiagOnPreviewing];
+        }
     });
 }
 
 - (void)remoteController:(CMRemoteController *)controller
           didUpdateState:(CMCameraState *)cameraState
               propertyId:(cm_pb_property_id_t)propertyId {
+    if (_recDiagEnabled && cameraState.isRecording != _lastRecDiagRecordingState) {
+        _lastRecDiagRecordingState = cameraState.isRecording;
+        [self logLine:[NSString stringWithFormat:@"[DIAG_EVT] rec_state isRecording=%d timecode=%@",
+                       cameraState.isRecording ? 1 : 0, cameraState.formattedTimecode ?: @"--"]];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshHUD];
     });

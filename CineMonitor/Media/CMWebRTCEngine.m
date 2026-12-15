@@ -45,6 +45,15 @@ static uint64_t cm_webrtc_now_ms(void) {
     return (t * tb.numer / tb.denom) / 1000000ULL;
 }
 
+static uint64_t cm_webrtc_now_us(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer / tb.denom) / 1000ULL;
+}
+
 static NSString *cm_state_string(CMWebRTCState st) {
     switch (st) {
         case CMWebRTCStateIdle:          return @"new";
@@ -326,6 +335,40 @@ static int cm_usrsctp_global_refs = 0;
     NSString *_dbgLogPath;
     FILE     *_hevcDumpFile;
 
+    // Recording-stutter diagnostics (CM_REC_DIAG=1 / CM_DEBUG_RECORD_DIAG=1)
+    uint64_t _diagSsrcChanges;
+    uint64_t _diagPayloadTypeChanges;
+    uint64_t _diagSeqResets;
+    uint64_t _diagSrtpFailCount;
+    uint64_t _diagSrtpReplayOldCount;
+    uint64_t _diagSdpRenegotiations;
+    uint64_t _diagDecoderResets;
+    uint64_t _diagBpDrops;
+    uint64_t _diagEnginePliSent;
+    uint64_t _diagResChanges;
+    uint64_t _diagMqSamples;
+    double   _diagMqWaitSumMs;
+    double   _diagMqWaitMaxMs;
+    uint32_t _diagMaxPending;
+    uint32_t _diagMaxAuBytes;
+    uint64_t _diagAuBytesSum;
+    uint64_t _diagAuCount;
+    uint32_t _diagLastSsrc;
+    int      _diagLastVideoPt;
+    int      _diagLastSeq;
+    uint32_t _diagLastDropPending;
+    uint32_t _diagLastDropAuBytes;
+    uint32_t _diagLastResW;
+    uint32_t _diagLastResH;
+    uint64_t _diagLastSrtpFailLogMs;
+    uint64_t _diagLastBpLogMs;
+    uint64_t _diagLastSeqResetLogMs;
+
+    // Backpressure tuning (fixes recording-induced 30->48/60fps transient false drops)
+    int32_t _bpDropThreshold;
+    int32_t _bpDropStreakNeeded;
+    int32_t _bpOverStreak;
+
     BOOL _dtlsConnected;
     BOOL _isDTLSClient;
     BOOL _dataChannelOpen;
@@ -373,10 +416,11 @@ static int cm_usrsctp_global_refs = 0;
                     rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe;
 - (void)onRequestPLIForSSRC:(uint32_t)mediaSSRC;
 - (void)onOpusPacket:(const uint8_t *)data len:(size_t)len;
+- (void)diagEmitEvent:(NSString *)line;
 #if CM_HAS_WEBRTC_DEPS
 - (void)stepDTLSHandshake;
 - (void)resetInboundSRTPForRenegotiation;
-- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len;
+- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len enqueueUs:(uint64_t)enqueueUs;
 #endif
 @end
 
@@ -591,9 +635,10 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     (void)agent;
     if (!data || size == 0) return;
     CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)user_ptr;
+    uint64_t enqueueUs = cm_webrtc_now_us();
     NSData *pkt = [NSData dataWithBytes:data length:size];
     dispatch_async(engine->_mediaQueue, ^{
-        [engine handleIncomingUDPPacket:(const uint8_t *)pkt.bytes length:pkt.length];
+        [engine handleIncomingUDPPacket:(const uint8_t *)pkt.bytes length:pkt.length enqueueUs:enqueueUs];
     });
 }
 
@@ -635,6 +680,11 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         _activeVideoCodec = CMMediaVideoCodecUnknown;
         _primaryAppMid    = @"application0";
         _dbgLastPt        = -1;
+        _diagLastVideoPt  = -1;
+        _diagLastSeq      = -1;
+        _bpDropThreshold  = 12;
+        _bpDropStreakNeeded = 3;
+        _bpOverStreak     = 0;
 
         // Only open 1Hz disk debug log when explicitly opted-in via CM_MEDIA_DBG_LOG=1
         // (avoids unnecessary 1Hz NAND flash wakeups during multi-hour production shoots).
@@ -658,11 +708,20 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 
         // Runtime A/B configuration via environment variables
         NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
-        uint32_t reorderSlots = 32;
-        uint32_t reorderMs    = 20;
+        uint32_t reorderSlots = 64;
+        uint32_t reorderMs    = 40;
         if (env[@"CM_REORDER_SLOTS"].length > 0) reorderSlots = (uint32_t)env[@"CM_REORDER_SLOTS"].intValue;
         if (env[@"CM_REORDER_MS"].length > 0)    reorderMs    = (uint32_t)env[@"CM_REORDER_MS"].intValue;
         cm_h265_depack_configure(_h265Depack, reorderSlots, reorderMs);
+
+        if (env[@"CM_BP_MAX_PENDING"].length > 0) {
+            int v = env[@"CM_BP_MAX_PENDING"].intValue;
+            if (v >= 4 && v <= 32) _bpDropThreshold = v;
+        }
+        if (env[@"CM_BP_DROP_STREAK"].length > 0) {
+            int v = env[@"CM_BP_DROP_STREAK"].intValue;
+            if (v >= 1 && v <= 10) _bpDropStreakNeeded = v;
+        }
 
         NSString *dumpPath = env[@"CM_DUMP_HEVC_PATH"];
         if (dumpPath.length > 0) {
@@ -715,6 +774,7 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 // ============================================================================
 
 - (BOOL)preparePeerConnectionWithError:(NSError * _Nullable * _Nullable)error {
+    [self diagEmitEvent:@"[DIAG_EVT] peer_prepare_start"];
     _localIceUfrag = [NSString stringWithFormat:@"cm%08x", arc4random()];
     _localIcePwd   = [NSString stringWithFormat:@"%08x%08x%08x", arc4random(), arc4random(), arc4random()];
     _localFingerprint = @"00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
@@ -728,8 +788,10 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
     cm_usrsctp_global_refs++;
 
     if (![self setupSelfSignedRSACertificateWithError:error]) {
+        [self diagEmitEvent:@"[DIAG_EVT] peer_prepare_cert_failed"];
         return NO;
     }
+    [self diagEmitEvent:@"[DIAG_EVT] peer_prepare_cert_ok"];
 
     juice_config_t jcfg;
     memset(&jcfg, 0, sizeof(jcfg));
@@ -761,6 +823,7 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 #endif
 
     [self startStatsTimer];
+    [self diagEmitEvent:@"[DIAG_EVT] peer_prepare_ready"];
     return YES;
 }
 
@@ -915,6 +978,8 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
     [self runOnMediaQueueSync:^{
         uint64_t nowMs = cm_webrtc_now_ms();
         self->_lastRenegotiationMs = nowMs;
+        self->_diagDecoderResets++;
+        [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] preview_renegotiation_prepare nowMs=%llu", (unsigned long long)nowMs]];
         self->_remoteVideoSSRC = 0;
         self->_renegotiationNeedsPLI = YES;
         atomic_store_explicit(&self->_awaitingRenegotiationFrame, true, memory_order_relaxed);
@@ -976,9 +1041,14 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
     [self runOnMediaQueueSync:^{
         uint64_t nowMs = cm_webrtc_now_ms();
         BOOL isRenegotiation = self->_dtlsConnected;
+        if (isRenegotiation) {
+            self->_diagSdpRenegotiations++;
+            [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] sdp_offer_received sections=%d activeVideoIdx=%d codec=%ld", parsed.sectionCount, activeVideoIdx, (long)self->_activeVideoCodec]];
+        }
         if (activeVideoIdx >= 0) {
             CMParsedMediaSection *vsec = &parsed.sections[activeVideoIdx];
             self->_lastRenegotiationMs = nowMs;
+            self->_diagDecoderResets++;
             self->_remoteVideoSSRC = 0;
             self->_renegotiationNeedsPLI = YES;
             atomic_store_explicit(&self->_awaitingRenegotiationFrame, true, memory_order_relaxed);
@@ -1003,6 +1073,7 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 #endif
         } else if (isRenegotiation) {
             self->_videoPayloadType = -1;
+            self->_diagDecoderResets++;
             cm_h265_depack_reset_for_renegotiation(self->_h265Depack, nowMs);
             dispatch_async(self->_decodeQueue, ^{
                 [self->_videoDecoder reset];
@@ -1183,18 +1254,44 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
     }
 }
 
+- (void)diagEmitEvent:(NSString *)line {
+    CMMediaDiagLogHandler handler = self.diagEventHandler;
+    if (handler) handler(line);
+}
+
 - (void)onH265FrameAnnexB:(const uint8_t *)annexb len:(size_t)len
                     rtpTS:(uint32_t)rtpTS isKeyframe:(BOOL)isKeyframe {
     _dbgH265AuOut++;
+    _diagAuCount++;
+    _diagAuBytesSum += (uint64_t)len;
+    if ((uint32_t)len > _diagMaxAuBytes) _diagMaxAuBytes = (uint32_t)len;
     if (_hevcDumpFile && annexb && len > 0) {
         fwrite(annexb, 1, len, _hevcDumpFile);
     }
-    // Live-first backpressure: threshold >=4 frames (~66ms @ 60fps, ~133ms @ 30fps) avoids
-    // false PLI triggers during 60fps bursts on A10X while still preventing latency buildup.
+    // Latency-safe backpressure: recording start can transiently switch the camera preview
+    // from 30fps/6Mbps to ~48-60fps/9-10Mbps (and emit large IDR frames). The old pending>=4
+    // rule fired on the first transient burst and forced wait-IRAP + PLI, collapsing the preview
+    // to ~4fps in a self-sustaining loop. Allow a bounded queue (default 12 frames) and require
+    // several consecutive over-threshold AUs before treating it as genuine sustained overload.
     int32_t pending = atomic_load_explicit(&_pendingDecodeFrames, memory_order_relaxed);
-    if (pending >= 4 && !isKeyframe) {
+    if ((uint32_t)pending > _diagMaxPending) _diagMaxPending = (uint32_t)pending;
+    if (!isKeyframe && pending >= _bpDropThreshold) {
+        _bpOverStreak++;
+    } else {
+        _bpOverStreak = 0;
+    }
+    if (!isKeyframe && pending >= _bpDropThreshold && _bpOverStreak >= _bpDropStreakNeeded) {
+        _bpOverStreak = 0;
         _auDroppedBackpressure++;
-        cm_h265_depack_force_wait_irap(_h265Depack, cm_webrtc_now_ms());
+        _diagBpDrops++;
+        _diagLastDropPending = (uint32_t)pending;
+        _diagLastDropAuBytes = (uint32_t)len;
+        uint64_t nowMs = cm_webrtc_now_ms();
+        if (nowMs >= _diagLastBpLogMs + 1000) {
+            _diagLastBpLogMs = nowMs;
+            [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] bp_drop pending=%d threshold=%d streak=%d isKey=%d auBytes=%zu", pending, _bpDropThreshold, _bpDropStreakNeeded, isKeyframe ? 1 : 0, len]];
+        }
+        cm_h265_depack_force_wait_irap(_h265Depack, nowMs);
         [_videoDecoder markNeedsKeyframe];
         [self requestKeyFrame];
         return;
@@ -1225,6 +1322,7 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 
 - (void)onRequestPLIForSSRC:(uint32_t)mediaSSRC {
 #if CM_HAS_WEBRTC_DEPS
+    _diagEnginePliSent++;
     if (!_srtpReady || !_srtpOut || !_juice) {
         return;
     }
@@ -1326,6 +1424,17 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         st.activeVideoCodec  = strongSelf->_activeVideoCodec;
         st.pipeline          = pipe;
 
+        uint32_t decW = strongSelf->_videoDecoder.videoWidth;
+        uint32_t decH = strongSelf->_videoDecoder.videoHeight;
+        if (decW > 0 && decH > 0) {
+            if (strongSelf->_diagLastResW != 0 && (decW != strongSelf->_diagLastResW || decH != strongSelf->_diagLastResH)) {
+                strongSelf->_diagResChanges++;
+                [strongSelf diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] resolution_change %ux%u -> %ux%u", strongSelf->_diagLastResW, strongSelf->_diagLastResH, decW, decH]];
+            }
+            strongSelf->_diagLastResW = decW;
+            strongSelf->_diagLastResH = decH;
+        }
+
         strongSelf->_framesInWindow = 0;
         strongSelf->_videoBytesInWindow = 0;
         strongSelf->_audioBytesInWindow = 0;
@@ -1370,6 +1479,54 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         }
     });
     dispatch_resume(_statsTimer);
+}
+
+- (CMMediaDiagSnapshot)consumeDiagSnapshot {
+    __block CMMediaDiagSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    [self runOnMediaQueueSync:^{
+        snap.ssrcChanges = self->_diagSsrcChanges;
+        snap.payloadTypeChanges = self->_diagPayloadTypeChanges;
+        snap.seqResets = self->_diagSeqResets;
+        snap.srtpFailCount = self->_diagSrtpFailCount;
+        snap.srtpReplayOldCount = self->_diagSrtpReplayOldCount;
+        snap.sdpRenegotiations = self->_diagSdpRenegotiations;
+        snap.decoderResets = self->_diagDecoderResets;
+        snap.bpDrops = self->_diagBpDrops;
+        snap.enginePliSent = self->_diagEnginePliSent;
+        snap.resChanges = self->_diagResChanges;
+        snap.mediaQueueSamples = self->_diagMqSamples;
+        snap.mediaQueueWaitAvgMs = (self->_diagMqSamples > 0) ? (self->_diagMqWaitSumMs / (double)self->_diagMqSamples) : 0.0;
+        snap.mediaQueueWaitMaxMs = self->_diagMqWaitMaxMs;
+        snap.lastSsrc = self->_diagLastSsrc;
+        snap.lastSeq = self->_diagLastSeq;
+        snap.lastVideoPt = self->_diagLastVideoPt;
+        snap.maxPending = self->_diagMaxPending;
+        snap.maxAuBytes = self->_diagMaxAuBytes;
+        snap.auBytesSum = self->_diagAuBytesSum;
+        snap.auCount = self->_diagAuCount;
+        snap.lastDropPending = self->_diagLastDropPending;
+        snap.lastDropAuBytes = self->_diagLastDropAuBytes;
+
+        self->_diagSsrcChanges = 0;
+        self->_diagPayloadTypeChanges = 0;
+        self->_diagSeqResets = 0;
+        self->_diagSrtpFailCount = 0;
+        self->_diagSrtpReplayOldCount = 0;
+        self->_diagSdpRenegotiations = 0;
+        self->_diagDecoderResets = 0;
+        self->_diagBpDrops = 0;
+        self->_diagEnginePliSent = 0;
+        self->_diagResChanges = 0;
+        self->_diagMqSamples = 0;
+        self->_diagMqWaitSumMs = 0.0;
+        self->_diagMqWaitMaxMs = 0.0;
+        self->_diagMaxPending = 0;
+        self->_diagMaxAuBytes = 0;
+        self->_diagAuBytesSum = 0;
+        self->_diagAuCount = 0;
+    }];
+    return snap;
 }
 
 #if CM_HAS_WEBRTC_DEPS
@@ -1595,8 +1752,17 @@ fail:
     }
 }
 
-- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len {
+- (void)handleIncomingUDPPacket:(const uint8_t *)data length:(size_t)len enqueueUs:(uint64_t)enqueueUs {
     if (len < 1) return;
+    if (enqueueUs > 0) {
+        uint64_t nowUs = cm_webrtc_now_us();
+        if (nowUs >= enqueueUs) {
+            double waitMs = (double)(nowUs - enqueueUs) / 1000.0;
+            _diagMqSamples++;
+            _diagMqWaitSumMs += waitMs;
+            if (waitMs > _diagMqWaitMaxMs) _diagMqWaitMaxMs = waitMs;
+        }
+    }
     uint8_t b0 = data[0];
 
     // RFC 7983 Demultiplexing: [20..63] -> DTLS, [128..191] -> RTP/RTCP
@@ -1642,6 +1808,13 @@ fail:
         if (srtpErr != srtp_err_status_ok || pktLen < 12) {
             _dbgSrtpFail++;
             _dbgLastSrtpErr = (int)srtpErr;
+            _diagSrtpFailCount++;
+            if (srtpErr == srtp_err_status_replay_old) _diagSrtpReplayOldCount++;
+            uint64_t nowMs = cm_webrtc_now_ms();
+            if (nowMs >= _diagLastSrtpFailLogMs + 1000) {
+                _diagLastSrtpFailLogMs = nowMs;
+                [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] srtp_fail err=%d len=%zu", (int)srtpErr, len]];
+            }
             return;
         }
         _dbgSrtpOk++;
@@ -1655,6 +1828,28 @@ fail:
         if (hdr.payload_type == _videoPayloadType) {
             _dbgVideoRtpRx++;
             BOOL ssrcChanged = (_remoteVideoSSRC != 0 && _remoteVideoSSRC != hdr.ssrc);
+            if (ssrcChanged) {
+                _diagSsrcChanges++;
+                [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] ssrc_change old=%u new=%u seq=%u pt=%d", _remoteVideoSSRC, hdr.ssrc, hdr.seq, hdr.payload_type]];
+            }
+            if (_diagLastVideoPt >= 0 && hdr.payload_type != _diagLastVideoPt) {
+                _diagPayloadTypeChanges++;
+                [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] payload_type_change old=%d new=%d", _diagLastVideoPt, hdr.payload_type]];
+            }
+            _diagLastVideoPt = hdr.payload_type;
+            if (!ssrcChanged && _diagLastSsrc == hdr.ssrc && _diagLastSeq >= 0) {
+                int32_t seqDelta = (int32_t)hdr.seq - (int32_t)_diagLastSeq;
+                if (seqDelta < -256 || seqDelta > 1024) {
+                    _diagSeqResets++;
+                    uint64_t nowMs = cm_webrtc_now_ms();
+                    if (nowMs >= _diagLastSeqResetLogMs + 1000) {
+                        _diagLastSeqResetLogMs = nowMs;
+                        [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] seq_jump ssrc=%u prevSeq=%d seq=%u delta=%d", hdr.ssrc, _diagLastSeq, hdr.seq, seqDelta]];
+                    }
+                }
+            }
+            _diagLastSsrc = hdr.ssrc;
+            _diagLastSeq = hdr.seq;
             _remoteVideoSSRC = hdr.ssrc;
             if (_renegotiationNeedsPLI || ssrcChanged) {
                 _renegotiationNeedsPLI = NO;

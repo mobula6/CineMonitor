@@ -17,6 +17,22 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class CMRemoteController;
 
+typedef void (^CMProtocolDiagLogHandler)(NSString *message);
+
+/// Per-second DataChannel/property diagnostics for recording-stutter analysis.
+typedef struct {
+    uint64_t totalMessages;
+    uint64_t readPropResp;
+    uint64_t propChanged;
+    uint64_t sdpRequests;
+    uint64_t framesDroppedEvents;
+    uint64_t lastFramesDropped;
+    uint64_t recordingStateMsgs;
+    uint64_t recordingFormatMsgs;
+    uint64_t otherPropMsgs;
+    uint64_t propertyHistogram[64];
+} CMProtocolDiagSnapshot;
+
 @protocol CMRemoteControllerDelegate <NSObject>
 - (void)remoteController:(CMRemoteController *)controller
           didChangeState:(CMSessionState)state
@@ -129,6 +145,12 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
 - (void)setStabilizationLevel:(int32_t)level;
 - (void)setTorchEnabled:(BOOL)enabled level:(uint32_t)level;
 - (void)setLUTName:(nullable NSString *)lutName display:(BOOL)display record:(BOOL)record;
+
+/// Opt-in diagnostic event sink (wired only when CM_REC_DIAG=1 / CM_DEBUG_RECORD_DIAG=1).
+@property (nonatomic, copy, nullable) CMProtocolDiagLogHandler diagEventHandler;
+
+/// Consume and reset the per-second protocol-layer diagnostics counters (thread-safe).
+- (CMProtocolDiagSnapshot)consumeDiagSnapshot;
 
 @end
 

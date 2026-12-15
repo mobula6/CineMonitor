@@ -21,6 +21,34 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef void (^CMMediaDiagLogHandler)(NSString *message);
+
+/// Per-second diagnostics snapshot for recording-stutter root-cause analysis (CM_REC_DIAG=1).
+typedef struct {
+    uint64_t ssrcChanges;
+    uint64_t payloadTypeChanges;
+    uint64_t seqResets;
+    uint64_t srtpFailCount;
+    uint64_t srtpReplayOldCount;
+    uint64_t sdpRenegotiations;
+    uint64_t decoderResets;
+    uint64_t bpDrops;
+    uint64_t enginePliSent;
+    uint64_t resChanges;
+    uint64_t mediaQueueSamples;
+    double   mediaQueueWaitAvgMs;
+    double   mediaQueueWaitMaxMs;
+    uint32_t lastSsrc;
+    int      lastSeq;
+    int      lastVideoPt;
+    uint32_t maxPending;
+    uint32_t maxAuBytes;
+    uint64_t auBytesSum;
+    uint64_t auCount;
+    uint32_t lastDropPending;
+    uint32_t lastDropAuBytes;
+} CMMediaDiagSnapshot;
+
 @interface CMWebRTCEngine : NSObject <CMWebRTCTransport>
 
 @property (nonatomic, weak, nullable) id<CMWebRTCTransportDelegate> transportDelegate;
@@ -67,6 +95,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Set independent monitor audio playback volume (0.0 to 1.0, zero extra latency).
 - (void)setMonitorVolume:(float)volume;
+
+/// Opt-in diagnostic event sink (only wired when CM_REC_DIAG=1 / CM_DEBUG_RECORD_DIAG=1).
+@property (nonatomic, copy, nullable) CMMediaDiagLogHandler diagEventHandler;
+
+/// Consume and reset the per-second media-layer diagnostics counters (thread-safe).
+- (CMMediaDiagSnapshot)consumeDiagSnapshot;
 
 @end
 

@@ -30,3 +30,7 @@ third_party/ios-arm64/
 *~
 .vscode/
 .idea/
+
+# Python bytecode
+__pycache__/
+*.pyc

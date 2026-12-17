@@ -11,8 +11,8 @@ Features:
 
 Usage:
   python3 tools/probe_bmd.py --discover
-  python3 tools/probe_bmd.py --host 192.168.1.10 --pin <PIN>
-  BMD_PIN=<PIN> python3 tools/probe_bmd.py --host 192.168.1.10 --rest-check
+  python3 tools/probe_bmd.py --host 192.168.0.x --pin <PIN>
+  BMD_PIN=<PIN> python3 tools/probe_bmd.py --host 192.168.0.x --rest-check
 """
 
 import argparse

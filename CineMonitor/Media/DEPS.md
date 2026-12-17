@@ -3,7 +3,7 @@
 > **目标读者**：`ios10-researcher`（Build & Device Engineer）  
 > **宿主机约束**：8GB RAM，无完整 Xcode（仅 CommandLineTools Apple clang 17 + `~/sdk/iPhoneOS10.3.sdk`）  
 > **编译纪律**：**严格串行逐库编译**，每库 `-j2`（或最高 `-j4`），所有产物统一安装至：
-> `./third_party/ios-arm64/`（含 `include/` 与 `lib/*.a`）。
+> `third_party/ios-arm64/`（含 `include/` 与 `lib/*.a`）。
 
 ---
 
@@ -16,7 +16,7 @@
 | **`libsrtp`** | **`v2.6.0`** | 纯 C99 | SRTP / SRTCP 加解密（内置 AES-GCM/CM） | ~220 KB | **BSD-3-Clause** |
 | **`usrsctp`** | **`0.9.5.0`**（或最新 master） | 纯 C99 | SCTP over DTLS（WebRTC DataChannel `signaling-channel`） | ~450 KB | **BSD-3-Clause** |
 | **`libopus`** | **`1.5.2`** | 纯 C89/C99 | 48kHz 立体声 Opus 音频解码 | ~320 KB | **BSD-3-Clause** |
-| **`FFmpeg`（极致精简）** | **`6.1.2` LTS** | C99 + ARM64 NEON ASM | iOS 10.3.3 HEVC 8-bit 1080p30 低延迟软解（仅 `hevc` decoder + parser） | ~3–5 MB | **LGPL 2.1+**（禁 GPL/nonfree） |
+| **`FFmpeg`（极致精简）** | **`7.1.1` LTS** | C99 + ARM64 NEON ASM | iOS 10.3.3 HEVC 8-bit 1080p30 低延迟软解（仅 `hevc` decoder + parser） | ~3–5 MB | **LGPL 2.1+**（禁 GPL/nonfree） |
 
 > **为什么选 `mbedtls 2.28.9 LTS` 而非 3.6？**  
 > `CMWebRTCEngine.m` 直接对接了 `mbedtls 2.28 LTS` 的稳定 API（`mbedtls_ssl_conf_curves`、`mbedtls_ssl_set_export_keys_cb`、`mbedtls_sha256_ret`、`mbedtls_ssl_set_mtu`），且 2.28 LTS 无需 Python `jinja2`/`jsonschema` 生成代码，在纯 CommandLineTools 环境下零依赖一键编过。

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  checks:
+    name: Host Tests & Repository Checks
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Protocol codec tests and fuzz
+        run: |
+          clang -std=c99 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
+            -I CineMonitor/Protocol CineMonitor/Protocol/CMProtobufCodec.c \
+            tools/test_protocol_fuzz.c -o /tmp/test_proto_fuzz
+          /tmp/test_proto_fuzz
+
+      - name: RTP depacketizer tests and fuzz
+        run: |
+          clang -std=c99 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
+            -I CineMonitor/Media CineMonitor/Media/CMRTPDepacketizer.c \
+            tools/test_rtp_depacketizer.c -o /tmp/test_rtp_depack
+          /tmp/test_rtp_depack
+
+      - name: Shell and plist syntax checks
+        run: |
+          bash -n scripts/build.sh scripts/build_deps.sh scripts/deploy.sh
+          plutil -lint Resources/Info.plist
+          python3 -m py_compile tools/analyze_perf_log.py tools/lzssdec.py tools/probe_bmd.py
+
+      - name: Local path and credential leak check
+        run: |
+          if grep -rnE "/[U]sers/|/[V]olumes/|(^|[^A-Za-z0-9])[A-Za-z0-9_@-]+:[A-Za-z0-9_@-]+@github\.com|CM_DEBUG_PIN=[A-Za-z0-9]{4,}|BMD_PIN=[A-Za-z0-9]{4,}" \
+            README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md THIRD_PARTY_NOTICES.md \
+            CineMonitor/ docs/ scripts/ tools/ .github/; then
+            echo "Error: local filesystem path or credential found."
+            exit 1
+          fi

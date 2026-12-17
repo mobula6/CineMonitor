@@ -8,7 +8,7 @@
 
 ## 一、真机硬件与 IOKit 驱动层只读实证
 
-在 USB 连接的本机 iPad Pro 10.5（`Darwin 16.7.0 / xnu-3789.70.16~4/RELEASE_ARM64_T8011`）上，只读执行 `ioreg -w0 -r -c AppleD5500`、`AppleAVE2Driver`、`AppleM2ScalerCSCDriver` 取得以下第一手驱动属性：
+在 USB 连接的 iPad Pro 10.5（`Darwin 16.7.0 / xnu-3789.70.16~4/RELEASE_ARM64_T8011`）上，只读执行 `ioreg -w0 -r -c AppleD5500`、`AppleAVE2Driver`、`AppleM2ScalerCSCDriver` 取得以下第一手驱动属性：
 
 ### 1.1 视频解码器：`vxd@8100000` → `AppleD5500`
 
@@ -58,7 +58,7 @@ iOS 10.3.3 编译入共享缓存的 `AppleD5500-135.4` 仅包含以下源文件�
 2. **是否存在直接调 `AppleD5500` IOKit UserClient 绕过 VideoToolbox 的可能？**
    - **否**。`AppleD5500` 的 `REL_812.0_10_Deva (2016/03/23)` 固件与内核驱动本身就没有暴露 HEVC 解码上下文创建接口；即便通过越狱权限打开 `AppleD5500` UserClient，内核端也没有 HEVC 固件微码与命令解析器可调用。
 3. **是否存在移植 iOS 11 `AppleD5500` kext / 固件的可能？**
-   - **不可行且严禁尝试**。iOS 内核驱动全部静态打包在 `kernelcache` 中并与 XNU 16.7.0（iOS 10）KPI/IOKit ABI 强绑定，无法从 iOS 11（XNU 17.x）动态加载 kext；且越狱社区（包括 Meridian / doubleH3lix / TotallyNotSpyware 等 iOS 10 生态）至今**无任何在 iOS 10 上启用 A10/A10X HEVC 硬解的成功插件或方案**。此外本机为 Tethered 降级设备，任何内核级修改均可能导致不可逆重启锁机。
+   - **不可行且严禁尝试**。iOS 内核驱动全部静态打包在 `kernelcache` 中并与 XNU 16.7.0（iOS 10）KPI/IOKit ABI 强绑定，无法从 iOS 11（XNU 17.x）动态加载 kext；且越狱社区（包括 Meridian / doubleH3lix / TotallyNotSpyware 等 iOS 10 生态）至今**无任何在 iOS 10 上启用 A10/A10X HEVC 硬解的成功插件或方案**。此外测试设备为 Tethered 降级状态，任何内核级修改均可能导致不可逆重启锁机。
 
 ---
 
@@ -71,10 +71,10 @@ iOS 10.3.3 编译入共享缓存的 `AppleD5500-135.4` 仅包含以下源文件�
 | **精简 FFmpeg 6.1.2 `hevc` ARM64 NEON 软解** | ✅ **主力已验证** | A10X 3 核 Hurricane 实测 1080p30 仅占 45–53%/300% CPU、RSS 113.5MB，仍有大幅优化空间 |
 | **VideoToolbox H.264 硬解（若信源支持 H.264）** | ✅ **硬件就绪** | `AppleD5500_H264VideoDecoder` 支持至 4K60 Level 5.2，取决于发射端（如 REST+SRT 或 H.264 源）能否输出 H.264 |
 
-> **附：本机 UDP 接收缓冲内核参数实测（同步为 v0.3.0 性能排查提供依据）**  
-> 本机 `sysctl` 实测：`kern.ipc.maxsockbuf = 4194304`（4 MiB）、`net.inet.udp.recvspace = 196724`（192 KiB）、`net.inet.udp.maxdgram = 9216`。核查 `/tmp/cine_deps_src/libjuice-1.5.2/src/udp.c:82-84` 确认 `libjuice` 默认已调用 `setsockopt(SO_RCVBUF, 1 MiB)`（在 4 MiB 上限内可生效）；后续可支持 `2 MiB` 补丁做严格 A/B 对比，同时排查重点应聚焦于 RTP 乱序/丢包分桶、解码背压与 A10X 离线纯解码极限基准。
+> **附：测试设备 UDP 接收缓冲内核参数实测（同步为 v0.3.0 性能排查提供依据）**  
+> 测试设备 `sysctl` 实测：`kern.ipc.maxsockbuf = 4194304`（4 MiB）、`net.inet.udp.recvspace = 196724`（192 KiB）、`net.inet.udp.maxdgram = 9216`。核查 `/tmp/cine_deps_src/libjuice-1.5.2/src/udp.c:82-84` 确认 `libjuice` 默认已调用 `setsockopt(SO_RCVBUF, 1 MiB)`（在 4 MiB 上限内可生效）；后续可支持 `2 MiB` 补丁做严格 A/B 对比，同时排查重点应聚焦于 RTP 乱序/丢包分桶、解码背压与 A10X 离线纯解码极限基准。
 
 
 ---
 
-> **2026-12-15 终验更新**：已基于用户提供的 iOS 10.3.3 (14G60) IPSW 完成 Stage 0 离线 kernelcache/AppleD5500/DEVA 静态取证，结论维持并最终结案，详见 `docs/research/07-iOS10.3.3-AppleD5500-离线固件取证.md`。
+> **2026-12-15 终验更新**：已基于 iOS 10.3.3 (14G60) IPSW 完成 Stage 0 离线 kernelcache/AppleD5500/DEVA 静态取证，结论维持并最终结案，详见 `docs/research/07-iOS10.3.3-AppleD5500-离线固件取证.md`。

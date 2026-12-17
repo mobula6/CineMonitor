@@ -104,7 +104,7 @@ flowchart TB
 ## 三、iOS 10.3.3 关键架构决策与真机排坑实录
 
 ### 3.1 为什么选择纯 Objective-C + C99（弃用 Swift / Rust / Google WebRTC）
-- **工具链与内存约束**：本机无完整 Xcode（仅 CommandLineTools + Apple clang 17 + `~/sdk/iPhoneOS10.3.3.sdk`）且内存仅 8GB。纯 ObjC + C99 支持毫秒级增量编译，最终全量 IPA 仅 **1.3 MB**，无 Swift 5 ABI 运行时体积负担，也无需为 iOS 10 维护过时的 Rust target 或 100MB+ 的旧版 `libwebrtc`（Google WebRTC 早已放弃 iOS 10 支持）。
+- **工具链与内存约束**：开发机无完整 Xcode（仅 CommandLineTools + Apple clang 17 + `~/sdk/iPhoneOS10.3.3.sdk`）且内存仅 8GB。纯 ObjC + C99 支持毫秒级增量编译，最终全量 IPA 仅 **1.3 MB**，无 Swift 5 ABI 运行时体积负担，也无需为 iOS 10 维护过时的 Rust target 或 100MB+ 的旧版 `libwebrtc`（Google WebRTC 早已放弃 iOS 10 支持）。
 - **Metal 1.2 运行时编译**：CommandLineTools 缺失离线 `metal`/`metallib` 编译器，因此将 MSL 1.2 源码内嵌于 `CMMetalShaders.h`，在真机首次启动通过 `newLibraryWithSource:` 由 `MTLCompilerService.xpc` 编译（冷启动 ~36ms，热缓存 0.2ms）。
 
 ### 3.2 为什么采用「精简 FFmpeg 7.1.1 `3T | SLICE` HEVC ARM64 NEON」方案（正式结案）

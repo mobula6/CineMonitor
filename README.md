@@ -16,11 +16,22 @@
 
 ## 界面预览
 
-截图取自 iPad Pro 10.5（iOS 10.3.3）实机，监看端连接同一局域网内运行 Blackmagic Camera 的 iPhone 13。顶栏显示拍摄参数与时间码，底部为 8 项监看辅助工具与双声道电平表。
+截图均取自 iPad Pro 10.5（iOS 10.3.3）实机，监看端连接同一局域网内运行 Blackmagic Camera 的 iPhone 13。
 
-<p align="center">
-  <img src="docs/screenshots/connect-hud.jpg" width="760" alt="CineMonitor 主界面" />
-</p>
+| 主界面 · 1080p HEVC 30fps 实时监看 | 右侧控制轨 · 镜头切换与相机变焦 |
+| :---: | :---: |
+| <img src="docs/screenshots/monitor-main.jpg" width="440" alt="主界面" /> | <img src="docs/screenshots/control-rail.jpg" width="440" alt="右侧控制轨" /> |
+| 顶栏拍摄参数与时间码、底部 8 项监看辅助、双声道电平表 | 展开 88pt 右侧轨，画面自动缩为 1024×576pt，不遮挡 16:9 区域 |
+
+| 顶部镜头条与变焦标尺 | 右侧纵向变焦标尺 |
+| :---: | :---: |
+| <img src="docs/screenshots/lens-bar.jpg" width="440" alt="顶部镜头条" /> | <img src="docs/screenshots/zoom-ruler.jpg" width="440" alt="纵向变焦标尺" /> |
+| 超广角 / 广角 / 前置切换，光学倍率点与实时焦距提示 | 同一套变焦状态机驱动的纵向标尺，支持跨镜头无级变焦 |
+
+| 离散拍摄帧率面板 | 连接与实时 HUD（英文界面） |
+| :---: | :---: |
+| <img src="docs/screenshots/shooting-fps.jpg" width="440" alt="拍摄帧率面板" /> | <img src="docs/screenshots/connect-hud.jpg" width="440" alt="连接与 HUD" /> |
+| 24 / 25 / 30 / 50 / 60 及 23.976 / 29.97 / 59.94 离散档位 | 顶栏实时显示码率、帧率、连接状态与 HEVC / LUT 信息 |
 
 ## 功能概览
 

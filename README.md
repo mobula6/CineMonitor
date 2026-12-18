@@ -111,10 +111,12 @@ Android 版的 141 项 JVM 单测可通过 `cd android && ./gradlew :app:testDeb
 | --- | --- | --- |
 | iPad Pro 10.5（`iPad7,3`）/ iOS 10.3.3 | 已实机验证 | 主力开发与测试设备，连接、监看、远程控制、录制中 60fps 预览与打包流程均已实测 |
 | iPhone 13 / Blackmagic Camera 3.4+ | 已实机验证 | 协议与媒体流基线来源 |
-| 其他 arm64 iPad / iOS 10.3.x | 未验证 | 代码以 iOS 10.3 SDK 公共 API 编译，锁定 4:3 1112×834pt 布局 |
-| iOS 11 及以上 | 非目标平台 | 未做适配；本项目只面向 iOS 10.3.3 |
+| 其他 arm64 iPad / iOS 10.3.x | 未验证 | 代码以 iOS 10.3 SDK 公共 API 编译（`MinimumOSVersion 10.3`、`UIDeviceFamily = 2` 仅 iPad、`arm64` + `metal`），锁定 4:3 1112×834pt 布局 |
+| iOS 11 – iOS 18 | 不支持 | 未做适配与验证；本项目只面向 iOS 10.3.3（并非 iOS 10 到 18 通用） |
+| iPhone / iPod touch | 不支持 | IPA 仅声明 iPad（`UIDeviceFamily = 2`），且布局按 iPad 横屏锁定 |
 | 其他 iPhone 型号与系统版本 | 未验证 | 相机端行为可能随 Blackmagic Camera 版本变化 |
-| Huawei MatePad 10.4（`BAH3-W09`）/ Android 10（API 29，arm64-v8a） | Android 版已实机验证（界面、渲染探针、媒体 loopback；未与 iPhone 相机端到端） | 见 [android/README.md](android/README.md) |
+| Huawei MatePad 10.4（`BAH3-W09`）/ Android 10（API 29，arm64-v8a） | Android 版已实机验证（界面、渲染探针、媒体 loopback；未与 iPhone 相机端到端） | 见 [android/README.md](android/README.md#兼容性) |
+| 其他 Android 10+（API 29+）`arm64-v8a` 设备 | 未验证 | Android 版最低 Android 10（`minSdk 29` / `targetSdk 35`），仅 `arm64-v8a`；Android 9 及以下、32 位/x86 不支持 |
 
 ## 协议与媒体
 

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 全屏横屏监看主题：框架 Material 主题（不引入 appcompat / Material Components）。 -->
+    <style name="Theme.CineMonitor" parent="@android:style/Theme.Material.NoActionBar">
+        <!-- 冷启动预览窗口使用启动图（纯黑底 + 居中取景框 Logo）；界面就绪后由 MonitorUiImpl 全屏覆盖。 -->
+        <item name="android:windowBackground">@drawable/launch_screen</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:colorAccent">@color/cm_param_amber</item>
+        <item name="android:windowDisablePreview">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <!-- 控件默认着色（Switch/SeekBar/EditText 选中色），与 CMTheme 摄影机参数激活黄一致。 -->
+        <item name="android:colorControlActivated">@color/cm_param_amber</item>
+        <item name="android:colorControlHighlight">@color/cm_surface_highlight</item>
+        <item name="android:colorControlNormal">@color/cm_text_secondary</item>
+        <item name="android:textColorPrimary">@color/cm_text_primary</item>
+        <item name="android:textColorSecondary">@color/cm_text_secondary</item>
+        <item name="android:textColorHint">@color/cm_text_disabled</item>
+    </style>
+
+    <style name="Theme.CineMonitor.Translucent" parent="Theme.CineMonitor">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>

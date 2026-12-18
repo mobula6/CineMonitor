@@ -1,0 +1,6 @@
+真机渲染探针（独立工程，不修改主工程 Gradle/Manifest）：
+1) 建临时目录 /tmp/cm_render_probe，复制主工程 gradlew、gradle/wrapper、根 build/settings/gradle.properties/local.properties、gradle/libs.versions.toml；
+2) 使用本目录的 app/build.gradle.kts、app/src/main/AndroidManifest.xml、ProbeActivity.kt；
+3) 运行 sync.sh 拷贝主工程 media/MediaTypes.kt、render/*.kt、test render/*.kt；
+4) ./gradlew --offline --no-daemon :app:testDebugUnitTest :app:assembleDebug；
+5) adb install -r 后 am start -n com.dsh.cinemonitor.probe/.ProbeActivity，结果写入应用外部目录 files/probe_result.txt 与 captures/*.png。

@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 界面控件 id（供 XML 布局、代码 findViewById 与真机 uiautomator 定位使用）。 -->
+<resources>
+    <!-- 根布局与视频视口 -->
+    <item name="monitor_root" type="id" />
+    <item name="video_surface" type="id" />
+    <item name="viewport_gesture" type="id" />
+    <item name="scope_overlay" type="id" />
+
+    <!-- 顶栏 -->
+    <item name="top_bar" type="id" />
+    <item name="top_status_dot" type="id" />
+    <item name="top_device_name" type="id" />
+    <item name="top_battery_icon" type="id" />
+    <item name="top_battery_label" type="id" />
+    <item name="top_storage_icon" type="id" />
+    <item name="top_storage_label" type="id" />
+    <item name="top_network_label" type="id" />
+    <item name="top_btn_connect" type="id" />
+    <item name="top_btn_settings" type="id" />
+    <item name="top_slot_fps" type="id" />
+    <item name="top_slot_shutter" type="id" />
+    <item name="top_slot_lens" type="id" />
+    <item name="top_slot_iso" type="id" />
+    <item name="top_slot_wb" type="id" />
+    <item name="top_timecode" type="id" />
+    <item name="top_format_sub" type="id" />
+    <item name="top_rec_dot" type="id" />
+    <item name="top_reconnect_capsule" type="id" />
+    <item name="top_codec" type="id" />
+    <item name="top_color_space" type="id" />
+
+    <!-- 顶部原位参数滚轮 -->
+    <item name="parameter_wheel" type="id" />
+    <item name="wheel_title" type="id" />
+    <item name="wheel_live_value" type="id" />
+    <item name="wheel_auto_btn" type="id" />
+    <item name="wheel_presets" type="id" />
+    <item name="wheel_tick_ruler" type="id" />
+    <item name="wheel_zoom_readout" type="id" />
+    <item name="wheel_zoom_lens_badge" type="id" />
+    <item name="wheel_zoom_ruler" type="id" />
+    <item name="wheel_shutter_angle_btn" type="id" />
+    <item name="wheel_shutter_speed_btn" type="id" />
+    <item name="wheel_discrete_hint" type="id" />
+    <item name="wheel_done_btn" type="id" />
+    <item name="wheel_preset_0" type="id" />
+    <item name="wheel_preset_1" type="id" />
+    <item name="wheel_preset_2" type="id" />
+    <item name="wheel_preset_3" type="id" />
+    <item name="wheel_preset_4" type="id" />
+    <item name="wheel_preset_5" type="id" />
+    <item name="wheel_preset_6" type="id" />
+    <item name="wheel_preset_7" type="id" />
+    <item name="wheel_preset_8" type="id" />
+
+    <!-- 底栏 -->
+    <item name="bottom_toolbar" type="id" />
+    <item name="tool_btn_peaking" type="id" />
+    <item name="tool_btn_zebra" type="id" />
+    <item name="tool_btn_false_color" type="id" />
+    <item name="tool_btn_histogram" type="id" />
+    <item name="tool_btn_waveform" type="id" />
+    <item name="tool_btn_frame" type="id" />
+    <item name="tool_btn_lut" type="id" />
+    <item name="tool_btn_transform" type="id" />
+    <item name="audio_meter" type="id" />
+    <item name="btn_clean" type="id" />
+    <item name="btn_rail" type="id" />
+    <item name="btn_record" type="id" />
+
+    <!-- 右侧控制轨 -->
+    <item name="right_rail" type="id" />
+    <item name="rail_clean_btn" type="id" />
+    <item name="rail_record_btn" type="id" />
+    <item name="rail_front_rear_btn" type="id" />
+    <item name="rail_zoom_value" type="id" />
+    <item name="rail_lens_badge" type="id" />
+    <item name="rail_zoom_ruler" type="id" />
+    <item name="rail_quick_stops" type="id" />
+    <item name="rail_quick_stop_0" type="id" />
+    <item name="rail_quick_stop_1" type="id" />
+    <item name="rail_quick_stop_2" type="id" />
+    <item name="rail_focus_header" type="id" />
+    <item name="rail_afmf_btn" type="id" />
+    <item name="rail_focus_value" type="id" />
+    <item name="rail_focus_wheel" type="id" />
+    <item name="rail_fine_btn" type="id" />
+
+    <!-- 底栏长按迷你配置条 -->
+    <item name="tool_mini_config" type="id" />
+    <item name="mini_config_title" type="id" />
+    <item name="mini_config_options" type="id" />
+    <item name="mini_config_extras" type="id" />
+    <item name="mini_option_0" type="id" />
+    <item name="mini_option_1" type="id" />
+    <item name="mini_option_2" type="id" />
+    <item name="mini_option_3" type="id" />
+    <item name="mini_option_4" type="id" />
+    <item name="mini_option_5" type="id" />
+    <item name="mini_option_6" type="id" />
+    <item name="mini_option_7" type="id" />
+    <item name="mini_option_8" type="id" />
+    <item name="mini_option_9" type="id" />
+    <item name="mini_extra_0" type="id" />
+    <item name="mini_extra_1" type="id" />
+    <item name="mini_extra_2" type="id" />
+    <item name="mini_extra_3" type="id" />
+    <item name="mini_extra_4" type="id" />
+    <item name="mini_extra_5" type="id" />
+    <item name="mini_extra_6" type="id" />
+    <item name="mini_extra_7" type="id" />
+
+    <!-- 快捷设置面板 -->
+    <item name="quick_settings_panel" type="id" />
+    <item name="qs_title" type="id" />
+    <item name="qs_profile_label" type="id" />
+    <item name="qs_profile_24" type="id" />
+    <item name="qs_profile_30" type="id" />
+    <item name="qs_profile_60" type="id" />
+    <item name="qs_volume_label" type="id" />
+    <item name="qs_volume_seek" type="id" />
+    <item name="qs_brightness_label" type="id" />
+    <item name="qs_brightness_seek" type="id" />
+    <item name="qs_safety_label" type="id" />
+    <item name="qs_safety_switch" type="id" />
+    <item name="qs_autoconnect_label" type="id" />
+    <item name="qs_autoconnect_switch" type="id" />
+    <item name="qs_lang_label" type="id" />
+    <item name="qs_lang_zh" type="id" />
+    <item name="qs_lang_en" type="id" />
+    <item name="qs_open_diag_btn" type="id" />
+    <item name="qs_reset_assist_btn" type="id" />
+
+    <!-- 连接页 -->
+    <item name="connection_sheet" type="id" />
+    <item name="conn_panel" type="id" />
+    <item name="conn_title" type="id" />
+    <item name="conn_scan_btn" type="id" />
+    <item name="conn_close_btn" type="id" />
+    <item name="conn_discovered_header" type="id" />
+    <item name="conn_camera_list" type="id" />
+    <item name="conn_empty_label" type="id" />
+    <item name="conn_manual_header" type="id" />
+    <item name="conn_host_field" type="id" />
+    <item name="conn_port_field" type="id" />
+    <item name="conn_connect_btn" type="id" />
+    <item name="conn_error_banner" type="id" />
+    <item name="conn_error_label" type="id" />
+    <item name="conn_retry_btn" type="id" />
+    <item name="conn_repair_btn" type="id" />
+    <item name="conn_diag_label" type="id" />
+    <item name="conn_pin_backdrop" type="id" />
+    <item name="conn_pin_dialog" type="id" />
+    <item name="conn_pin_title" type="id" />
+    <item name="conn_pin_error" type="id" />
+    <item name="conn_pin_field" type="id" />
+    <item name="conn_pin_cancel_btn" type="id" />
+    <item name="conn_pin_submit_btn" type="id" />
+    <item name="conn_camera_row_0" type="id" />
+    <item name="conn_camera_row_1" type="id" />
+    <item name="conn_camera_row_2" type="id" />
+    <item name="conn_camera_row_3" type="id" />
+    <item name="conn_camera_row_4" type="id" />
+    <item name="conn_camera_row_5" type="id" />
+    <item name="conn_camera_row_6" type="id" />
+    <item name="conn_camera_row_7" type="id" />
+    <item name="conn_camera_row_8" type="id" />
+    <item name="conn_camera_row_9" type="id" />
+
+    <!-- 诊断中心 -->
+    <item name="diagnostics_view" type="id" />
+    <item name="diag_header" type="id" />
+    <item name="diag_title" type="id" />
+    <item name="diag_copy_btn" type="id" />
+    <item name="diag_export_btn" type="id" />
+    <item name="diag_clear_btn" type="id" />
+    <item name="diag_close_btn" type="id" />
+    <item name="diag_summary_label" type="id" />
+    <item name="diag_summary_text" type="id" />
+    <item name="diag_logs_label" type="id" />
+    <item name="diag_logs_text" type="id" />
+    <item name="diag_toast" type="id" />
+
+    <!-- Toast 横幅 -->
+    <item name="toast_banner" type="id" />
+</resources>

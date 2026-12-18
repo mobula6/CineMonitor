@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 iPad 版 Resources/Localizable.strings 全量生成（138 条），勿手工删减；界面工程师维护。 -->
+<resources>
+    <!-- CineMonitor 简体中文专业摄影监看本地化资源 (zh-Hans) -->
+    <!-- 顶部状态与参数栏 -->
+    <string name="hud_no_camera">未连接相机</string>
+    <string name="hud_cam_button">连接</string>
+    <string name="hud_settings_button">设置</string>
+    <string name="hud_param_fps">帧率 FPS</string>
+    <string name="hud_param_shutter">快门</string>
+    <string name="hud_param_lens">镜头 / 变焦</string>
+    <string name="hud_param_iso">ISO</string>
+    <string name="hud_param_wb">白平衡</string>
+    <string name="hud_param_tint">色调 %1$s</string>
+    <string name="hud_status_stby">待机</string>
+    <string name="hud_status_rec">录制中</string>
+    <string name="hud_status_waiting_camera">等待连接相机</string>
+    <string name="hud_status_waiting_hint">点击右上角「连接」或在 iPhone 开启远程摄影机</string>
+    <string name="hud_status_reconnecting_banner">画面已冻结 · 正在重新连接 (%1$d)</string>
+    <string name="hud_status_connecting">正在连接相机...</string>
+    <!-- 底部监看辅助工具 -->
+    <string name="tool_peak">峰值</string>
+    <string name="tool_zebra">斑马</string>
+    <string name="tool_false_color">伪色</string>
+    <string name="tool_histogram">直方图</string>
+    <string name="tool_waveform">波形</string>
+    <string name="tool_frame">辅助线</string>
+    <string name="tool_lut">LUT</string>
+    <string name="tool_transform">变换</string>
+    <string name="tool_clean">纯净</string>
+    <string name="tool_rail">控制轨</string>
+    <!-- 底部工具长按配置 -->
+    <string name="tool_cfg_peaking_title">峰值对焦颜色与模式</string>
+    <string name="tool_cfg_color_red">红</string>
+    <string name="tool_cfg_color_green">绿</string>
+    <string name="tool_cfg_color_blue">蓝</string>
+    <string name="tool_cfg_color_white">白</string>
+    <string name="tool_cfg_peaking_mono">单色底</string>
+    <string name="tool_cfg_zebra_title">斑马纹 IRE 阈值</string>
+    <string name="tool_cfg_hist_title">直方图模式</string>
+    <string name="tool_cfg_hist_luma">亮度</string>
+    <string name="tool_cfg_hist_rgb">RGB</string>
+    <string name="tool_cfg_frame_title">画幅辅助线</string>
+    <string name="tool_cfg_off">关闭</string>
+    <string name="tool_cfg_transform_title">画面变换</string>
+    <string name="tool_cfg_mirror">水平镜像</string>
+    <string name="tool_cfg_flip">垂直翻转</string>
+    <string name="tool_cfg_rot180">旋转 180°</string>
+    <string name="tool_cfg_reset">重置</string>
+    <!-- 右侧高频控制轨 -->
+    <string name="rail_zoom">相机变焦</string>
+    <string name="rail_focus">对焦</string>
+    <string name="rail_af">自动 AF</string>
+    <string name="rail_mf">手动 MF</string>
+    <string name="rail_fine">精调</string>
+    <!-- 顶部原位参数滚轮 -->
+    <string name="wheel_title_fps">帧率 FPS</string>
+    <string name="wheel_title_shutter">快门角度</string>
+    <string name="wheel_title_lens">镜头与相机变焦</string>
+    <string name="wheel_title_iso">ISO</string>
+    <string name="wheel_title_wb">白平衡</string>
+    <string name="wheel_auto">自动</string>
+    <string name="wheel_manual">手动</string>
+    <string name="wheel_done">完成</string>
+    <!-- 示波器与视口叠加 -->
+    <string name="scope_hist_luma">直方图 · 亮度</string>
+    <string name="scope_hist_rgb">直方图 · RGB</string>
+    <string name="scope_wave_ire">波形图 · IRE</string>
+    <string name="viewport_monitor_zoom_badge">监看放大 %1$.1fx</string>
+    <string name="viewport_frozen_banner">画面已冻结 · 正在重新连接</string>
+    <string name="viewport_waiting_title">等待相机信号</string>
+    <string name="viewport_waiting_subtitle">请确认 iPhone Blackmagic Camera 已开启「远程摄影机」并处于同一局域网</string>
+    <!-- 连接与设备发现页 -->
+    <string name="conn_title">相机连接 · BLACKMAGIC 远程摄影机</string>
+    <string name="conn_scan">扫描局域网</string>
+    <string name="conn_close">关闭</string>
+    <string name="conn_discovered_header">已发现的局域网相机 (_bmd-cam-control._tcp)</string>
+    <string name="conn_scanning_empty">正在扫描局域网...\n请确保 iPhone 已打开 Blackmagic Camera 并开启「远程摄影机」。</string>
+    <string name="conn_manual_header">手动 IP 连接</string>
+    <string name="conn_host_placeholder">相机 IP（例如 192.168.0.101）</string>
+    <string name="conn_port_placeholder">端口（默认 2222）</string>
+    <string name="conn_connect_btn">连接相机</string>
+    <string name="conn_connect_badge">连接</string>
+    <string name="conn_paired_tag"> · 已配对</string>
+    <string name="conn_last_connected_tag"> · 上次连接</string>
+    <string name="conn_diag_format">本机 Wi-Fi IP：%1$s\n协议：Blackmagic 远程摄影机 WS + WebRTC</string>
+    <string name="conn_ip_unavailable">未连接 Wi-Fi</string>
+    <string name="conn_retry_btn">重试连接</string>
+    <string name="conn_repair_btn">重新配对</string>
+    <string name="conn_pin_title">需要配对码 · %1$s</string>
+    <string name="conn_pin_placeholder">输入相机配对码 (PIN)</string>
+    <string name="conn_pin_cancel">取消</string>
+    <string name="conn_pin_submit">配对并连接</string>
+    <string name="conn_pin_invalid">配对码错误，请核对后重试</string>
+    <!-- 快捷设置面板 -->
+    <string name="settings_title">监看设置与系统工具</string>
+    <string name="settings_preview_profile">监看帧率档位（不改变手机录像设置）</string>
+    <string name="settings_profile_24">省电 24P</string>
+    <string name="settings_profile_30">标准 30P</string>
+    <string name="settings_profile_60">流畅 60P</string>
+    <string name="settings_monitor_volume">监听音量</string>
+    <string name="settings_screen_brightness">屏幕亮度</string>
+    <string name="settings_mute">静音</string>
+    <string name="settings_unmute">取消静音</string>
+    <string name="settings_rec_safety_lock">录制防误触锁（长按 0.35 秒停录）</string>
+    <string name="settings_auto_connect">启动自动连接上次相机</string>
+    <string name="settings_language">界面语言</string>
+    <string name="settings_lang_zh">简体中文</string>
+    <string name="settings_lang_en">English</string>
+    <string name="settings_open_diagnostics">打开诊断中心</string>
+    <string name="settings_reset_assist">重置监看辅助</string>
+    <!-- v0.4.0 真实镜头、前后摄与无级变焦 -->
+    <string name="lens_front">前置</string>
+    <string name="lens_rear">后置</string>
+    <string name="lens_switch_front_rear">切换前后摄</string>
+    <string name="lens_ultra_wide">超广角</string>
+    <string name="lens_wide">广角主摄</string>
+    <string name="lens_tele">长焦</string>
+    <string name="lens_front_camera">前置摄像头</string>
+    <string name="lens_short_ultra_wide">超广</string>
+    <string name="lens_short_wide">主摄</string>
+    <string name="lens_short_tele">长焦</string>
+    <string name="lens_auto_switch_chip">自动切镜</string>
+    <string name="lens_mode_auto">自动切镜</string>
+    <string name="lens_mode_locked">已锁定</string>
+    <string name="lens_menu_title">物理镜头切换</string>
+    <string name="lens_ev_title">曝光补偿 EV</string>
+    <string name="lens_af_lock">对焦锁</string>
+    <string name="lens_ae_lock">曝光锁</string>
+    <string name="tool_cfg_lut_title">本地 3D LUT (.cube)</string>
+    <string name="tool_cfg_lut_none">关闭 LUT</string>
+    <string name="toast_lut_folder_hint">未找到 .cube 文件，可通过文件共享放入 Documents/LUTs/</string>
+    <!-- v0.4.2 监看帧率切换、快门双模式、离散拍摄帧率 -->
+    <string name="viewport_switching_fps_banner">正在切换监看帧率…</string>
+    <string name="toast_preview_switch_failed">监看帧率切换失败（%1$s），已回退至上一档位</string>
+    <string name="wheel_title_record_fps">拍摄帧率（录像）</string>
+    <string name="wheel_fps_locked_recording">录像中不可更改拍摄帧率</string>
+    <string name="shutter_mode_angle">快门角度</string>
+    <string name="shutter_mode_speed">快门速度</string>
+    <!-- 摄影场景提示与错误处理 -->
+    <string name="toast_double_lut_warn">提示：相机端已启用 LUT（%1$s），开启监看端 LUT 可能导致双重套色</string>
+    <string name="toast_lut_not_loaded">尚未加载本地 .cube 3D LUT 文件</string>
+    <string name="toast_rec_hold_hint">已开启防误触锁：请长按 0.35 秒停止录制</string>
+    <string name="toast_param_write_failed">参数设置失败（%1$s），已恢复相机真实状态</string>
+    <string name="toast_conn_failed">连接失败：%1$s</string>
+    <string name="toast_report_copied">诊断报告已复制到剪贴板</string>
+    <!-- 诊断中心 -->
+    <string name="diag_title">诊断中心</string>
+    <string name="diag_copy">复制报告</string>
+    <string name="diag_export">导出分享</string>
+    <string name="diag_clear">清空日志</string>
+    <string name="diag_close">关闭</string>
+    <string name="diag_section_summary">实时运行摘要</string>
+    <string name="diag_section_logs">有界运行日志（已自动脱敏，最多 500 条）</string>
+    <!-- 应用名（Android 侧补充，非 iPad 138 条 key 之内） -->
+    <string name="app_name">CineMonitor</string>
+
+    <!-- ================= Android 侧补充 key（x_ 前缀，非 iPad 138 条 key 之内；界面工程师维护；勿删减以上 138 条） ================= -->
+    <!-- 峰值灵敏度 / 斑马 / 辅助线 / 变换 / LUT / 波形长按配置补充 -->
+    <string name="x_peaking_sensitivity">峰值灵敏度</string>
+    <string name="x_sens_low">低</string>
+    <string name="x_sens_medium">中</string>
+    <string name="x_sens_high">高</string>
+    <string name="x_frame_matte">遮罩</string>
+    <string name="x_rule_of_thirds">三分线</string>
+    <string name="x_center_cross">中心十字</string>
+    <string name="x_safe_area">安全框</string>
+    <string name="x_wave_title">波形图</string>
+    <string name="x_lut_import">导入 .cube…</string>
+    <string name="x_lut_import_unavailable">当前集成层未转发文件选择结果，无法导入；可通过 adb 推送 .cube 到应用私有 LUTs 目录</string>
+    <!-- 状态与镜头补充 -->
+    <string name="x_lens_auto_name">自动镜头</string>
+    <string name="x_lens_generic">镜头</string>
+    <string name="x_state_connecting">连接中</string>
+    <!-- 快捷设置 / 连接页补充 -->
+    <string name="x_disconnect_btn">断开</string>
+    <string name="x_rec_start">开始录制</string>
+    <string name="x_rec_stop">停止录制</string>
+    <string name="x_autoconnect_unknown">无</string>
+    <!-- 诊断中心分节标签（Android 侧自格式化摘要） -->
+    <string name="x_diag_app_version">应用版本</string>
+    <string name="x_diag_device">设备信息</string>
+    <string name="x_diag_system">系统资源</string>
+    <string name="x_diag_session">连接状态</string>
+    <string name="x_diag_pipeline">协议与编解码</string>
+    <string name="x_diag_video">视频流</string>
+    <string name="x_diag_network">网络 / SRTP</string>
+    <string name="x_diag_rtp">RTP 质量</string>
+    <string name="x_diag_depack">解包组装</string>
+    <string name="x_diag_decode">解码与渲染</string>
+    <string name="x_diag_audio">音频链路</string>
+    <string name="x_diag_no_logs">暂无日志</string>
+    <string name="x_diag_cpu_rss">CPU %.1f%% · RSS %.1f MB</string>
+    <string name="x_diag_uptime">运行时长 %1$ds</string>
+    <!-- 无障碍文案 -->
+    <string name="x_viewport_a11y">监看画面</string>
+    <string name="x_audio_meter_a11y">双声道音频电平</string>
+    <string name="x_focus_wheel_a11y">对焦滚轮</string>
+    <string name="x_clean_exit_a11y">退出纯净模式</string>
+    <!-- 集成层（音量键调节独立监听音量 / 静音提示） -->
+    <string name="x_monitor_volume">监听音量 %1$d%%</string>
+    <string name="x_audio_muted_toast">监听已静音</string>
+    <string name="x_audio_unmuted_toast">监听已取消静音</string>
+</resources>

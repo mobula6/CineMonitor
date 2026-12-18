@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设计令牌与 iPad 版 CMTheme.h 对齐（sRGB）。 -->
+<resources>
+    <color name="cm_canvas_black">#000000</color>
+    <color name="cm_chrome_bg">#0D0E10</color>
+    <color name="cm_surface">#16181C</color>
+    <color name="cm_surface_highlight">#1F2229</color>
+    <color name="cm_overlay_bg">#DB0D0E10</color>
+    <color name="cm_hairline">#262930</color>
+    <color name="cm_text_primary">#F2F4F7</color>
+    <color name="cm_text_secondary">#8A909E</color>
+    <color name="cm_text_disabled">#4A4F59</color>
+    <color name="cm_record_red">#E52521</color>
+    <color name="cm_param_amber">#F5B800</color>
+    <color name="cm_assist_cyan">#29C7FF</color>
+    <color name="cm_safe_green">#22C55E</color>
+    <color name="cm_warn_orange">#F59E0B</color>
+    <color name="ic_launcher_background">#0D0E10</color>
+</resources>

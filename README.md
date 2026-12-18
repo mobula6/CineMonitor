@@ -4,12 +4,15 @@
 
 # CineMonitor
 
-面向 iPad Pro 10.5（iOS 10.3.3）的 Blackmagic Camera 局域网监看与远程控制客户端。  
-纯 Objective-C + C99 + Metal 1.2，无 Xcode 工程，无 Swift，无 Google libwebrtc。
+面向 iPad Pro 10.5（iOS 10.3.3）与 Android 平板的 Blackmagic Camera 局域网监看与远程控制客户端。
+
+- **iPad 版**（`CineMonitor/`）：纯 Objective-C + C99 + Metal 1.2，无 Xcode 工程，无 Swift，无 Google libwebrtc。
+- **Android 版**（`android/`）：Kotlin + C99（NDK）+ OpenGL ES 3.0 + MediaCodec 硬解，目标 Huawei MatePad 10.4（Android 10 / API 29，arm64-v8a）。
 
 [![Release](https://img.shields.io/github/v/release/mobula6/CineMonitor?style=flat-square&color=FF4F00)](https://github.com/mobula6/CineMonitor/releases)
 [![License](https://img.shields.io/badge/License-MIT-34C759?style=flat-square)](LICENSE)
 [![iOS](https://img.shields.io/badge/iOS-10.3.3%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
+[![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%2C%20arm64--v8a)-3DDC84?style=flat-square)](#android-版)
 [![Protocol](https://img.shields.io/badge/Protocol-Remote%20Camera%20v5.0-6B7280?style=flat-square)](#协议与媒体)
 
 </div>
@@ -33,6 +36,18 @@
 | <img src="docs/screenshots/shooting-fps.jpg" width="440" alt="拍摄帧率面板" /> | <img src="docs/screenshots/connect-hud.jpg" width="440" alt="连接与 HUD" /> |
 | 24 / 25 / 30 / 50 / 60 及 23.976 / 29.97 / 59.94 离散档位 | 顶栏实时显示码率、帧率、连接状态与 HEVC / LUT 信息 |
 
+## Android 版
+
+`android/` 目录是功能对齐 iPad 版 v0.4.4 的原生 Android 实现：Kotlin + C99/NDK + GLES 3.0 单 Pass 渲染 + MediaCodec HEVC/H.264 硬解 + libopus，复用同一套 Blackmagic Remote Camera v5.0 协议与 WebRTC 接收栈，包含 8 项监看辅助、远程控制、诊断中心与中英实时切换。
+
+<p align="center">
+  <img src="android/docs/screenshots/34_rail.png" width="700" alt="CineMonitor Android 主界面" />
+</p>
+
+- **安装**：从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 `CineMonitor-Android-0.1.0-debug.apk`（Android 10 / API 29 及以上，arm64-v8a）。
+- **源码与构建**：见 [android/README.md](android/README.md)，包含架构、目录结构、构建步骤、调试钩子与许可说明。
+- **当前状态**：`v0.1.0` 首版，141 项 JVM 单测通过，真机安装/渲染/交互与媒体/渲染探针已验证；与 iPhone 13 Blackmagic Camera 的端到端连接仍待实测，完整边界见 [android/README.md §6](android/README.md#6-已知限制与未验证项如实声明)。
+
 ## 功能概览
 
 - **局域网监看**：通过 Bonjour（`_bmd-cam-control._tcp`）发现相机或手动输入 IP，PIN 配对后经 WebRTC 接收 1080p HEVC 视频与 Opus 立体声。预览帧率支持 24 / 30 / 60 fps 热切换，不影响 iPhone 本地录像设置。
@@ -52,6 +67,7 @@ shasum -a 256 -c SHA256SUMS.txt
 - 适用于已越狱并安装 AppSync Unified 的 iPad Pro 10.5（`iPad7,3`，iOS 10.3.3），也可用 AltStore / Sideloadly 或个人证书重签安装。
 - iPhone 端需运行 Blackmagic Camera 3.4 及以上，打开 **Remote Camera**，并与 iPad 处于同一局域网。
 - 首次连接在 App 内选择相机并输入配对 PIN；之后会记住上次相机并自动重连。
+- **Android 版**：从同一 Releases 页面下载 `CineMonitor-Android-0.1.0-debug.apk` 与 `SHA256SUMS.txt`，校验后 `adb install -r` 安装（Android 10 / API 29+，arm64-v8a）。
 
 ## 从源码构建
 
@@ -64,7 +80,7 @@ export IOS10_SDK="$HOME/sdk/iPhoneOS10.3.sdk"
 ./scripts/build.sh        # 编译、链接、打包 build/CineMonitor.ipa
 ```
 
-第三方源码与静态库位于 `third_party/`，由 `build_deps.sh` 从上游源码生成，不纳入版本控制。`scripts/build.sh --smoke` 只编译启动骨架，可用于检查工具链。`scripts/deploy.sh` 通过 `ideviceinstaller` 与 `idevicedebug` 将 IPA 安装到 USB 连接的设备并拉起。
+第三方源码与静态库位于 `third_party/`，由 `build_deps.sh` 从上游源码生成，不纳入版本控制。Android 版的构建步骤见 [android/README.md](android/README.md#4-构建测试与安装)。`scripts/build.sh --smoke` 只编译启动骨架，可用于检查工具链。`scripts/deploy.sh` 通过 `ideviceinstaller` 与 `idevicedebug` 将 IPA 安装到 USB 连接的设备并拉起。
 
 ## 测试
 
@@ -85,6 +101,8 @@ clang -std=c99 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
 - `tools/probe_bmd.py`：局域网 Blackmagic Camera 协议探查（发现、认证、SDP、属性列表）。
 - `tools/bench_hevc_a10x.c`：在真机上运行离线 HEVC 解码基准；`tools/analyze_perf_log.py` 汇总运行日志。
 
+Android 版的 141 项 JVM 单测可通过 `cd android && ./gradlew :app:testDebugUnitTest` 运行（见 [android/README.md](android/README.md)）。
+
 性能数据、真机验收记录与未解决事项分别见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)、[docs/DEVICE_TEST_REPORT.md](docs/DEVICE_TEST_REPORT.md) 和 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 兼容性
@@ -96,6 +114,7 @@ clang -std=c99 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
 | 其他 arm64 iPad / iOS 10.3.x | 未验证 | 代码以 iOS 10.3 SDK 公共 API 编译，锁定 4:3 1112×834pt 布局 |
 | iOS 11 及以上 | 非目标平台 | 未做适配；本项目只面向 iOS 10.3.3 |
 | 其他 iPhone 型号与系统版本 | 未验证 | 相机端行为可能随 Blackmagic Camera 版本变化 |
+| Huawei MatePad 10.4（`BAH3-W09`）/ Android 10（API 29，arm64-v8a） | Android 版已实机验证（界面、渲染探针、媒体 loopback；未与 iPhone 相机端到端） | 见 [android/README.md](android/README.md) |
 
 ## 协议与媒体
 

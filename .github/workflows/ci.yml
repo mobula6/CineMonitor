@@ -38,7 +38,31 @@ jobs:
         run: |
           if grep -rnE "/[U]sers/|/[V]olumes/|(^|[^A-Za-z0-9])[A-Za-z0-9_@-]+:[A-Za-z0-9_@-]+@github\.com|CM_DEBUG_PIN=[A-Za-z0-9]{4,}|BMD_PIN=[A-Za-z0-9]{4,}" \
             README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md THIRD_PARTY_NOTICES.md \
-            CineMonitor/ docs/ scripts/ tools/ .github/; then
+            CineMonitor/ docs/ scripts/ tools/ .github/ \
+            --include='*.md' --include='*.sh' --include='*.c' --include='*.h' --include='*.py' --include='*.yml' --include='*.kt' --include='*.kts' --include='*.xml' --include='*.txt' \
+            android/ ; then
             echo "Error: local filesystem path or credential found."
             exit 1
           fi
+
+  android:
+    name: Android Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Android JVM unit tests
+        run: ./gradlew --no-daemon :app:testDebugUnitTest -Dkotlin.compiler.execution.strategy=in-process

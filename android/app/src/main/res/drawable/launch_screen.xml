@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动图（Android 10 以 Theme.CineMonitor.windowBackground 作为冷启动预览窗口）：纯黑底 + 居中取景框图标。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/cm_canvas_black" />
+    <item
+        android:width="164dp"
+        android:height="164dp"
+        android:gravity="center"
+        android:drawable="@drawable/ic_splash_logo" />
+</layer-list>

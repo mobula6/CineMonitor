@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  CineMonitor 主监看页面（单 Activity 全屏横屏，1000×600dp 基准）：
+  - 顶栏 104dp（28dp 遥测 + 76dp 参数条）/ 底栏 104dp / 右轨 88dp；
+  - 中部视口区 y=104..496（392dp），16:9 画面 696×392dp 居中（SurfaceView 由 MonitorUiImpl relayout 精确定位）；
+  - 视口上层依次：ViewportGestureView（手势）→ ScopeOverlayView（矢量辅助/示波器/Tally/缩放 PiP）；
+  - 其余面板均为覆盖式浮层：参数滚轮、右轨、迷你配置、快捷设置、连接页、诊断中心、Toast。
+  所有子 View 的几何位置与可见性由 MonitorUiImpl.relayout()/render() 统一计算。
+-->
+<com.dsh.cinemonitor.ui.MonitorRootLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/monitor_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/cm_canvas_black"
+    android:keepScreenOn="true">
+
+    <SurfaceView
+        android:id="@+id/video_surface"
+        android:layout_width="696dp"
+        android:layout_height="392dp"
+        android:layout_gravity="top|left"
+        android:layout_marginLeft="152dp"
+        android:layout_marginTop="104dp" />
+
+    <com.dsh.cinemonitor.ui.ViewportGestureView
+        android:id="@+id/viewport_gesture"
+        android:layout_width="696dp"
+        android:layout_height="392dp"
+        android:layout_gravity="top|left"
+        android:layout_marginLeft="152dp"
+        android:layout_marginTop="104dp"
+        android:contentDescription="@string/x_viewport_a11y" />
+
+    <com.dsh.cinemonitor.ui.ScopeOverlayView
+        android:id="@+id/scope_overlay"
+        android:layout_width="696dp"
+        android:layout_height="392dp"
+        android:layout_gravity="top|left"
+        android:layout_marginLeft="152dp"
+        android:layout_marginTop="104dp" />
+
+    <com.dsh.cinemonitor.ui.TopBarView
+        android:id="@+id/top_bar"
+        android:layout_width="match_parent"
+        android:layout_height="104dp"
+        android:layout_gravity="top|left" />
+
+    <com.dsh.cinemonitor.ui.ParameterWheelView
+        android:id="@+id/parameter_wheel"
+        android:layout_width="match_parent"
+        android:layout_height="110dp"
+        android:layout_gravity="top|left"
+        android:layout_marginTop="28dp"
+        android:visibility="gone" />
+
+    <com.dsh.cinemonitor.ui.RightControlRailView
+        android:id="@+id/right_rail"
+        android:layout_width="88dp"
+        android:layout_height="392dp"
+        android:layout_gravity="top|right"
+        android:layout_marginTop="104dp"
+        android:visibility="gone" />
+
+    <com.dsh.cinemonitor.ui.BottomToolbarView
+        android:id="@+id/bottom_toolbar"
+        android:layout_width="match_parent"
+        android:layout_height="104dp"
+        android:layout_gravity="bottom|left" />
+
+    <com.dsh.cinemonitor.ui.ToolMiniConfigBar
+        android:id="@+id/tool_mini_config"
+        android:layout_width="290dp"
+        android:layout_height="56dp"
+        android:layout_gravity="top|left"
+        android:visibility="gone" />
+
+    <com.dsh.cinemonitor.ui.QuickSettingsPanel
+        android:id="@+id/quick_settings_panel"
+        android:layout_width="368dp"
+        android:layout_height="418dp"
+        android:layout_gravity="top|right"
+        android:layout_marginTop="34dp"
+        android:layout_marginRight="14dp"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/toast_banner"
+        android:layout_width="460dp"
+        android:layout_height="34dp"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="116dp"
+        android:background="#F5B800"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingLeft="12dp"
+        android:paddingRight="12dp"
+        android:textColor="#000000"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <com.dsh.cinemonitor.ui.ConnectionSheetView
+        android:id="@+id/connection_sheet"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <com.dsh.cinemonitor.ui.DiagnosticsView
+        android:id="@+id/diagnostics_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+</com.dsh.cinemonitor.ui.MonitorRootLayout>

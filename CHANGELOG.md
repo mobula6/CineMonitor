@@ -1,5 +1,11 @@
 # Changelog
 
+## Android v0.1.0 — 2026-12-18
+
+- 新增原生 Android 版 CineMonitor（`android/`），面向 Android 平板的 Blackmagic Camera 局域网监看与远程控制客户端，功能对齐 iPad 版 v0.4.4：WebRTC 接收栈（libjuice / mbedtls DTLS-SRTP / usrsctp SCTP / libopus）、MediaCodec HEVC/H.264 硬解、GLES 3.0 单 Pass 渲染与 8 项监看辅助、远程控制、诊断中心、中英实时切换。
+- 目标设备 Huawei MatePad 10.4（`BAH3-W09`，Android 10 / API 29，arm64-v8a）；发布 debug APK 到 Releases。
+- 验证范围：141 项 JVM 单测通过，真机安装/渲染/交互及媒体/渲染探针已验证；与 iPhone 13 Blackmagic Camera 的端到端连接仍待实测，详见 [android/README.md](android/README.md)。
+
 ## v0.4.4 — 2026-12-15
 
 - 升级 FFmpeg 到 7.1.1 LTS（LGPL 2.1+ 精简构建，`-O2`），离线 A10X `3T | SLICE` 解码吞吐从 70.8 fps 提升到 85.8 fps；真机 30P 解码均值降至 4.77 ms，录制期间 60fps 预览达到均值 59.6 fps。

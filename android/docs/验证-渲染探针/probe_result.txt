@@ -1,0 +1,51 @@
+=== probe start @ 2026-12-17 22:18:05 ===
+PASS standby_pattern+aspectfit
+  chroma limited expected=[255, 95, 70]
+  chroma full expected=[240, 97, 75]
+PASS yuv_limited_full_chroma_planar
+PASS nv12_nv21_semiplanar
+PASS false_color_bands
+  zebra high phase=12
+  zebra mid bg=[179, 178, 179] stripe=[220, 203, 96] frac=0.3125
+PASS zebra_high_and_mid
+  peaking gray left=[29, 28, 29] right=[215, 214, 215]
+  peaking weak edgeVal=0.78431374 strength=0.7029412 bg=[157, 156, 157] exp=[226, 72, 70]
+PASS peaking_sobel_colors_mono
+  swap LUT loaded: probe_swap
+  orig=[167, 89, 12] swapped=[12, 89, 167]
+  bad LUT message: 无效的 .cube 文件：缺少有效的 LUT_3D_SIZE（支持 2–65）
+PASS lut_cube_parse_upload_render
+  guide expected=[133, 134, 136]
+PASS matte_and_guides_overlay
+PASS transform_mirror_flip_rot180_zoom_pan
+PASS signal_lost_dim
+  scope burst events=2 (4 frames)
+PASS scopes_histogram_waveform_30hz
+  stats: frames=51 last=1.74ms avg=4.10ms ready=true
+  interactive frames delta=16 in ~260ms
+PASS lifecycle_transient_reattach_stats
+PASS oes_external_texture_optional
+  perf[no scope] pushes=120 framesRendered=62 last=13.97ms avg=14.69ms onVideoFrame=119.8us/frame | breakdown upload=3.24 draw=11.11 swap=1.77
+  bench[base] submit=0.46ms/frame finish=0.56ms/frame
+  bench[peaking_red_medium] submit=0.44ms/frame finish=0.55ms/frame
+  bench[false_color] submit=0.43ms/frame finish=0.54ms/frame
+  bench[zebra_high_mid] submit=0.44ms/frame finish=0.56ms/frame
+  bench[guides_matte] submit=0.48ms/frame finish=0.60ms/frame
+  bench[peaking+zebra+guides] submit=0.18ms/frame finish=0.28ms/frame
+  bench[lut17_enabled] submit=0.16ms/frame finish=0.25ms/frame
+  perf[waveform] pushes=120 framesRendered=62 last=14.71ms avg=14.86ms waveCallbacks=25 | avg upload=6.61 draw=7.35
+  bench[waveform] submit=0.22ms/frame finish=0.30ms/frame
+  perf[histogram_rgb] histCallbacks=29 lastSum=518400
+  bench[histogram_rgb] submit=0.23ms/frame finish=0.33ms/frame
+  perf[fixed 3s window] pushes=263 framesRendered=183 fps=61.0 window=3.00s statsAvg=14.26ms
+  perf[paced 60Hz window] pushes=115 framesRendered=115 fps=57.2 statsAvg=5.97ms statsLast=6.13ms
+  bench[real1392x784_base] submit=0.31ms/frame finish=0.40ms/frame
+  bench[real1392x784_peaking] submit=0.38ms/frame finish=0.52ms/frame
+  bench[real1392x784_false_color] submit=0.33ms/frame finish=0.45ms/frame
+  bench[real1392x784_zebra] submit=0.17ms/frame finish=0.26ms/frame
+  bench[real1392x784_guides_matte] submit=0.21ms/frame finish=0.31ms/frame
+  bench[real1392x784_peaking+zebra+guides] submit=0.23ms/frame finish=0.34ms/frame
+  bench[real1392x784_lut17] submit=0.24ms/frame finish=0.34ms/frame
+  perf[real1392x784 paced 60Hz 2s] fps=57.3 framesRendered=115 statsAvg=5.97ms
+PASS perf_1080p_input_800x600_surface
+=== SUMMARY pass=14 fail=0 ===

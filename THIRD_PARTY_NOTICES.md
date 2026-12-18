@@ -25,6 +25,10 @@ CineMonitor 通过 `scripts/build_deps.sh` 从上游源码交叉编译以下 C/C
 | [dantearaujo/bmonitor](https://github.com/dantearaujo/bmonitor) | MIT | 对比 REST API + SRT 路线，未复用代码 |
 | [budi641/Blackmagic-Camera-Control-Center](https://github.com/budi641/Blackmagic-Camera-Control-Center) | 无 LICENSE | 仅交叉核对公开 REST API 文档路径，未复制代码 |
 
+## Android 版
+
+Android 版（`android/`）复用上表相同的 5 个 C 库版本（Mbed TLS 2.28.9、libjuice 1.5.2、libsrtp 2.6.0、usrsctp 0.9.5.0、libopus 1.5.2，目标 `arm64-v8a` / API 29），由 `android/scripts/build_deps_android.sh` 从上游源码构建，不链接 FFmpeg；另依赖 AndroidX Core KTX 1.17.0 与 Kotlin Coroutines Android 1.10.2（均为 Apache-2.0）。详见 [android/README.md](android/README.md)。
+
 ## 商标
 
 Blackmagic Design、Blackmagic Camera 及相关名称与标识归 Blackmagic Design Pty. Ltd. 所有。本项目为独立开发的第三方局域网监看客户端，与 Blackmagic Design 无隶属、授权或官方背书关系。

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动图 Logo：深炭圆角方块 + 白色取景框角标 + 红色录制点 + 琥珀色底线（复用 CMTheme 色板）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="164dp"
+    android:height="164dp"
+    android:viewportWidth="164"
+    android:viewportHeight="164">
+    <path
+        android:fillColor="#16181C"
+        android:pathData="M20,4 L144,4 Q160,4 160,20 L160,144 Q160,160 144,160 L20,160 Q4,160 4,144 L4,20 Q4,4 20,4 Z" />
+    <path
+        android:pathData="M22,6 L142,6 Q158,6 158,22 L158,142 Q158,158 142,158 L22,158 Q6,158 6,142 L6,22 Q6,6 22,6 Z"
+        android:fillColor="#00000000"
+        android:strokeColor="#262930"
+        android:strokeWidth="1.5" />
+    <path
+        android:pathData="M36,68 L36,52 L58,52 M106,52 L128,52 L128,68 M36,96 L36,112 L58,112 M106,112 L128,112 L128,96"
+        android:fillColor="#00000000"
+        android:strokeColor="#F2F4F7"
+        android:strokeWidth="5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter" />
+    <path
+        android:pathData="M82,76 L82,80.5 M82,83.5 L82,88 M74,82 L78.5,82 M85.5,82 L90,82"
+        android:fillColor="#00000000"
+        android:strokeColor="#F2F4F7"
+        android:strokeWidth="3"
+        android:strokeLineCap="square" />
+    <path
+        android:fillColor="#E52521"
+        android:pathData="M104,66 m-6.5,0 a6.5,6.5 0 1,0 13,0 a6.5,6.5 0 1,0 -13,0" />
+    <path
+        android:fillColor="#F5B800"
+        android:pathData="M58,128 L106,128 L106,131 L58,131 Z" />
+</vector>

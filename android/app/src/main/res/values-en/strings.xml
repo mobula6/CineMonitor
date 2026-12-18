@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 iPad 版 Resources/Localizable.strings 全量生成（138 条），勿手工删减；界面工程师维护。 -->
+<resources>
+    <!-- CineMonitor English Localization (en) -->
+    <!-- Top Bar -->
+    <string name="hud_no_camera">NO CAMERA</string>
+    <string name="hud_cam_button">CAM</string>
+    <string name="hud_settings_button">SET</string>
+    <string name="hud_param_fps">FPS</string>
+    <string name="hud_param_shutter">SHUTTER</string>
+    <string name="hud_param_lens">LENS / ZOOM</string>
+    <string name="hud_param_iso">ISO</string>
+    <string name="hud_param_wb">WB</string>
+    <string name="hud_param_tint">TINT %1$s</string>
+    <string name="hud_status_stby">STBY</string>
+    <string name="hud_status_rec">REC</string>
+    <string name="hud_status_waiting_camera">WAITING FOR CAMERA</string>
+    <string name="hud_status_waiting_hint">Tap CAM to connect or enable Remote Camera on iPhone</string>
+    <string name="hud_status_reconnecting_banner">FROZEN · RECONNECTING (%1$d)</string>
+    <string name="hud_status_connecting">CONNECTING...</string>
+    <!-- Bottom Assist Tools -->
+    <string name="tool_peak">PEAK</string>
+    <string name="tool_zebra">ZEBRA</string>
+    <string name="tool_false_color">FALSE</string>
+    <string name="tool_histogram">HIST</string>
+    <string name="tool_waveform">WAVE</string>
+    <string name="tool_frame">FRAME</string>
+    <string name="tool_lut">LUT</string>
+    <string name="tool_transform">XFORM</string>
+    <string name="tool_clean">CLEAN</string>
+    <string name="tool_rail">RAIL</string>
+    <!-- Tool Long-Press Mini Config -->
+    <string name="tool_cfg_peaking_title">PEAKING COLOR &amp; MODE</string>
+    <string name="tool_cfg_color_red">RED</string>
+    <string name="tool_cfg_color_green">GREEN</string>
+    <string name="tool_cfg_color_blue">BLUE</string>
+    <string name="tool_cfg_color_white">WHITE</string>
+    <string name="tool_cfg_peaking_mono">MONO</string>
+    <string name="tool_cfg_zebra_title">ZEBRA IRE THRESHOLD</string>
+    <string name="tool_cfg_hist_title">HISTOGRAM MODE</string>
+    <string name="tool_cfg_hist_luma">LUMA</string>
+    <string name="tool_cfg_hist_rgb">RGB</string>
+    <string name="tool_cfg_frame_title">FRAME GUIDES</string>
+    <string name="tool_cfg_off">OFF</string>
+    <string name="tool_cfg_transform_title">TRANSFORM</string>
+    <string name="tool_cfg_mirror">MIRROR</string>
+    <string name="tool_cfg_flip">FLIP</string>
+    <string name="tool_cfg_rot180">ROT 180°</string>
+    <string name="tool_cfg_reset">RESET</string>
+    <!-- Right Control Rail -->
+    <string name="rail_zoom">CAM ZOOM</string>
+    <string name="rail_focus">FOCUS</string>
+    <string name="rail_af">AF</string>
+    <string name="rail_mf">MF</string>
+    <string name="rail_fine">FINE</string>
+    <!-- Parameter Wheel -->
+    <string name="wheel_title_fps">FRAME RATE</string>
+    <string name="wheel_title_shutter">SHUTTER ANGLE</string>
+    <string name="wheel_title_lens">LENS / CAM ZOOM</string>
+    <string name="wheel_title_iso">ISO</string>
+    <string name="wheel_title_wb">WHITE BALANCE</string>
+    <string name="wheel_auto">AUTO</string>
+    <string name="wheel_manual">MANUAL</string>
+    <string name="wheel_done">DONE</string>
+    <!-- Scopes & Viewport Overlay -->
+    <string name="scope_hist_luma">HISTOGRAM · LUMA</string>
+    <string name="scope_hist_rgb">HISTOGRAM · RGB</string>
+    <string name="scope_wave_ire">WAVEFORM · IRE</string>
+    <string name="viewport_monitor_zoom_badge">MON ZOOM %1$.1fx</string>
+    <string name="viewport_frozen_banner">SIGNAL FROZEN · RECONNECTING</string>
+    <string name="viewport_waiting_title">WAITING FOR CAMERA</string>
+    <string name="viewport_waiting_subtitle">Enable Remote Camera in Blackmagic Camera on the same LAN Wi-Fi</string>
+    <!-- Connection Sheet -->
+    <string name="conn_title">CAMERA CONNECTION · BLACKMAGIC REMOTE</string>
+    <string name="conn_scan">SCAN LAN</string>
+    <string name="conn_close">CLOSE</string>
+    <string name="conn_discovered_header">DISCOVERED CAMERAS (_bmd-cam-control._tcp)</string>
+    <string name="conn_scanning_empty">Scanning local network...\nEnsure Blackmagic Camera Remote Control is ON.</string>
+    <string name="conn_manual_header">MANUAL IP CONNECTION</string>
+    <string name="conn_host_placeholder">Camera IP (e.g. 192.168.0.101)</string>
+    <string name="conn_port_placeholder">Port (default 2222)</string>
+    <string name="conn_connect_btn">CONNECT CAMERA</string>
+    <string name="conn_connect_badge">CONNECT</string>
+    <string name="conn_paired_tag"> · PAIRED</string>
+    <string name="conn_last_connected_tag"> · LAST</string>
+    <string name="conn_diag_format">Device LAN IP: %1$s\nProtocol: Blackmagic Remote WS + WebRTC</string>
+    <string name="conn_ip_unavailable">Unavailable</string>
+    <string name="conn_retry_btn">RETRY</string>
+    <string name="conn_repair_btn">RE-PAIR</string>
+    <string name="conn_pin_title">PIN REQUIRED · %1$s</string>
+    <string name="conn_pin_placeholder">Enter Camera PIN</string>
+    <string name="conn_pin_cancel">CANCEL</string>
+    <string name="conn_pin_submit">PAIR &amp; CONNECT</string>
+    <string name="conn_pin_invalid">Invalid PIN, please try again</string>
+    <!-- Quick Settings -->
+    <string name="settings_title">MONITOR SETTINGS &amp; TOOLS</string>
+    <string name="settings_preview_profile">Preview FPS Profile (Local Rec Unchanged)</string>
+    <string name="settings_profile_24">Eco 24P</string>
+    <string name="settings_profile_30">Std 30P</string>
+    <string name="settings_profile_60">Smooth 60P</string>
+    <string name="settings_monitor_volume">Monitor Volume</string>
+    <string name="settings_screen_brightness">Screen Brightness</string>
+    <string name="settings_mute">Mute</string>
+    <string name="settings_unmute">Unmute</string>
+    <string name="settings_rec_safety_lock">Record Safety Lock (Hold 0.35s to Stop)</string>
+    <string name="settings_auto_connect">Auto-Connect Last Camera on Launch</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_lang_zh">简体中文</string>
+    <string name="settings_lang_en">English</string>
+    <string name="settings_open_diagnostics">Open Diagnostics Center</string>
+    <string name="settings_reset_assist">Reset Assist Tools</string>
+    <!-- v0.4.0 Real Lenses, Front/Rear & Continuous Zoom -->
+    <string name="lens_front">FRONT</string>
+    <string name="lens_rear">REAR</string>
+    <string name="lens_switch_front_rear">FLIP CAM</string>
+    <string name="lens_ultra_wide">Ultra Wide</string>
+    <string name="lens_wide">Wide</string>
+    <string name="lens_tele">Tele</string>
+    <string name="lens_front_camera">Front Cam</string>
+    <string name="lens_short_ultra_wide">UW</string>
+    <string name="lens_short_wide">WIDE</string>
+    <string name="lens_short_tele">TELE</string>
+    <string name="lens_auto_switch_chip">AUTO</string>
+    <string name="lens_mode_auto">Auto Lens</string>
+    <string name="lens_mode_locked">Locked</string>
+    <string name="lens_menu_title">PHYSICAL LENS</string>
+    <string name="lens_ev_title">EXPOSURE COMP (EV)</string>
+    <string name="lens_af_lock">AF-L</string>
+    <string name="lens_ae_lock">AE-L</string>
+    <string name="tool_cfg_lut_title">LOCAL 3D LUT (.cube)</string>
+    <string name="tool_cfg_lut_none">LUT OFF</string>
+    <string name="toast_lut_folder_hint">No .cube files found in Documents/LUTs/</string>
+    <!-- v0.4.2 Preview FPS Switching, Dual Shutter Mode, Discrete Record FPS -->
+    <string name="viewport_switching_fps_banner">Switching Preview FPS…</string>
+    <string name="toast_preview_switch_failed">Preview FPS switch failed (%1$s), reverted</string>
+    <string name="wheel_title_record_fps">RECORDING FPS</string>
+    <string name="wheel_fps_locked_recording">Recording FPS locked while recording</string>
+    <string name="shutter_mode_angle">Angle</string>
+    <string name="shutter_mode_speed">Speed</string>
+    <!-- Cinema Toasts & Errors -->
+    <string name="toast_double_lut_warn">Camera LUT (%1$s) is active; monitor LUT may double-apply color</string>
+    <string name="toast_lut_not_loaded">No local .cube 3D LUT loaded</string>
+    <string name="toast_rec_hold_hint">Safety Lock ON: Hold 0.35s to stop recording</string>
+    <string name="toast_param_write_failed">Parameter failed (%1$s), reverted to camera state</string>
+    <string name="toast_conn_failed">Connection failed: %1$s</string>
+    <string name="toast_report_copied">Diagnostic report copied to clipboard</string>
+    <!-- Diagnostics Center -->
+    <string name="diag_title">DIAGNOSTICS CENTER</string>
+    <string name="diag_copy">COPY REPORT</string>
+    <string name="diag_export">SHARE</string>
+    <string name="diag_clear">CLEAR</string>
+    <string name="diag_close">CLOSE</string>
+    <string name="diag_section_summary">LIVE SUMMARY</string>
+    <string name="diag_section_logs">BOUNDED LOGS (SANITIZED, MAX 500)</string>
+    <!-- 应用名（Android 侧补充，非 iPad 138 条 key 之内） -->
+    <string name="app_name">CineMonitor</string>
+
+    <!-- ================= Android-only additions (x_ prefix; not part of the 138 iPad keys) ================= -->
+    <string name="x_peaking_sensitivity">PEAKING SENSITIVITY</string>
+    <string name="x_sens_low">LOW</string>
+    <string name="x_sens_medium">MED</string>
+    <string name="x_sens_high">HIGH</string>
+    <string name="x_frame_matte">MATTE</string>
+    <string name="x_rule_of_thirds">THIRDS</string>
+    <string name="x_center_cross">CROSS</string>
+    <string name="x_safe_area">SAFE</string>
+    <string name="x_wave_title">WAVEFORM</string>
+    <string name="x_lut_import">IMPORT .CUBE…</string>
+    <string name="x_lut_import_unavailable">File picker result forwarding is not wired; push .cube via adb into the app LUTs dir</string>
+    <string name="x_lens_auto_name">Auto Lens</string>
+    <string name="x_lens_generic">Lens</string>
+    <string name="x_state_connecting">CONNECTING</string>
+    <string name="x_disconnect_btn">DISCONNECT</string>
+    <string name="x_rec_start">START REC</string>
+    <string name="x_rec_stop">STOP REC</string>
+    <string name="x_autoconnect_unknown">NONE</string>
+    <string name="x_diag_app_version">App Version</string>
+    <string name="x_diag_device">Device</string>
+    <string name="x_diag_system">System Resources</string>
+    <string name="x_diag_session">Session</string>
+    <string name="x_diag_pipeline">Protocol &amp; Codec</string>
+    <string name="x_diag_video">Video Stream</string>
+    <string name="x_diag_network">Network / SRTP</string>
+    <string name="x_diag_rtp">RTP Quality</string>
+    <string name="x_diag_depack">Depacketizer</string>
+    <string name="x_diag_decode">Decode &amp; Render</string>
+    <string name="x_diag_audio">Audio</string>
+    <string name="x_diag_no_logs">No logs</string>
+    <string name="x_diag_cpu_rss">CPU %.1f%% · RSS %.1f MB</string>
+    <string name="x_diag_uptime">Uptime %1$ds</string>
+    <string name="x_viewport_a11y">Monitor viewport</string>
+    <string name="x_audio_meter_a11y">Stereo audio meter</string>
+    <string name="x_focus_wheel_a11y">Focus wheel</string>
+    <string name="x_clean_exit_a11y">Exit clean feed</string>
+    <string name="x_monitor_volume">Monitor volume %1$d%%</string>
+    <string name="x_audio_muted_toast">Monitor muted</string>
+    <string name="x_audio_unmuted_toast">Monitor unmuted</string>
+</resources>

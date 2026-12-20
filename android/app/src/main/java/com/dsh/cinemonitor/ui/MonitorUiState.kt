@@ -4,6 +4,8 @@ import com.dsh.cinemonitor.diag.DiagnosticSnapshot
 import com.dsh.cinemonitor.media.AudioLevels
 import com.dsh.cinemonitor.media.MediaStats
 import com.dsh.cinemonitor.protocol.CameraState
+import com.dsh.cinemonitor.protocol.ConnectionPhase
+import com.dsh.cinemonitor.protocol.ConnectionStep
 import com.dsh.cinemonitor.protocol.DiscoveredCamera
 import com.dsh.cinemonitor.protocol.PreviewProfile
 import com.dsh.cinemonitor.protocol.SessionState
@@ -36,4 +38,18 @@ data class MonitorUiState(
     val diagnosticLogLines: List<String> = emptyList(),
     val appVersionName: String = "",
     val nativeEngineVersion: String = "unavailable",
+
+    // ---- P1-1 连接阶段 / 步骤 / 取消（契约 §5 P1-1） ----
+    val connectionPhase: ConnectionPhase = ConnectionPhase.IDLE,
+    val connectionStep: ConnectionStep = ConnectionStep.NONE,
+    val connectionTargetHost: String? = null,
+    val connectionTargetPort: Int = 2222,
+    val connectionTargetDeviceName: String? = null,
+    /** 连接开始时的单调时钟（`SystemClock.elapsedRealtime()`）；0=未在连接。用于已用时间与 5s 慢提示。 */
+    val connectionStartedAtMs: Long = 0L,
+
+    /**
+     * 相机端只读属性 id（协议 status=3 记录，契约 P1-14 / P2-4）：扩展面板与参数编辑器据此置灰并标「相机端只读」。
+     */
+    val readOnlyProps: Set<Int> = emptySet(),
 )

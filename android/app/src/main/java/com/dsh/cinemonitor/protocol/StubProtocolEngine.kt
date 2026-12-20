@@ -66,18 +66,20 @@ class StubProtocolEngine(
     override fun pauseRecording() = Unit
     override fun identifyCamera() = Unit
 
-    override fun setIso(iso: Int, isAuto: Boolean) = Unit
+    override fun setIso(iso: Int, isAuto: Boolean, final: Boolean) = Unit
     override fun setShutterDisplayMode(mode: ShutterDisplayMode) {
         cameraState = cameraState.copy(shutterDisplayMode = mode)
     }
 
-    override fun setShutterSpeedDenominator(den: Int, isAuto: Boolean) = Unit
-    override fun setShutterAngle(angleDegrees: Float, isAuto: Boolean) = Unit
-    override fun setWhiteBalanceKelvin(kelvin: Int, isAuto: Boolean) = Unit
-    override fun setTint(tint: Int, isAuto: Boolean) = Unit
-    override fun setExposureCompensation(stops: Float) = Unit
-    override fun setFocusValue(value: Float, isAuto: Boolean) = Unit
+    override fun setShutterSpeedDenominator(den: Int, isAuto: Boolean, final: Boolean) = Unit
+    override fun setShutterAngle(angleDegrees: Float, isAuto: Boolean, final: Boolean) = Unit
+    override fun setWhiteBalanceKelvin(kelvin: Int, isAuto: Boolean, final: Boolean) = Unit
+    override fun setTint(tint: Int, isAuto: Boolean, final: Boolean) = Unit
+    override fun setExposureCompensation(stops: Float, final: Boolean) = Unit
+    override fun setFocusValue(value: Float, isAuto: Boolean, final: Boolean) = Unit
     override fun setFocusLocked(locked: Boolean) = Unit
+    override fun setAperture(aperture: Float) = Unit
+    override fun setAutoExposurePreference(pref: Int) = Unit
     override fun tapFocus(x: Float, y: Float) = Unit
     override fun singleShotAeAf(x: Float, y: Float) = Unit
     override fun lockExposureAndFocus(x: Float, y: Float) = Unit

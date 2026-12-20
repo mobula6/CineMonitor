@@ -15,16 +15,15 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.TextView
-import com.dsh.cinemonitor.protocol.CameraLensKind
+import android.widget.ScrollView
 import com.dsh.cinemonitor.protocol.CameraState
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** 垂直物理刻度跟焦滚轮（对齐 iPad `CMVerticalFocusWheel`）：拖动灵敏度 0.0028（精调 0.0008），琥珀中心线。 */
+/** 垂直物理刻度跟焦滚轮（对齐 iPad `CMVerticalFocusWheel`）：拖动灵敏度 0.0028（），琥珀中心线。 */
 class FocusWheelView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -36,13 +35,6 @@ class FocusWheelView @JvmOverloads constructor(
             if (abs(nv - field) < 0.0005f) return
             field = nv
             invalidate()
-        }
-    var fineMode: Boolean = false
-        set(v) {
-            if (field != v) {
-                field = v
-                invalidate()
-            }
         }
     var onValueChanged: ((Float) -> Unit)? = null
     var onInteractionChanged: ((Boolean) -> Unit)? = null
@@ -61,11 +53,28 @@ class FocusWheelView @JvmOverloads constructor(
 
     private fun dp(v: Float) = v * density
 
-
     override fun sendAccessibilityEventUnchecked(event: android.view.accessibility.AccessibilityEvent) {
         val t = event.eventType
         if (t == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || t == android.view.accessibility.AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
         super.sendAccessibilityEventUnchecked(event)
+    }
+
+    /** 幂等结束拖动（GONE/detach/切纯净/onStop 由 UI 层调用）。 */
+    fun endInteractionIfNeeded() {
+        if (!dragging) return
+        dragging = false
+        invalidate()
+        onInteractionChanged?.invoke(false)
+    }
+
+    override fun onDetachedFromWindow() {
+        endInteractionIfNeeded()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this && visibility != VISIBLE) endInteractionIfNeeded()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -82,9 +91,9 @@ class FocusWheelView @JvmOverloads constructor(
                 val curY = event.y
                 val dy = lastTouchY - curY
                 lastTouchY = curY
-                // 与 iPad 基点一致：以 dp（pt）为单位的拖动量 × 灵敏度（0.0028 / 精调 0.0008）
+                // 与 iPad 基点一致：以 dp（pt）为单位的拖动量 × 灵敏度（0.0028）
                 val dyDp = dy / density
-                val sensitivity = if (fineMode) 0.0008f else 0.0028f
+                val sensitivity = 0.0028f
                 val next = (value + dyDp * sensitivity).coerceIn(0f, 1f)
                 if (abs(next - value) > 1e-5f) {
                     value = next
@@ -117,11 +126,11 @@ class FocusWheelView @JvmOverloads constructor(
         canvas.drawColor(CmTheme.SURFACE)
 
         val spacing = dp(8f)
-        val phase = (value * 400f) % spacing
-        val baseIndex = floor(value * 400f / spacing).toInt()
-        var y = phase
-        while (y < h) {
-            val tickIdx = baseIndex + Math.round((midY - y) / spacing)
+        val origin = midY - dp(value / 0.0028f)
+        var tickIdx = kotlin.math.ceil(-origin / spacing).toInt()
+        while (true) {
+            val y = origin + tickIdx * spacing
+            if (y >= h) break
             val major = tickIdx % 5 == 0
             val distNorm = abs(y - midY) / (h * 0.5f)
             val alpha = max(0.15f, 1f - distNorm * 0.78f)
@@ -129,54 +138,58 @@ class FocusWheelView @JvmOverloads constructor(
             strokePaint.strokeWidth = if (major) dp(1.5f) else dp(1f)
             val tickW = if (major) w * 0.52f else w * 0.28f
             canvas.drawLine((w - tickW) * 0.5f, y, (w + tickW) * 0.5f, y, strokePaint)
-            y += spacing
+            tickIdx++
         }
-        fillPaint.color = CmTheme.PARAM_AMBER
+        fillPaint.color = CmTheme.TEXT_PRIMARY
         canvas.drawRect(dp(2f), midY - dp(1f), w - dp(2f), midY + dp(1f), fillPaint)
         canvas.restore()
 
-        strokePaint.color = if (dragging) CmTheme.PARAM_AMBER else CmTheme.HAIRLINE
+        strokePaint.color = if (dragging) CmTheme.TEXT_PRIMARY else CmTheme.HAIRLINE
         strokePaint.strokeWidth = dp(1f)
         rectF.set(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f))
         canvas.drawRoundRect(rectF, r, r, strokePaint)
     }
 }
 
-/**
- * 右侧 88dp 高频控制轨（对齐 iPad `CMRightControlRail`，适配 392dp 高度紧凑布局）：
- * - 顶部纯净模式键 + 大号 REC 键（58dp；防误触锁开启时停录需长按 0.35s）；
- * - 前后摄切换键（仅同时存在前/后摄时可用）；
- * - 实时变焦读数 + 当前镜头短徽标（超广/主摄/长焦/前置）+ 垂直对数变焦标尺 + 光学变焦点快切（0.5x/1x/2x…）；
- * - 对焦区：AF/MF 切换（自动合焦绿 / 手动对焦琥珀）+ 对焦值 + 物理刻度跟焦轮 + 精调开关（青）。
- */
+/** Fixed REC and view controls live outside the scrollable camera rail.
+ * Both rulers share the remaining height and never shrink below 64 dp. */
+internal data class CameraRailMetrics(
+    val pad: Int, val gap: Int, val key: Int, val readout: Int,
+    val ruler: Int, val focus: Int, val content: Int
+) {
+    companion object {
+        fun fit(height: Int, density: Float): CameraRailMetrics {
+            fun px(dp: Int) = (dp * density).roundToInt()
+            val tall = height >= px(376)
+            val key = px(44)
+            val gap = px(if (tall) 6 else 4)
+            val pad = px(if (tall) 8 else 5)
+            val label = px(if (tall) 32 else 28)
+            val fixed = 2 * pad + label + key + 3 * gap
+            val free = max(px(128), height - fixed)
+            return CameraRailMetrics(pad, gap, key, label, free/2, free-free/2, fixed+free)
+        }
+    }
+}
+
 class RightControlRailView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
 ) : FrameLayout(context, attrs) {
 
     interface Listener {
-        fun onRailRecordTap()
-        fun onRailRecordHold()
-        fun onRailToggleFrontRear()
         fun onRailBeginZoom()
         fun onRailUpdateZoomTarget(globalZoom: Float)
         fun onRailEndZoom(finalZoom: Float)
-        fun onRailJumpToZoom(globalZoom: Float)
         fun onRailFocusChanged(focusValue: Float)
         fun onRailToggleAutoFocus(autoFocus: Boolean)
-        fun onRailCleanTap()
     }
 
     var listener: Listener? = null
 
-    var isRecording = false
-        set(value) {
-            if (field != value) {
-                field = value
-                recordButton.setRecording(value)
-            }
-        }
-    var recordSafetyLockEnabled = true
+    /** P1-13：ZoomController.isTargetAuthoritative；为 true 时跳过变焦回读覆盖（仍更新标尺范围）。 */
+    var zoomTargetAuthoritative: Boolean = false
+
     var autoFocusEnabled = true
         set(value) {
             if (field != value) {
@@ -187,11 +200,7 @@ class RightControlRailView @JvmOverloads constructor(
     var currentZoomFactor = 1f
         set(value) {
             field = value
-            if (!zoomRuler.isInteracting) {
-                zoomRuler.setZoomFromCamera(value, false)
-                zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2fx", value))
-            }
-            updateQuickStopHighlights()
+            zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2f×", value))
         }
     var currentFocusNormalized = 0.5f
         set(value) {
@@ -199,153 +208,118 @@ class RightControlRailView @JvmOverloads constructor(
             if (abs(nv - field) < 0.0005f) return
             field = nv
             focusWheel.value = field
-            focusValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2f", field))
+            updateAFMFAppearance()
         }
 
     val isZoomInteracting: Boolean get() = zoomRuler.isInteracting
     val isFocusInteracting: Boolean get() = focusWheel.isDragging
 
     private val density = resources.displayMetrics.density
+    private val scrollView = ScrollView(context).apply {
+        isVerticalScrollBarEnabled = false
+        overScrollMode = OVER_SCROLL_NEVER
+        isFillViewport = false
+    }
+    private val content = object : FrameLayout(context) {
+        var desiredHeightPx: Int = 0
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), max(1, desiredHeightPx))
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            layoutContent(width)
+        }
+    }
     private val leftDivider = View(context).apply { setBackgroundColor(CmTheme.HAIRLINE) }
-    private val cleanButton = ImageView(context).apply {
-        id = R.id.rail_clean_btn
-        scaleType = ImageView.ScaleType.CENTER
-        isClickable = true
-        isFocusable = true
-    }
-    private val recordButton = RecordButtonView(context).apply { id = R.id.rail_record_btn }
-    private val frontRearButton = makeLabel(context, 10f, CmTheme.ASSIST_CYAN, CmTheme.sansBold).apply {
-        id = R.id.rail_front_rear_btn
-        gravity = Gravity.CENTER
-        letterSpacing = 0.05f
-    }
-    private val zoomValueLabel = makeLabel(context, 16f, CmTheme.PARAM_AMBER, CmTheme.sansBold).apply {
+    private val zoomValueLabel = makeLabel(context, 14f, CmTheme.TEXT_PRIMARY, CmTheme.sansBold).apply {
         id = R.id.rail_zoom_value
         CmTheme.tabular(this)
         gravity = Gravity.CENTER
     }
-    private val lensBadge = makeLabel(context, 10f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
-        id = R.id.rail_lens_badge
-        gravity = Gravity.CENTER
-        letterSpacing = 0.05f
-    }
     private val zoomRuler = ZoomRulerView(context, ZoomRulerView.Orientation.VERTICAL).apply {
         id = R.id.rail_zoom_ruler
     }
-    private val quickStops = RowLayout(context).apply {
-        id = R.id.rail_quick_stops
-        gapPx = CmTheme.dp(context, 4f).toInt()
-    }
-    private val focusHeader = makeLabel(context, 9.5f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
-        id = R.id.rail_focus_header
-        gravity = Gravity.CENTER
-        letterSpacing = 0.09f
-    }
-    private val afmfButton = makeLabel(context, 10f, CmTheme.SAFE_GREEN, CmTheme.sansBold).apply {
+    private val afmfButton = makeLabel(context, 13f, CmTheme.TEXT_PRIMARY, CmTheme.sansBold).apply {
         id = R.id.rail_afmf_btn
+        CmTheme.tabular(this)
+        setAutoSizeTextTypeUniformWithConfiguration(11,13,1,TypedValue.COMPLEX_UNIT_SP)
+        background = roundedBox(CmTheme.SURFACE,CmTheme.HAIRLINE,dp(4f).toFloat(),dp(1f).toFloat())
         gravity = Gravity.CENTER
         letterSpacing = 0.05f
-    }
-    private val focusValueLabel = makeLabel(context, 11f, CmTheme.TEXT_PRIMARY, CmTheme.sansMedium).apply {
-        id = R.id.rail_focus_value
-        CmTheme.tabular(this)
-        gravity = Gravity.CENTER
     }
     private val focusWheel = FocusWheelView(context).apply { id = R.id.rail_focus_wheel }
-    private val fineButton = makeLabel(context, 10f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
-        id = R.id.rail_fine_btn
-        gravity = Gravity.CENTER
-        letterSpacing = 0.05f
-    }
-
     // 状态
-    private var isFrontActive = false
-    private var canFlipFrontRear = false
-    private var activeLensKind = CameraLensKind.UNKNOWN
-    private var opticalStops: List<Float> = listOf(0.5f, 1f)
-    private val quickStopButtons = ArrayList<TextView>()
-    private var lastFocusDispatch = 0L
+    private var focusMoved = false
+    private var focusReleaseUntil = 0L
+    private var metrics = CameraRailMetrics.fit(0,density)
 
     init {
-        setBackgroundColor(CmTheme.CHROME_BG)
+        background = CmTheme.finish(CmTheme.Finish.RAIL)
         isClickable = true
         setOnClickListener { }
-        addView(leftDivider)
-        addView(cleanButton)
-        addView(recordButton)
-        addView(frontRearButton)
-        addView(zoomValueLabel)
-        addView(lensBadge)
-        addView(zoomRuler)
-        addView(quickStops)
-        addView(focusHeader)
-        addView(afmfButton)
-        addView(focusValueLabel)
-        addView(focusWheel)
-        addView(fineButton)
+        content.addView(leftDivider)
+        content.addView(zoomValueLabel)
+        content.addView(zoomRuler)
+        content.addView(afmfButton)
+        content.addView(focusWheel)
+        scrollView.addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(scrollView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        attachTap(cleanButton) { listener?.onRailCleanTap() }
-        attachTapAndHold(
-            recordButton,
-            holdMs = 350L,
-            onTap = { listener?.onRailRecordTap() },
-            onHold = { listener?.onRailRecordHold() },
-        )
-        attachTap(frontRearButton) { listener?.onRailToggleFrontRear() }
         attachTap(afmfButton) {
+            focusReleaseUntil = 0L
             autoFocusEnabled = !autoFocusEnabled
             listener?.onRailToggleAutoFocus(autoFocusEnabled)
         }
-        attachTap(fineButton) {
-            focusWheel.fineMode = !focusWheel.fineMode
-            updateFineAppearance()
-        }
-
         zoomRuler.onBeginInteraction = { listener?.onRailBeginZoom() }
         zoomRuler.onZoomChanged = { z ->
             currentZoomFactor = z
-            zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2fx", z))
-            updateQuickStopHighlights()
             zoomRuler.contentDescription = "${L10n.string(context, "rail.zoom")} ${String.format(java.util.Locale.US, "%.2f", z)}x"
             listener?.onRailUpdateZoomTarget(z)
         }
         zoomRuler.onEndInteraction = { z ->
             currentZoomFactor = z
-            zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2fx", z))
-            updateQuickStopHighlights()
             listener?.onRailEndZoom(z)
+            updateZoomA11y()
         }
 
         focusWheel.onValueChanged = { v ->
             currentFocusNormalized = v
-            focusValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2f", v))
             if (autoFocusEnabled) {
                 autoFocusEnabled = false
             }
-            val now = SystemClock.uptimeMillis()
-            if (now - lastFocusDispatch >= 66L) {
-                lastFocusDispatch = now
-                listener?.onRailFocusChanged(v)
-            }
+            focusMoved = true
+            listener?.onRailFocusChanged(v)
         }
         focusWheel.onInteractionChanged = { active ->
-            if (!active) listener?.onRailFocusChanged(currentFocusNormalized)
+            if (active) focusMoved = false
+            if (!active && focusMoved) {
+                focusMoved = false
+                focusReleaseUntil = SystemClock.uptimeMillis() + 300L
+                listener?.onRailFocusChanged(currentFocusNormalized)
+            }
         }
 
-        rebuildQuickStopButtons()
         refreshLanguage()
     }
 
+    /** 幂等结束本轨所有进行中的交互（进入纯净/onStop/detach 时 A4 可调用）。 */
+    fun finishInteractions() {
+        zoomRuler.endInteractionIfNeeded()
+        focusWheel.endInteractionIfNeeded()
+    }
+
+    override fun onDetachedFromWindow() {
+        finishInteractions()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this && visibility != VISIBLE) finishInteractions()
+    }
+
     fun refreshLanguage() {
-        cleanButton.setImageDrawable(tintedIcon(context, R.drawable.ic_cm_clean_feed, CmTheme.TEXT_PRIMARY))
-        cleanButton.background = roundedBox(CmTheme.SURFACE, CmTheme.HAIRLINE, CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
-        cleanButton.contentDescription = L10n.string(context, "tool.clean")
-        recordButton.setLabelStrings(L10n.string(context, "x.rec_start"), L10n.string(context, "x.rec_stop"))
-        focusHeader.text = L10n.string(context, "rail.focus")
-        fineButton.text = L10n.string(context, "rail.fine")
-        updateFineAppearance()
-        updateFrontRearAppearance()
-        updateLensShortBadge()
         updateAFMFAppearance()
         updateZoomA11y()
     }
@@ -355,140 +329,66 @@ class RightControlRailView @JvmOverloads constructor(
         focusWheel.contentDescription = "${L10n.string(context, "x.focus_wheel_a11y")} ${String.format(java.util.Locale.US, "%.2f", currentFocusNormalized)}"
     }
 
-    private fun updateFrontRearAppearance() {
-        val title = if (isFrontActive) L10n.string(context, "lens.front") else L10n.string(context, "lens.rear")
-        frontRearButton.text = title
-        frontRearButton.contentDescription = title
-        val col = if (isFrontActive) CmTheme.PARAM_AMBER else CmTheme.ASSIST_CYAN
-        frontRearButton.setTextColor(col)
-        frontRearButton.background = roundedBox(CmTheme.SURFACE, CmTheme.withAlpha(col, 0.75f), CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
-    }
-
-    private fun updateLensShortBadge() {
-        when {
-            isFrontActive || activeLensKind == CameraLensKind.FRONT -> {
-                lensBadge.text = L10n.string(context, "lens.front")
-                lensBadge.setTextColor(CmTheme.PARAM_AMBER)
-            }
-            activeLensKind == CameraLensKind.ULTRA_WIDE -> {
-                lensBadge.text = L10n.string(context, "lens.short_ultra_wide")
-                lensBadge.setTextColor(CmTheme.ASSIST_CYAN)
-            }
-            activeLensKind == CameraLensKind.TELEPHOTO -> {
-                lensBadge.text = L10n.string(context, "lens.short_tele")
-                lensBadge.setTextColor(CmTheme.TEXT_PRIMARY)
-            }
-            else -> {
-                lensBadge.text = L10n.string(context, "lens.short_wide")
-                lensBadge.setTextColor(CmTheme.TEXT_SECONDARY)
-            }
-        }
-    }
-
     private fun updateAFMFAppearance() {
-        if (autoFocusEnabled) {
-            afmfButton.text = L10n.string(context, "rail.af")
-            afmfButton.setTextColor(CmTheme.SAFE_GREEN)
-            afmfButton.background = roundedBox(CmTheme.SURFACE, CmTheme.withAlpha(CmTheme.SAFE_GREEN, 0.6f), CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
-        } else {
-            afmfButton.text = L10n.string(context, "rail.mf")
-            afmfButton.setTextColor(CmTheme.PARAM_AMBER)
-            afmfButton.background = roundedBox(CmTheme.SURFACE, CmTheme.withAlpha(CmTheme.PARAM_AMBER, 0.6f), CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
-        }
-        afmfButton.contentDescription = afmfButton.text
-    }
-
-    private fun updateFineAppearance() {
-        val on = focusWheel.fineMode
-        styleTile(fineButton, CmTheme.SURFACE, if (on) CmTheme.ASSIST_CYAN else CmTheme.HAIRLINE, if (on) CmTheme.ASSIST_CYAN else CmTheme.TEXT_SECONDARY)
-    }
-
-    private fun rebuildQuickStopButtons() {
-        quickStops.removeAllViews()
-        quickStopButtons.clear()
-        val ids = intArrayOf(R.id.rail_quick_stop_0, R.id.rail_quick_stop_1, R.id.rail_quick_stop_2)
-        val count = minOf(3, opticalStops.size)
-        for (i in 0 until count) {
-            val stop = opticalStops[i]
-            val b = TextView(context).apply {
-                id = ids[i]
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                isSingleLine = true
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = CmTheme.sansBold
-                fontFeatureSettings = "tnum"
-                text = LensNaming.zoomBadge(stop)
-                contentDescription = text
-                setOnClickListener { listener?.onRailJumpToZoom(stop) }
-                setOnTouchListener { v, ev ->
-                    when (ev.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> animateFeedback(v, true)
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animateFeedback(v, false)
-                    }
-                    false
-                }
-            }
-            quickStops.addView(b)
-            quickStopButtons.add(b)
-        }
-        updateQuickStopHighlights()
-        requestLayout()
-    }
-
-    private fun updateQuickStopHighlights() {
-        for (i in quickStopButtons.indices) {
-            if (i >= opticalStops.size) break
-            val stop = opticalStops[i]
-            val sel = abs(currentZoomFactor - stop) < 0.12f
-            styleTile(
-                quickStopButtons[i],
-                CmTheme.SURFACE,
-                if (sel) CmTheme.PARAM_AMBER else CmTheme.HAIRLINE,
-                if (sel) CmTheme.PARAM_AMBER else CmTheme.TEXT_PRIMARY,
-                2.5f,
-            )
-        }
+        val reading = String.format(java.util.Locale.US,"%.2f",currentFocusNormalized)
+        afmfButton.setTextIfChanged((if(autoFocusEnabled) "AF" else "MF")+"  "+reading)
+        val mode = L10n.string(context, if(autoFocusEnabled) "rail.af" else "rail.mf")
+        afmfButton.contentDescription = L10n.string(context,"rail.focus")+" "+mode+" "+reading
     }
 
     private var lastSyncedCamera: CameraState? = null
+    private var lastSyncedAuthoritative = false
+    private var lastSyncedMinZoom = -1f
+    private var lastSyncedMaxZoom = -1f
 
-    /** 相机状态同步（单一事实源 CMCameraState；拖动中不覆盖用户读数）。 */
+    /** 有效全局变焦范围（P1-13：锁镜/前摄时来自 ZoomState.effectiveMin/MaxGlobalZoom；<=0 时回退 CameraState）。 */
+    var zoomRangeMin: Float = 0f
+    var zoomRangeMax: Float = 0f
+
+    /**
+     * 相机状态同步（单一事实源 CMCameraState；拖动/结算中不覆盖用户读数）。
+     * P1-13：`zoomTargetAuthoritative` 时跳过 zoom 回写（仅更新标尺范围）；否则只调用一次带 animate=true 的
+     * `setZoomFromCamera(value, true)`。A4 可先设 [zoomTargetAuthoritative] 或直接调用带布尔参数的重载。
+     */
     fun syncWithCameraState(state: CameraState) {
-        if (state == lastSyncedCamera) return
+        syncWithCameraStateInternal(state, zoomTargetAuthoritative)
+    }
+
+    /** 重载：A4 直接传入 `state.zoomState.isTargetAuthoritative`。 */
+    fun syncWithCameraState(state: CameraState, targetAuthoritative: Boolean) {
+        zoomTargetAuthoritative = targetAuthoritative
+        syncWithCameraStateInternal(state, targetAuthoritative)
+    }
+
+    private fun syncWithCameraStateInternal(state: CameraState, authoritative: Boolean) {
+        val minZ = if (zoomRangeMin > 0f && zoomRangeMax >= zoomRangeMin) zoomRangeMin else state.currentZoomMin
+        val maxZ = if (zoomRangeMin > 0f && zoomRangeMax >= zoomRangeMin) zoomRangeMax else state.currentZoomMax
+        if (state == lastSyncedCamera && lastSyncedAuthoritative == authoritative &&
+            lastSyncedMinZoom == minZ && lastSyncedMaxZoom == maxZ
+        ) return
         lastSyncedCamera = state
-        val frontChanged = isFrontActive != state.isFrontCameraActive
-        isFrontActive = state.isFrontCameraActive
-        canFlipFrontRear = state.hasFrontCamera && state.hasRearCamera
-        frontRearButton.isEnabled = canFlipFrontRear
-        frontRearButton.alpha = if (canFlipFrontRear) 1f else 0.45f
-        updateFrontRearAppearance()
+        lastSyncedAuthoritative = authoritative
+        lastSyncedMinZoom = minZ
+        lastSyncedMaxZoom = maxZ
+        val stops = if (state.isFrontCameraActive) listOf(1f) else state.rearOpticalZoomStops.ifEmpty { listOf(1f) }
+        zoomRuler.configureMinZoom(minZ, maxZ, stops)
 
-        activeLensKind = state.activeLens?.lensKind ?: CameraLensKind.UNKNOWN
-        updateLensShortBadge()
+        if (!focusWheel.isDragging && SystemClock.uptimeMillis() >= focusReleaseUntil) {
+            autoFocusEnabled = state.focusAuto
+            currentFocusNormalized = state.focusValue
+        }
 
-        val stops = if (isFrontActive) listOf(1f) else state.rearOpticalZoomStops.ifEmpty { listOf(1f) }
-        zoomRuler.configureMinZoom(state.currentZoomMin, state.currentZoomMax, stops)
+        if (authoritative) {
+            // 交互或结算期间不覆盖本地变焦读数。
+            updateZoomA11y()
+            return
+        }
 
         if (!zoomRuler.isInteracting && state.zoomFactor > 0.1f) {
             currentZoomFactor = state.zoomFactor
             zoomRuler.setZoomFromCamera(state.zoomFactor, true)
-            zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2fx", state.zoomFactor))
-            updateQuickStopHighlights()
         }
 
-        val newStops = state.rearOpticalZoomStops.ifEmpty { listOf(1f) }
-        if (newStops != opticalStops) {
-            opticalStops = newStops
-            rebuildQuickStopButtons()
-        } else if (frontChanged) {
-            requestLayout()
-        }
-
-        autoFocusEnabled = state.focusAuto
-        if (!focusWheel.isDragging) {
-            currentFocusNormalized = state.focusValue
-        }
         updateZoomA11y()
     }
 
@@ -496,9 +396,7 @@ class RightControlRailView @JvmOverloads constructor(
     fun mirrorLiveZoomFromPeer(zoomFactor: Float) {
         if (zoomRuler.isInteracting) return
         currentZoomFactor = zoomFactor
-        zoomValueLabel.setTextIfChanged(String.format(java.util.Locale.US, "%.2fx", zoomFactor))
         zoomRuler.setZoomFromUserAction(zoomFactor, false)
-        updateQuickStopHighlights()
         updateZoomA11y()
     }
 
@@ -514,39 +412,56 @@ class RightControlRailView @JvmOverloads constructor(
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val W = width
         val H = height
-        val pad = dp(9f)
-        val innerW = W - pad * 2
-        val hairline = max(1, (0.5f * density).toInt())
-        place(leftDivider, 0, 0, hairline, H)
+        if (W <= 0 || H <= 0) return
+        metrics=CameraRailMetrics.fit(H,density)
+        content.desiredHeightPx = if(W>=dp(320f)) H else metrics.content
+        content.forceLayout()
+        scrollView.forceLayout()
+        place(scrollView, 0, 0, W, H)
+    }
 
-        // 60Hz 设备紧凑 392dp 高度布局
-        place(cleanButton, pad, dp(8f), innerW, dp(24f))
-        val recSize = dp(50f)
-        place(recordButton, (W - recSize) / 2, dp(36f), recSize, recSize)
-        place(frontRearButton, pad, dp(90f), innerW, dp(24f))
-        place(zoomValueLabel, dp(2f), dp(117f), W - dp(4f), dp(16f))
-        place(lensBadge, dp(4f), dp(133f), W - dp(8f), dp(12f))
-
-        val rulerStart = dp(147f)
-        val stopsH = if (quickStopButtons.size > 1 && !isFrontActive) dp(20f) else 0
-        val fixedBelow = dp(4f) + stopsH + (if (stopsH > 0) dp(4f) else 0) + dp(11f) + dp(22f) + dp(12f) + dp(4f) + dp(22f) + dp(6f)
-        val available = (H - rulerStart - fixedBelow).coerceAtLeast(dp(90f))
-        val rulerH = (available * 0.60f).roundToInt().coerceIn(dp(56f), dp(148f))
-        val wheelH = (available - rulerH).coerceAtLeast(dp(40f))
-
-        place(zoomRuler, pad + dp(2f), rulerStart, innerW - dp(4f), rulerH)
-        var y = rulerStart + rulerH + dp(4f)
-        if (stopsH > 0) {
-            quickStops.visibility = VISIBLE
-            place(quickStops, pad, y, innerW, stopsH)
-            y += stopsH + dp(4f)
-        } else {
-            quickStops.visibility = GONE
+    /** 由 content.onLayout 调用；高度为 content 自身高度（回退时大于视口）。 */
+    private fun layoutTray(w: Int, h: Int) {
+        val gap = dp(8f)
+        val key = (h - 3 * gap) / 2
+        val row2 = key + gap * 2
+        val end = w
+        val start = dp(80f)
+        fun axis(view: View, y: Int, right: Int) {
+            val length = right - gap - start
+            view.rotation = 90f
+            place(view, start + (length - key) / 2, y + (key - length) / 2, key, length)
         }
-        place(focusHeader, dp(4f), y, W - dp(8f), dp(11f)); y += dp(11f)
-        place(afmfButton, pad, y, innerW, dp(22f)); y += dp(22f)
-        place(focusValueLabel, dp(4f), y, W - dp(8f), dp(12f)); y += dp(12f)
-        place(focusWheel, pad + dp(2f), y, innerW - dp(4f), wheelH); y += wheelH + dp(4f)
-        place(fineButton, pad, y, innerW, dp(22f))
+        place(leftDivider,0,0,w,max(1,dp(.5f)))
+        place(zoomValueLabel,dp(4f),gap,start-gap,key)
+        place(afmfButton,dp(4f),row2,start-gap,key)
+        zoomRuler.orientation = ZoomRulerView.Orientation.HORIZONTAL
+        zoomRuler.embeddedInTray = true
+        place(zoomRuler,start,gap,end-gap-start,key)
+        axis(focusWheel,row2,end)
+    }
+
+    private fun layoutContent(w:Int) {
+        val h=content.height
+        if(w>=dp(320f)) {
+            layoutTray(w,h)
+            return
+        }
+        zoomRuler.orientation = ZoomRulerView.Orientation.VERTICAL
+        zoomRuler.embeddedInTray = false
+        focusWheel.rotation=0f
+        val m=metrics
+        val inset=dp(8f)
+        val inner=w-2*inset
+        var y=m.pad
+        fun row(view:View, height:Int) {
+            place(view,inset,y,inner,height)
+            y += height+m.gap
+        }
+        place(leftDivider,0,0,max(1,dp(.5f)),h)
+        row(zoomValueLabel,m.readout)
+        row(zoomRuler,m.ruler)
+        row(afmfButton,m.key)
+        row(focusWheel,m.focus)
     }
 }

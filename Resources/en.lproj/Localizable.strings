@@ -13,7 +13,7 @@
 "hud.status.stby" = "STBY";
 "hud.status.rec" = "REC";
 "hud.status.waiting_camera" = "WAITING FOR CAMERA";
-"hud.status.waiting_hint" = "Tap CAM to connect or enable Remote Camera on iPhone";
+"hud.status.waiting_hint" = "Tap CAM to select a camera";
 "hud.status.reconnecting_banner" = "FROZEN · RECONNECTING (%ld)";
 "hud.status.connecting" = "CONNECTING...";
 
@@ -25,7 +25,7 @@
 "tool.waveform" = "WAVE";
 "tool.frame" = "FRAME";
 "tool.lut" = "LUT";
-"tool.transform" = "XFORM";
+"tool.transform" = "MIRROR";
 "tool.clean" = "CLEAN";
 "tool.rail" = "RAIL";
 
@@ -42,7 +42,7 @@
 "tool.cfg.hist_rgb" = "RGB";
 "tool.cfg.frame_title" = "FRAME GUIDES";
 "tool.cfg.off" = "OFF";
-"tool.cfg.transform_title" = "TRANSFORM";
+"tool.cfg.transform_title" = "MIRROR";
 "tool.cfg.mirror" = "MIRROR";
 "tool.cfg.flip" = "FLIP";
 "tool.cfg.rot180" = "ROT 180°";
@@ -78,8 +78,12 @@
 "conn.title" = "CAMERA CONNECTION · BLACKMAGIC REMOTE";
 "conn.scan" = "SCAN LAN";
 "conn.close" = "CLOSE";
+"conn.disconnect_btn" = "DISCONNECT";
+"conn.disconnect_recording_title" = "Recording — disconnect?";
+"conn.disconnect_recording_msg" = "Disconnecting ends monitoring and remote control on this device. Disconnect anyway?";
+"conn.disconnect_confirm_btn" = "Disconnect";
 "conn.discovered_header" = "DISCOVERED CAMERAS (_bmd-cam-control._tcp)";
-"conn.scanning_empty" = "Scanning local network...\nEnsure Blackmagic Camera Remote Control is ON.";
+"conn.scanning_empty" = "Searching for cameras…\nEnable Remote Camera in Blackmagic Camera\non a device on the same network.";
 "conn.manual_header" = "MANUAL IP CONNECTION";
 "conn.host_placeholder" = "Camera IP (e.g. 192.168.1.10)";
 "conn.port_placeholder" = "Port (default 2222)";
@@ -104,7 +108,6 @@
 "settings.profile_30" = "Std 30P";
 "settings.profile_60" = "Smooth 60P";
 "settings.monitor_volume" = "Monitor Volume";
-"settings.screen_brightness" = "Screen Brightness";
 "settings.mute" = "Mute";
 "settings.unmute" = "Unmute";
 "settings.rec_safety_lock" = "Record Safety Lock (Hold 0.35s to Stop)";
@@ -161,3 +164,102 @@
 "diag.close" = "CLOSE";
 "diag.section.summary" = "LIVE SUMMARY";
 "diag.section.logs" = "BOUNDED LOGS (SANITIZED, MAX 500)";
+
+/* v0.4.5 Telemetry / Top bar decode badge (P2-1) */
+"hud.decode.hw" = "HW";
+"hud.decode.sw" = "SW";
+
+/* v0.4.5 Guides & Safe Area panel (P1-10 / P1-11) */
+"tool.guide.title" = "Guides & Safe Area";
+"tool.guide.done" = "Done";
+"tool.guide.section.aspect" = "Frame Reference";
+"tool.guide.section.overlay" = "Overlays";
+"tool.guide.section.matte" = "Matte Density";
+"tool.guide.section.safe_area" = "Safe Area";
+"guide.thirds" = "Thirds";
+"guide.center_cross" = "Center Cross";
+"guide.safe_area" = "Safe Area";
+"guide.matte.light" = "Light";
+"guide.matte.medium" = "Medium";
+"guide.matte.deep" = "Deep";
+"guide.matte.hint" = "Dimming outside the frame";
+"guide.safe.follow" = "Follow Picture";
+"guide.safe.custom" = "Custom";
+"guide.safe.width" = "Width";
+"guide.safe.ratio_wh" = "Ratio";
+
+/* v0.4.5 Quick Settings / Camera Extras panel (P1-2 / P2-4) */
+"settings.camera_ext" = "Camera Extras";
+"cam.ext.readonly" = "Read-only on camera";
+"cam.ext.unsupported" = "Not provided by camera";
+"cam.ext.stabilization" = "Stabilization";
+"cam.ext.aperture" = "Aperture";
+"cam.ext.light" = "Camera Light";
+"cam.ext.light_level" = "Level";
+"cam.ext.ae_pref" = "AE Preference";
+"cam.ext.zoom_transition" = "Zoom Transition";
+"cam.ext.presets" = "Presets";
+"cam.ext.format" = "Recording format";
+"cam.ext.audio_source" = "Audio source";
+"cam.stab.level1" = "Standard";
+"cam.stab.level2" = "Enhanced";
+"cam.stab.level_unknown" = "Level %d";
+"cam.ae.speed" = "Speed";
+"cam.ae.balanced" = "Balanced";
+"cam.ae.quality" = "Quality";
+"cam.ae.unknown" = "Pref #%d";
+
+/* v0.4.5 Parameter names (P1-14 / P1-7) */
+"param.iso" = "ISO";
+"param.wb" = "WB";
+"param.tint" = "Tint";
+"param.shutter" = "Shutter";
+"param.focus" = "Focus";
+"param.ev" = "EV";
+"param.stabilization" = "Stabilization";
+"param.aperture" = "Aperture";
+"param.light" = "Camera Light";
+"param.ae_pref" = "AE Preference";
+
+/* v0.4.5 Connection steps (P1-1) */
+"conn.step.ws" = "Connecting socket";
+"conn.step.hello" = "Authenticating";
+"conn.step.pin" = "Pairing PIN";
+"conn.step.sdp" = "Negotiating media";
+"conn.step.ice" = "Connecting path";
+"conn.step.dtls" = "Securing channel";
+"conn.step.data_channel" = "Control channel";
+"conn.step.proto_hello" = "Remote handshake";
+"conn.step.preview" = "Waiting for first frame";
+"conn.slow_hint" = "Still connecting — check camera";
+"conn.camera_busy" = "Camera in use. Disconnect the other controller first.";
+"conn.no_video" = "Connected without video. Disconnect other controllers, wait for the camera and retry.";
+"conn.timeout" = "No response. Disconnect other controllers. If the camera is idle, go Home, return to the camera and scan again.";
+"conn.cancel" = "Cancel";
+"conn.cancelled" = "Connection cancelled";
+"conn.local_network_hint" = "Allow CineMonitor in Settings > Privacy & Security > Local Network";
+
+/* v0.4.5 Write failure / Back / Audio toasts */
+"toast.param_write_failed_range" = "Failed to set %@ to %@ (range %@–%@)";
+"toast.param_write_failed_readonly" = "%@ is read-only on camera";
+"toast.focus_unconfirmed" = "Focus not confirmed. Check the camera connection.";
+"toast.param_write_failed_timeout" = "Timed out setting %@ to %@ — reverted to camera value";
+"toast.zoom_failed" = "Zoom write failed — reverted to camera value";
+"toast.audio_muted" = "Monitoring muted";
+"toast.audio_unmuted" = "Monitoring unmuted";
+"toast.back_recording" = "Recording — stop recording first";
+"toast.back_confirm_title" = "Disconnect and exit?";
+"toast.back_confirm_msg" = "Connected to camera. Exit will disconnect.";
+"common.cancel" = "Cancel";
+"common.confirm" = "Confirm";
+"common.disconnect_exit" = "Disconnect & Exit";
+
+/* v0.4.5 Diagnostics labels (P1-15) */
+"diag.platform" = "Platform";
+"diag.decode_path" = "Decode Path";
+"diag.compat" = "Compatibility";
+
+"tool.palette" = "Tools";
+"settings.clean_info" = "Camera info in clean view";
+
+"clean.record_hint" = "Tap to exit. Hold 0.35 s with one finger to focus or three to start or stop recording.";

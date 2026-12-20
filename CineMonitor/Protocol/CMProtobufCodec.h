@@ -213,6 +213,13 @@ typedef struct {
     bool has_recorded_duration;
     cm_pb_timecode_t recorded_duration;
 
+    // Focus Markers (17)
+    float focus_marker_pos;
+    int32_t focus_marker_state;
+
+    // State (20)
+    int32_t camera_state_code;
+
     // Recording Format (19)
     uint32_t width;
     uint32_t height;
@@ -241,6 +248,30 @@ typedef struct {
 
     // Aperture (33)
     float aperture;
+
+    // Aperture Values (31): lens name + packed float32 values
+    char aperture_lens_name[64];
+    float aperture_values[16];
+    size_t aperture_value_count;
+
+    // Stabilization Values (32): lens name + packed varint levels
+    char stabilization_lens_name[64];
+    int32_t stabilization_values[16];
+    size_t stabilization_value_count;
+
+    // Settings Presets (35) / Settings Preset (36)
+    char available_settings_presets[16][64];
+    size_t available_settings_preset_count;
+    char settings_preset[64];
+    bool has_settings_preset;
+
+    // Zoom Transition (37)
+    float zoom_transition;
+
+    // Auto Exposure Preferences (38, 39)
+    int32_t auto_exposure_preferences[16];
+    size_t auto_exposure_preference_count;
+    int32_t auto_exposure_preference;
 
     // Light (40)
     bool light_enabled;
@@ -338,6 +369,21 @@ bool cm_pb_encode_write_poi(cm_pb_buf_t *out, uint64_t msg_id, cm_pb_poi_type_t 
 bool cm_pb_encode_write_stabilization(cm_pb_buf_t *out, uint64_t msg_id, int32_t level);
 bool cm_pb_encode_write_light(cm_pb_buf_t *out, uint64_t msg_id, bool enabled, uint32_t value);
 bool cm_pb_encode_write_lut(cm_pb_buf_t *out, uint64_t msg_id, const char *lut_name, bool display_lut, bool record_lut);
+// Extended property writers (P2-4): field1 float32 aperture / field1 varint preference.
+bool cm_pb_encode_write_aperture(cm_pb_buf_t *out, uint64_t msg_id, float aperture);
+bool cm_pb_encode_write_auto_exposure_preference(cm_pb_buf_t *out, uint64_t msg_id, int32_t pref);
+
+// ---------------------------------------------------------------------------
+// Pure helpers (shared by protocol state layer + host unit tests)
+// ---------------------------------------------------------------------------
+
+/// Clamp ISO to [min_iso, max_iso]. Returns `iso` unchanged when range is not ready
+/// (min_iso == 0 or max_iso < min_iso). Does NOT mutate the wire encoder input.
+uint32_t CMClampIso(uint32_t iso, uint32_t min_iso, uint32_t max_iso);
+
+/// Display text for protocol video codec enum: "H.264", "HEVC", "HEVC 10bit",
+/// "HEVC 422 10bit"; unknown/unspecified -> "--".
+const char *cm_pb_video_codec_display_name(cm_pb_video_codec_t codec);
 
 // ---------------------------------------------------------------------------
 // Decoder (parses SubordinateMessages and invokes cb for each SubordinateMessage)

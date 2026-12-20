@@ -239,6 +239,37 @@ data class PbProperty(
     val selectedLut: String = "",
     val isDisplayLut: Boolean = false,
     val isRecordLut: Boolean = false,
+
+    // ---- P2-4 扩展属性（契约 §6 属性矩阵）----
+    // Focus Markers (17)
+    val focusMarkerPos: Float = 0f,
+    val focusMarkerState: Int = 0,
+
+    // State (20)
+    val stateCode: Int = 0,
+
+    // Aperture Values (31): f1 lens name, f2 packed float32 values
+    val apertureLensName: String = "",
+    val apertureValues: List<Float> = emptyList(),
+
+    // Stabilization Values (32): f1 lens name, f2 packed varint levels
+    val stabilizationLensName: String = "",
+    val stabilizationValues: List<Int> = emptyList(),
+
+    // Available Settings Presets (35): repeated string
+    val settingsPresets: List<String> = emptyList(),
+
+    // Settings Preset (36): f1 string
+    val settingsPreset: String = "",
+
+    // Zoom Transition (37): f1 float32
+    val zoomTransition: Float = 0f,
+
+    // Available Auto Exposure Preferences (38): f1 packed varint
+    val autoExposurePreferences: List<Int> = emptyList(),
+
+    // Auto Exposure Preference (39): f1 varint
+    val autoExposurePreference: Int = 0,
 )
 
 /** 解码后的 `cm_pb_subordinate_msg_t`。 */
@@ -553,6 +584,29 @@ object ProtobufCodec {
         return wrapWriteProperty(msgId, PropId.LUT, v.toByteArray())
     }
 
+    /** P2-4：CAM_APERTURE(33) 写 `field1 float32 aperture`（对应 iPad `cm_pb_encode_write_aperture`）。 */
+    fun encodeWriteAperture(msgId: Long, aperture: Float): ByteArray {
+        val v = PbWriter(8)
+        v.writeFloat(1, aperture)
+        return wrapWriteProperty(msgId, PropId.CAM_APERTURE, v.toByteArray())
+    }
+
+    /** P2-4：CAM_AUTO_EXPOSURE_PREFERENCE(39) 写 `field1 varint pref`（对应 iPad `cm_pb_encode_write_auto_exposure_preference`）。 */
+    fun encodeWriteAutoExposurePreference(msgId: Long, pref: Int): ByteArray {
+        val v = PbWriter(8)
+        v.writeInt32(1, pref)
+        return wrapWriteProperty(msgId, PropId.CAM_AUTO_EXPOSURE_PREFERENCE, v.toByteArray())
+    }
+
+    /**
+     * 纯函数：把 ISO 钳制到相机回报范围 `[min, max]`（P1-14 共享单测；编码器 [encodeWriteIso] 本身不 clamp）。
+     * 范围无效（未收到：min<=0 或 max<min）时原样返回，由调用方按「范围未就绪」拒绝写入。
+     */
+    fun clampIsoToRange(iso: Int, min: Int, max: Int): Int {
+        if (min <= 0 || max < min) return iso
+        return iso.coerceIn(min, max)
+    }
+
     // =========================================================================
     // Reader / Decoder（与 CMProtobufCodec.c 解码逻辑逐行对应）
     // =========================================================================
@@ -727,6 +781,18 @@ object ProtobufCodec {
         var selectedLut: String = ""
         var isDisplayLut: Boolean = false
         var isRecordLut: Boolean = false
+        var focusMarkerPos: Float = 0f
+        var focusMarkerState: Int = 0
+        var stateCode: Int = 0
+        var apertureLensName: String = ""
+        val apertureValues = ArrayList<Float>(4)
+        var stabilizationLensName: String = ""
+        val stabilizationValues = ArrayList<Int>(4)
+        val settingsPresets = ArrayList<String>(4)
+        var settingsPreset: String = ""
+        var zoomTransition: Float = 0f
+        val autoExposurePreferences = ArrayList<Int>(4)
+        var autoExposurePreference: Int = 0
     }
 
     private class MSubordinate {
@@ -1115,7 +1181,9 @@ object ProtobufCodec {
                             decodeRational(sp, p.fpsMax)
                         } else if (sf == 4 && swt == WT_LEN) {
                             val sp = sr.readLenBytes() ?: break
-                            if (p.fpsValues.size < 16) {
+                            // 实测 Xiaomi 3.3.2 返回 12..60 共 49 个可选拍摄帧率；旧上限 16 截断了 28..60，
+                            // 导致 FPS 编辑器无法选择 30/50/60 档。
+                            if (p.fpsValues.size < 64) {
                                 val rat = MRational()
                                 decodeRational(sp, rat)
                                 p.fpsValues.add(rat)
@@ -1177,6 +1245,99 @@ object ProtobufCodec {
                         } else if (sf == 3 && swt == WT_VARINT) {
                             val sv = sr.readVarint() ?: break
                             p.isRecordLut = sv != 0L
+                        } else handled = false
+                    }
+                    PropId.CAM_FOCUS_MARKERS -> {
+                        // 17: f1 float focus_marker_pos, f5 varint focus_marker_state
+                        if (sf == 1 && swt == WT_32BIT) {
+                            p.focusMarkerPos = sr.readFloat() ?: break
+                        } else if (sf == 5 && swt == WT_VARINT) {
+                            val sv = sr.readVarint() ?: break
+                            p.focusMarkerState = sv.toInt()
+                        } else handled = false
+                    }
+                    PropId.STATE -> {
+                        // 20: f1 varint state code
+                        if (sf == 1 && swt == WT_VARINT) {
+                            val sv = sr.readVarint() ?: break
+                            p.stateCode = sv.toInt()
+                        } else handled = false
+                    }
+                    PropId.CAM_APERTURE_VALUES -> {
+                        // 31: f1 lens name, f2 packed (or unpacked) float32 aperture values
+                        if (sf == 1 && swt == WT_LEN) {
+                            val sp = sr.readLenBytes() ?: break
+                            p.apertureLensName = fixedString(sp, CAP_64)
+                        } else if (sf == 2 && swt == WT_LEN) {
+                            val packed = sr.readLenBytes() ?: break
+                            val pr = PbReader(packed, 0, packed.size)
+                            while (pr.hasRemaining() && p.apertureValues.size < 16) {
+                                val fv = pr.readFloat() ?: break
+                                p.apertureValues.add(fv)
+                            }
+                        } else if (sf == 2 && swt == WT_32BIT) {
+                            val fv = sr.readFloat() ?: break
+                            if (p.apertureValues.size < 16) p.apertureValues.add(fv)
+                        } else handled = false
+                    }
+                    PropId.CAM_STABILIZATION_VALUES -> {
+                        // 32: f1 lens name, f2 packed (or unpacked) varint levels
+                        if (sf == 1 && swt == WT_LEN) {
+                            val sp = sr.readLenBytes() ?: break
+                            p.stabilizationLensName = fixedString(sp, CAP_64)
+                        } else if (sf == 2 && swt == WT_LEN) {
+                            val packed = sr.readLenBytes() ?: break
+                            val pr = PbReader(packed, 0, packed.size)
+                            while (pr.hasRemaining() && p.stabilizationValues.size < 16) {
+                                val sv = pr.readVarint() ?: break
+                                p.stabilizationValues.add(sv.toInt())
+                            }
+                        } else if (sf == 2 && swt == WT_VARINT) {
+                            val sv = sr.readVarint() ?: break
+                            if (p.stabilizationValues.size < 16) p.stabilizationValues.add(sv.toInt())
+                        } else handled = false
+                    }
+                    PropId.AVAILABLE_SETTINGS_PRESETS -> {
+                        // 35: repeated string（实测为空；wire 布局按 repeated string f1 兼容解析）
+                        if (sf == 1 && swt == WT_LEN) {
+                            val sp = sr.readLenBytes() ?: break
+                            if (p.settingsPresets.size < 16) {
+                                p.settingsPresets.add(fixedString(sp, CAP_64))
+                            }
+                        } else handled = false
+                    }
+                    PropId.SETTINGS_PRESET -> {
+                        // 36: f1 string preset name（实测为空）
+                        if (sf == 1 && swt == WT_LEN) {
+                            val sp = sr.readLenBytes() ?: break
+                            p.settingsPreset = fixedString(sp, CAP_64)
+                        } else handled = false
+                    }
+                    PropId.CAM_ZOOM_TRANSITION -> {
+                        // 37: f1 float32 transition
+                        if (sf == 1 && swt == WT_32BIT) {
+                            p.zoomTransition = sr.readFloat() ?: break
+                        } else handled = false
+                    }
+                    PropId.AVAILABLE_AUTO_EXPOSURE_PREFERENCES -> {
+                        // 38: f1 packed (or unpacked) varint preference ids
+                        if (sf == 1 && swt == WT_LEN) {
+                            val packed = sr.readLenBytes() ?: break
+                            val pr = PbReader(packed, 0, packed.size)
+                            while (pr.hasRemaining() && p.autoExposurePreferences.size < 16) {
+                                val sv = pr.readVarint() ?: break
+                                p.autoExposurePreferences.add(sv.toInt())
+                            }
+                        } else if (sf == 1 && swt == WT_VARINT) {
+                            val sv = sr.readVarint() ?: break
+                            if (p.autoExposurePreferences.size < 16) p.autoExposurePreferences.add(sv.toInt())
+                        } else handled = false
+                    }
+                    PropId.CAM_AUTO_EXPOSURE_PREFERENCE -> {
+                        // 39: f1 varint preference
+                        if (sf == 1 && swt == WT_VARINT) {
+                            val sv = sr.readVarint() ?: break
+                            p.autoExposurePreference = sv.toInt()
                         } else handled = false
                     }
                     else -> handled = false
@@ -1394,6 +1555,18 @@ object ProtobufCodec {
         selectedLut = selectedLut,
         isDisplayLut = isDisplayLut,
         isRecordLut = isRecordLut,
+        focusMarkerPos = focusMarkerPos,
+        focusMarkerState = focusMarkerState,
+        stateCode = stateCode,
+        apertureLensName = apertureLensName,
+        apertureValues = apertureValues.toList(),
+        stabilizationLensName = stabilizationLensName,
+        stabilizationValues = stabilizationValues.toList(),
+        settingsPresets = settingsPresets.toList(),
+        settingsPreset = settingsPreset,
+        zoomTransition = zoomTransition,
+        autoExposurePreferences = autoExposurePreferences.toList(),
+        autoExposurePreference = autoExposurePreference,
     )
 
     private fun MSubordinate.toImmutable(): PbSubordinateMessage = PbSubordinateMessage(

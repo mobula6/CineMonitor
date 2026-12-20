@@ -276,7 +276,139 @@ static void test_renegotiation_reset_and_new_stream(void) {
     printf("[PASS] test_renegotiation_reset_and_new_stream\n");
 }
 
+
+static void feed(CMH265Depacketizer *dep, uint16_t seq, int type, uint64_t t) {
+    uint8_t pkt[128], nal[20];
+    make_hevc_nal(nal, type, 10, 0x21);
+    size_t n = build_rtp(pkt, seq, seq * 3000u, true, nal, 12);
+    cm_h265_depack_push_rtp(dep, pkt, n, t);
+}
+
+static void test_burst_deadlines_and_pli(void) {
+    TestCtx tc = {0};
+    CMH265Depacketizer *dep = cm_h265_depack_create(&tc, on_h265_frame, on_pli);
+    cm_h265_depack_configure(dep, 128, 40);
+    feed(dep, 100, 19, 0);
+    assert(tc.frames_ok == 1);
+    for (int i=102; i<=181; ++i) feed(dep, i, 1, 1);
+    feed(dep, 101, 1, 8);
+    CMDepackDetailedStats st;
+    cm_h265_depack_get_detailed_stats(dep,&st);
+    printf("80 reordered packets, 8ms: %d frames, %llu gaps\n",tc.frames_ok,(unsigned long long)st.rtp_seq_gaps);
+#ifndef CM_COMPARE_LEGACY
+    assert(tc.frames_ok == 82 && tc.pli_count == 0 && st.rtp_seq_gaps == 0);
+#endif
+    cm_h265_depack_destroy(dep);
+
+    tc = (TestCtx){0};
+    dep = cm_h265_depack_create(&tc, on_h265_frame, on_pli);
+    cm_h265_depack_configure(dep,128,40);
+    feed(dep, 1, 19, 100);
+    feed(dep, 3, 1, 101);
+    feed(dep, 5, 1, 101);
+    feed(dep, 7, 1, 101);
+    feed(dep, 8, 1, 141);
+    cm_h265_depack_get_detailed_stats(dep,&st);
+    printf("3 simultaneous holes, 40ms: %llu gaps resolved\n",(unsigned long long)st.rtp_seq_gaps);
+#ifndef CM_COMPARE_LEGACY
+    assert(tc.pli_count == 1 && st.rtp_seq_gaps == 3 && tc.frames_ok==1);
+#endif
+    int retry = 0;
+    for(int ms=10;ms<=3000;ms+=10) {
+        feed(dep, 8+ms/10, 1, 141+ms);
+        if (!retry && tc.pli_count>=2) retry=ms;
+    }
+    printf("loss: retry %d ms, %d requests in 3s\n",retry,tc.pli_count);
+#ifndef CM_COMPARE_LEGACY
+    assert(retry==250 && tc.pli_count<=6 && tc.frames_ok==1);
+#endif
+    feed(dep,309,19,3200);
+    assert(tc.last_was_kf && tc.frames_ok==2);
+    cm_h265_depack_destroy(dep);
+    printf("[PASS] test_burst_deadlines_and_pli\n");
+}
+
+
+#ifndef CM_COMPARE_LEGACY
+
+static void test_fragmented_refresh_cannot_preempt_repair(void) {
+    // A missing start, middle, or end of a refresh does not justify
+    // sacrificing still recoverable earlier access units.
+    for (int lost=0;lost<3;lost++) {
+        TestCtx tc={0};
+        CMH265Depacketizer *dep=cm_h265_depack_create(&tc,on_h265_frame,on_pli);
+        cm_h265_depack_configure(dep,128,40);
+        cm_h265_depack_enable_repair(dep,true);
+        feed(dep,1,19,100);
+        feed(dep,3,1,110);
+        uint8_t pkt[64],fu[]={98,1,19,0x90,0x81};
+        uint8_t part[]={0x80,0,0x40};
+        for (int i=0;i<3;i++) {
+            if(i==lost) continue;
+            fu[2]=part[i]|19;
+            size_t n=build_rtp(pkt,4+i,12000,i==2,fu,sizeof(fu));
+            cm_h265_depack_push_rtp(dep,pkt,n,155+i);
+        }
+        feed(dep,2,1,175);
+        assert(tc.frames_ok==3);
+        fu[2]=part[lost]|19;
+        size_t n=build_rtp(pkt,4+lost,12000,lost==2,fu,sizeof(fu));
+        cm_h265_depack_push_rtp(dep,pkt,n,180);
+        assert(tc.frames_ok==4 && tc.keyframes_ok==2);
+        cm_h265_depack_destroy(dep);
+    }
+    printf("[PASS] test_fragmented_refresh_cannot_preempt_repair\n");
+}
+
+static void test_repair_while_waiting_for_refresh(void) {
+    TestCtx tc = {0};
+    CMH265Depacketizer *dep = cm_h265_depack_create(&tc,on_h265_frame,on_pli);
+    cm_h265_depack_configure(dep,128,40);
+    feed(dep,1,19,100);
+    feed(dep,1,19,101); // genuine duplicate must not change the deadline
+    feed(dep,3,1,105);
+    feed(dep,4,1,145);
+    assert(tc.pli_count==1 && tc.frames_ok==1);
+    feed(dep,2,1,155); // confirmed late
+    cm_h265_depack_enable_repair(dep,true);
+    feed(dep,5,19,163);
+    feed(dep,7,1,480);
+    feed(dep,8,1,520);
+    assert(tc.pli_count==2 && tc.frames_ok==2); // feedback is not delayed
+    feed(dep,9,1,575);
+    feed(dep,6,1,601); // original packet returns 121ms into the hole
+    assert(tc.frames_ok==6 && tc.last_ts==27000);
+    CMDepackDetailedStats st;
+    cm_h265_depack_get_detailed_stats(dep,&st);
+    assert(st.late_packets==1 && st.rescued_runs==1 && st.rtp_seq_gaps==1);
+    feed(dep,11,1,700);
+    feed(dep,12,1,740);
+    feed(dep,13,19,745); // independent picture preempts retained packets
+    assert(tc.frames_ok==7 && tc.last_was_kf);
+    feed(dep,15,1,930);
+    feed(dep,16,1,1079);
+    cm_h265_depack_get_detailed_stats(dep,&st);
+    assert(st.rtp_seq_gaps==2);
+    feed(dep,17,1,1080); // 150ms bound
+    cm_h265_depack_get_detailed_stats(dep,&st);
+    assert(st.rtp_seq_gaps==3);
+    feed(dep,18,19,1100);
+    assert(tc.frames_ok==8);
+    for (int k=19;k<519;k++) {
+        feed(dep,(uint16_t)k,1,1100+(uint64_t)k*33);
+        assert(tc.frames_ok==k-10); // zero-frame steady-state delay
+    }
+    cm_h265_depack_destroy(dep);
+    printf("[PASS] test_repair_while_waiting_for_refresh\n");
+}
+#endif
+
 int main(void) {
+#ifndef CM_COMPARE_LEGACY
+    test_fragmented_refresh_cannot_preempt_repair();
+    test_repair_while_waiting_for_refresh();
+#endif
+    test_burst_deadlines_and_pli();
     test_sprop_and_single_and_fu_and_ap();
     test_reorder_wrap_and_duplicates();
     test_loss_timeout_and_force_wait_irap();

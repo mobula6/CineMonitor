@@ -10,8 +10,8 @@ import com.dsh.cinemonitor.diag.CrashReporter
  * 1. 安装 [AppGraph]（进程级 DI）并预热进程级 [SessionController]（构造协议/媒体/渲染/发现线程）；
  * 2. 安装 [CrashReporter] 未捕获异常捕获（落盘 `filesDir/diagnostics/crash-*.txt` + 诊断日志，随后交还系统默认处理）；
  * 3. 注册 JVM shutdown hook（对齐 iPad `AppDelegate` SIGTERM 处理）：退出前尽力执行
- *    [SessionController.shutdownCleanlyForProcessExit]（`protocol.disconnect(clean=true)` → DisconnectEvent→150ms→关 DC→
- *    100ms→关 PC → 释放 GPU/媒体/协议）。注意：Android 上 `am force-stop` / `kill -9` 无法拦截，系统强杀时
+ *    [SessionController.shutdownCleanlyForProcessExit]（`protocol.disconnect(clean=true)` → 异步告知相机断开→关 DC→
+ *    关 PC → 释放 GPU/媒体/协议）。注意：Android 上 `am force-stop` / `kill -9` 无法拦截，系统强杀时
  *    相机端可能残留单控制器占用，需用户在相机端重新开关 Remote Camera（与 iPad 版 2.4 限制同类）；
  * 4. `onTrimMemory` 转发给 [SessionController]（后台/低内存释放瞬态 GPU 资源，保留会话与前台服务）。
  */

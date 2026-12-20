@@ -14,10 +14,10 @@ import android.os.Looper
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
-import com.dsh.cinemonitor.render.FrameGuideAspect
 import com.dsh.cinemonitor.render.RenderConfig
+import com.dsh.cinemonitor.render.RenderMath
 import com.dsh.cinemonitor.render.ScopeMode
-import kotlin.math.floor
+import com.dsh.cinemonitor.render.VideoRotation
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
@@ -44,6 +44,50 @@ class ScopeOverlayView @JvmOverloads constructor(
     private var showFrozen = false
     private var waitingMode = 0 // 0 无; 1 等待相机信号; 2 正在连接
     private var waitingDetail: String? = null
+
+    /**
+     * 视频原始尺寸（编码宽高，px）；用于安全框可见区域 AspectFit（契约 §1.4 步骤 1）。
+     * 未知（<=0）时可见区域按整个视口处理。
+     */
+    var videoWidth: Int = 0
+        set(value) {
+            val v = max(0, value)
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
+
+    var videoHeight: Int = 0
+        set(value) {
+            val v = max(0, value)
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
+
+    /**
+     * 纯净模式（P1-9）：为 true 时本视图不绘制任何辅助层（辅助线/安全框/伪色图例/示波器/PiP/Tally/横幅/准星），
+     * 且不拦截触摸。A4 同时将视图置 INVISIBLE 并传入 clean 配置副本；本开关作为双保险并便于退出恢复。
+     */
+    var cleanFeed: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (value) {
+                    reticleVisible = false
+                    reticleFade?.let { handler.removeCallbacks(it) }
+                    reticleFade = null
+                    reticleScaleAnim?.cancel()
+                    reticleAlphaAnim?.cancel()
+                }
+                invalidate()
+            }
+        }
+
+    private var scopeGrabScale = 1f
+    private var scopeGrabAnim: ValueAnimator? = null
 
     private val histBins = IntArray(1024)
     private var hasHist = false
@@ -84,11 +128,26 @@ class ScopeOverlayView @JvmOverloads constructor(
     private val histPath = Path()
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    private val scopeW get() = dp(240f)
-    private val scopeH get() = dp(124f)
+    // Only the draggable scope uses the lower letterbox. All camera coordinates
+    // remain in the original video rectangle, with no change to the GL surface.
+    var scopeGutter = 0
+    private val scopeW get() = min(dp(if (scopeGutter > 0) 354f else 240f), max(0f, width - dp(28f)))
+    private val scopeBottomGap get() = dp(if (scopeGutter > 0) 12f else 56f)
+    private val scopeH get() = min(dp(if (scopeGutter >= dp(178f)) 156f else 124f), max(0f, height - scopeBottomGap - dp(12f)))
 
     private fun dp(v: Float) = v * density
     private fun sp(v: Float) = v * scaledDensity
+
+    /** 更新视频尺寸（A4 在 cameraState 更新时调用；未知传 0）。 */
+    fun setVideoSize(width: Int, height: Int) {
+        videoWidth = width
+        videoHeight = height
+    }
+
+    /** 设置纯净模式辅助层抑制开关（P1-9）；退出纯净后恢复绘制（等价直接赋值 [cleanFeed]）。 */
+    fun applyCleanFeed(enabled: Boolean) {
+        cleanFeed = enabled
+    }
 
     fun applyState(
         renderConfig: RenderConfig,
@@ -96,6 +155,9 @@ class ScopeOverlayView @JvmOverloads constructor(
         frozen: Boolean,
         waiting: Int,
         detail: String?,
+        videoWidth: Int = this.videoWidth,
+        videoHeight: Int = this.videoHeight,
+        cleanFeed: Boolean = this.cleanFeed,
     ) {
         var changed = false
         if (config != renderConfig) {
@@ -118,10 +180,25 @@ class ScopeOverlayView @JvmOverloads constructor(
             waitingDetail = detail
             changed = true
         }
+        val vw = max(0, videoWidth)
+        val vh = max(0, videoHeight)
+        if (this.videoWidth != vw) {
+            this.videoWidth = vw
+            changed = true
+        }
+        if (this.videoHeight != vh) {
+            this.videoHeight = vh
+            changed = true
+        }
+        if (this.cleanFeed != cleanFeed) {
+            this.cleanFeed = cleanFeed
+            changed = true
+        }
         if (changed) invalidate()
     }
 
     fun updateHistogramBins(bins: IntArray) {
+        if (cleanFeed) return
         val n = min(bins.size, histBins.size)
         if (n <= 0) return
         System.arraycopy(bins, 0, histBins, 0, n)
@@ -132,6 +209,7 @@ class ScopeOverlayView @JvmOverloads constructor(
     }
 
     fun updateWaveformGrid(grid: IntArray) {
+        if (cleanFeed) return
         if (grid.size < 256 * 128) return
         for (row in 0 until 128) {
             val imgRow = 127 - row
@@ -161,8 +239,9 @@ class ScopeOverlayView @JvmOverloads constructor(
         if (config.scopeMode == ScopeMode.WAVEFORM_LUMA) invalidate()
     }
 
-    /** 显示 56dp 对焦/点测框（视口像素坐标）。 */
+    /** 显示 56dp 对焦/点测框（视口像素坐标）。纯净模式不绘制辅助层。 */
     fun showReticle(xPx: Float, yPx: Float) {
+        if (cleanFeed) return
         reticleX = xPx
         reticleY = yPx
         reticleVisible = true
@@ -206,6 +285,7 @@ class ScopeOverlayView @JvmOverloads constructor(
         reticleScaleAnim?.cancel()
         reticleAlphaAnim?.cancel()
         scopeSnapAnim?.cancel()
+        scopeGrabAnim?.cancel()
         super.onDetachedFromWindow()
     }
 
@@ -215,17 +295,34 @@ class ScopeOverlayView @JvmOverloads constructor(
         val w = scopeW
         val h = scopeH
         return if (!scopeManuallyPositioned) {
-            RectF(dp(14f), height - h - dp(12f), dp(14f) + w, height - dp(12f))
+            RectF(dp(14f), height - h - scopeBottomGap, dp(14f) + w, height - scopeBottomGap)
         } else {
             val x = scopeCustomX.coerceIn(dp(8f), max(dp(8f), width - w - dp(8f)))
-            val y = scopeCustomY.coerceIn(dp(8f), max(dp(8f), height - h - dp(8f)))
+            val y = scopeCustomY.coerceIn(dp(8f), max(dp(8f), height - h - scopeBottomGap))
             RectF(x, y, x + w, y + h)
+        }
+    }
+
+    /** 拖动抓取反馈（契约 §2.5）：按下 90ms scale→0.97 + 边框高亮；松开 180ms 回弹。 */
+    private fun animateScopeGrab(pressed: Boolean) {
+        scopeGrabAnim?.cancel()
+        val target = if (pressed) CmMotion.PRESS_GRAB_SCALE else 1f
+        if (scopeGrabScale == target) return
+        scopeGrabAnim = ValueAnimator.ofFloat(scopeGrabScale, target).apply {
+            duration = if (pressed) CmMotion.MOTION_PRESS_IN_MS else CmMotion.MOTION_PRESS_OUT_MS
+            interpolator = if (pressed) CmMotion.pressInInterpolator() else CmMotion.pressOutInterpolator()
+            addUpdateListener {
+                scopeGrabScale = it.animatedValue as Float
+                invalidate()
+            }
+            start()
         }
     }
 
     // ---------------------------------------------------------------- 触摸（仅浮动示波器窗口）
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (cleanFeed) return false
         if (config.scopeMode == ScopeMode.OFF) return false
         val r = currentScopeRect()
         val inside = event.x >= r.left - dp(6f) && event.x <= r.right + dp(6f) &&
@@ -242,21 +339,23 @@ class ScopeOverlayView @JvmOverloads constructor(
                 scopeManuallyPositioned = true
                 scopeDragStartX = event.x
                 scopeDragStartY = event.y
+                animateScopeGrab(true)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val nx = scopeOriginX + (event.x - scopeDragStartX)
                 val ny = scopeOriginY + (event.y - scopeDragStartY)
                 scopeCustomX = nx.coerceIn(dp(8f), max(dp(8f), width - scopeW - dp(8f)))
-                scopeCustomY = ny.coerceIn(dp(8f), max(dp(8f), height - scopeH - dp(8f)))
+                scopeCustomY = ny.coerceIn(dp(8f), max(dp(8f), height - scopeH - scopeBottomGap))
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                animateScopeGrab(false)
                 val cx = scopeCustomX + scopeW * 0.5f
                 val cy = scopeCustomY + scopeH * 0.5f
                 val targetX = if (cx < width * 0.5f) dp(14f) else max(dp(14f), width - scopeW - dp(14f))
-                val targetY = if (cy < height * 0.5f) dp(14f) else max(dp(12f), height - scopeH - dp(12f))
+                val targetY = if (cy < height * 0.5f) dp(14f) else max(dp(12f), height - scopeH - scopeBottomGap)
                 val startX = scopeCustomX
                 val startY = scopeCustomY
                 scopeSnapAnim?.cancel()
@@ -280,8 +379,10 @@ class ScopeOverlayView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        // P1-9：纯净模式不绘制任何辅助层（辅助线/安全框/示波器/PiP/Tally/横幅/准星）
+        if (cleanFeed) return
         val w = width.toFloat()
-        val h = height.toFloat()
+        val h = (height - scopeGutter).toFloat()
         if (w <= 1f || h <= 1f) return
 
         drawGuides(canvas, w, h)
@@ -294,27 +395,26 @@ class ScopeOverlayView @JvmOverloads constructor(
         if (reticleVisible) drawReticle(canvas)
     }
 
+    /**
+     * 辅助线绘制（契约 §1.4 / P1-10 / P1-11，几何唯一来源 [RenderMath]）：
+     * - 画幅参考框：1dp 实线 #F2F4F7 alpha 0.55；
+     * - 三分线 / 中心十字：1px alpha 0.55；中心十字臂长 14dp（共享常量）；
+     * - 安全框：1dp 实线 #F2F4F7 alpha 0.90，基于视频可见区域（AspectFit）经
+     *   [RenderMath.aspectFitRect] + [RenderMath.safeAreaRect] 计算（与 GL 叠层 `buildGuideTriangles` 同源）。
+     */
     private fun drawGuides(canvas: Canvas, w: Float, h: Float) {
+        // 1) 画幅参考框（1dp）
+        val frame = RenderMath.frameGuideRect(w, h, config.frameGuideAspect)
+        if (frame != null) {
+            path.reset()
+            path.addRect(frame.left, frame.top, frame.right, frame.bottom, Path.Direction.CW)
+            strokePaint.color = CmTheme.withAlpha(0xFFF7FBFD.toInt(), RenderMath.GUIDE_A)
+            strokePaint.strokeWidth = dp(1f)
+            canvas.drawPath(path, strokePaint)
+        }
+
+        // 2) 三分线 + 中心十字（1px）
         path.reset()
-        val targetRatio = when (config.frameGuideAspect) {
-            FrameGuideAspect.RATIO_239 -> 2.39f
-            FrameGuideAspect.RATIO_200 -> 2.00f
-            FrameGuideAspect.RATIO_185 -> 1.85f
-            FrameGuideAspect.RATIO_916 -> 9f / 16f
-            else -> 0f
-        }
-        if (targetRatio > 0.01f) {
-            val viewRatio = w / h
-            if (targetRatio > viewRatio) {
-                val ch = w / targetRatio
-                val top = (h - ch) * 0.5f
-                path.addRect(0f, top, w, top + ch, Path.Direction.CW)
-            } else {
-                val cw = h * targetRatio
-                val left = (w - cw) * 0.5f
-                path.addRect(left, 0f, left + cw, h, Path.Direction.CW)
-            }
-        }
         if (config.ruleOfThirdsEnabled) {
             for (i in 1..2) {
                 val x = w * i / 3f
@@ -326,20 +426,47 @@ class ScopeOverlayView @JvmOverloads constructor(
         if (config.centerCrossEnabled) {
             val cx = w * 0.5f
             val cy = h * 0.5f
-            val arm = dp(14f)
+            val arm = dp(RenderConfig.SAFE_AREA_CENTER_CROSS_ARM_DP)
             path.moveTo(cx - arm, cy); path.lineTo(cx + arm, cy)
             path.moveTo(cx, cy - arm); path.lineTo(cx, cy + arm)
         }
-        if (config.safeAreaEnabled) {
-            val ix = w * 0.05f
-            val iy = h * 0.05f
-            path.addRect(ix, iy, w - ix, h - iy, Path.Direction.CW)
-        }
         if (!path.isEmpty) {
-            strokePaint.color = CmTheme.withAlpha(CmTheme.TEXT_PRIMARY, 0.55f)
-            strokePaint.strokeWidth = dp(1f)
+            strokePaint.color = CmTheme.withAlpha(0xFFF7FBFD.toInt(), RenderMath.GUIDE_A)
+            strokePaint.strokeWidth = 1f
             canvas.drawPath(path, strokePaint)
         }
+
+        // 3) 安全框（1dp，alpha 0.90）：基于视频可见区域（非整个视口）
+        if (config.safeAreaEnabled) {
+            val visible = visibleVideoRect(w, h)
+            val safe = RenderMath.safeAreaRect(
+                visible,
+                config.safeAreaAspectNum,
+                config.safeAreaAspectDen,
+                config.safeAreaWidthPercent,
+            )
+            if (safe.right - safe.left > 0.5f && safe.bottom - safe.top > 0.5f) {
+                strokePaint.color = CmTheme.withAlpha(0xFFF7FBFD.toInt(), RenderMath.SAFE_AREA_ALPHA)
+                strokePaint.strokeWidth = dp(1f)
+                canvas.drawRect(safe, strokePaint)
+            }
+        }
+    }
+
+    /** 视频可见矩形（AspectFit contain；尺寸未知时 = 整个视口）。 */
+    private fun visibleVideoRect(w: Float, h: Float): RectF {
+        val vw = videoWidth.toFloat()
+        val vh = videoHeight.toFloat()
+        if (vw <= 0f || vh <= 0f) {
+            val full = RectF()
+            full.set(0f, 0f, w, h)
+            return full
+        }
+        val swap = config.rotation == VideoRotation.ROTATION_90 || config.rotation == VideoRotation.ROTATION_270
+        val effW = if (swap) vh else vw
+        val effH = if (swap) vw else vh
+        val aspect = if (effH > 0f) effW / effH else 0f
+        return RenderMath.aspectFitRect(w, h, aspect)
     }
 
     private fun drawTallyBorder(canvas: Canvas, w: Float, h: Float) {
@@ -377,10 +504,22 @@ class ScopeOverlayView @JvmOverloads constructor(
     }
 
     private fun drawScopeWindow(canvas: Canvas) {
-        val r = currentScopeRect()
+        val base = currentScopeRect()
+        val r: RectF = if (scopeGrabScale == 1f) {
+            base
+        } else {
+            // 抓取态：仅面板外框以中心缩放（0.97），内容坐标保持稳定
+            val cx = base.left + base.width() * 0.5f
+            val cy = base.top + base.height() * 0.5f
+            val hw = base.width() * 0.5f * scopeGrabScale
+            val hh = base.height() * 0.5f * scopeGrabScale
+            val scaled = RectF()
+            scaled.set(cx - hw, cy - hh, cx + hw, cy + hh)
+            scaled
+        }
         fillPaint.color = CmTheme.OVERLAY_BG
         canvas.drawRoundRect(r, dp(3f), dp(3f), fillPaint)
-        strokePaint.color = CmTheme.HAIRLINE
+        strokePaint.color = if (scopeGrabScale < 0.999f) CmTheme.SELECTED_INK else CmTheme.HAIRLINE
         strokePaint.strokeWidth = dp(1f)
         canvas.drawRoundRect(r, dp(3f), dp(3f), strokePaint)
 
@@ -394,13 +533,13 @@ class ScopeOverlayView @JvmOverloads constructor(
         textPaint.textSize = sp(10f)
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = CmTheme.TEXT_SECONDARY
-        canvas.drawText(header, r.left + dp(8f), r.top + dp(15f), textPaint)
+        canvas.drawText(header, base.left + dp(8f), base.top + dp(15f), textPaint)
 
-        val plot = RectF(r.left + dp(6f), r.top + dp(20f), r.right - dp(6f), r.bottom - dp(6f))
+        val plot = RectF(base.left + dp(6f), base.top + dp(20f), base.right - dp(6f), base.bottom - dp(6f))
         if (plot.width() <= dp(10f) || plot.height() <= dp(10f)) return
 
         // 0 / 25 / 50 / 75 / 100 IRE 网格
-        strokePaint.color = CmTheme.withAlpha(CmTheme.HAIRLINE, 0.8f)
+        strokePaint.color = CmTheme.withAlpha(0xFF5D7684.toInt(), 0.8f)
         strokePaint.strokeWidth = dp(0.5f).coerceAtLeast(1f)
         for (i in 0..4) {
             val y = plot.top + plot.height() * (i / 4f)
@@ -416,7 +555,7 @@ class ScopeOverlayView @JvmOverloads constructor(
             }
             ScopeMode.HISTOGRAM_LUMA -> {
                 if (hasHist) {
-                    drawHistogramChannel(canvas, plot, 768, CmTheme.withAlpha(CmTheme.TEXT_PRIMARY, 0.82f))
+                    drawHistogramChannel(canvas, plot, 768, CmTheme.withAlpha(0xFFF7FBFD.toInt(), 0.82f))
                 }
             }
             ScopeMode.HISTOGRAM_RGB -> {
@@ -472,9 +611,9 @@ class ScopeOverlayView @JvmOverloads constructor(
         val bx = (cx - boxW * 0.5f).coerceIn(0f, pipW - boxW)
         val by = (cy - boxH * 0.5f).coerceIn(0f, pipH - boxH)
         rect.set(left + bx, top + by, left + bx + boxW, top + by + boxH)
-        fillPaint.color = CmTheme.withAlpha(CmTheme.PARAM_AMBER, 0.15f)
+        fillPaint.color = CmTheme.withAlpha(CmTheme.TEXT_PRIMARY, 0.15f)
         canvas.drawRect(rect, fillPaint)
-        strokePaint.color = CmTheme.PARAM_AMBER
+        strokePaint.color = CmTheme.TEXT_PRIMARY
         strokePaint.strokeWidth = dp(1.5f)
         canvas.drawRect(rect, strokePaint)
 
@@ -484,7 +623,7 @@ class ScopeOverlayView @JvmOverloads constructor(
         val bx0 = w - bw - dp(14f)
         val by0 = top + pipH + dp(6f)
         rect.set(bx0, by0, bx0 + bw, by0 + bh)
-        fillPaint.color = CmTheme.PARAM_AMBER
+        fillPaint.color = CmTheme.TEXT_PRIMARY
         canvas.drawRoundRect(rect, dp(2f), dp(2f), fillPaint)
         textPaint.typeface = CmTheme.sansMedium
         textPaint.textSize = sp(11f)
@@ -504,7 +643,7 @@ class ScopeOverlayView @JvmOverloads constructor(
             rect.set(x, y, x + bw, y + bh)
             fillPaint.color = CmTheme.OVERLAY_BG
             canvas.drawRoundRect(rect, dp(3f), dp(3f), fillPaint)
-            strokePaint.color = CmTheme.ASSIST_CYAN
+            strokePaint.color = CmTheme.SELECTED_INK
             strokePaint.strokeWidth = dp(1f)
             canvas.drawRoundRect(rect, dp(3f), dp(3f), strokePaint)
             textPaint.typeface = CmTheme.sansBold
@@ -532,6 +671,7 @@ class ScopeOverlayView @JvmOverloads constructor(
     }
 
     private fun drawWaiting(canvas: Canvas, w: Float, h: Float) {
+        if (w < dp(172f) || h < dp(76f)) return
         val cx = w * 0.5f
         val cy = h * 0.5f
         if (waitingMode == 2) {
@@ -556,56 +696,14 @@ class ScopeOverlayView @JvmOverloads constructor(
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = CmTheme.TEXT_PRIMARY
         val title = L10n.string(context, "viewport.waiting_title")
-        canvas.drawText(title, cx, cy - sp(8f), textPaint)
-
-        textPaint.typeface = CmTheme.sans
-        textPaint.textSize = sp(11f)
-        textPaint.color = CmTheme.TEXT_SECONDARY
-        val subtitle = L10n.string(context, "viewport.waiting_subtitle")
-        drawWrappedCentered(canvas, subtitle, cx, cy + sp(14f), w - dp(80f), sp(16f))
-    }
-
-    private fun drawWrappedCentered(canvas: Canvas, text: String, cx: Float, startBaseline: Float, maxWidth: Float, lineHeight: Float) {
-        if (text.isEmpty()) return
-        val maxW = max(maxWidth, dp(60f))
-        val words = text.split(" ")
-        val lines = ArrayList<String>()
-        var cur = StringBuilder()
-        for (word in words) {
-            val candidate = if (cur.isEmpty()) word else "$cur $word"
-            if (textPaint.measureText(candidate) <= maxW) {
-                cur = StringBuilder(candidate)
-            } else {
-                if (cur.isNotEmpty()) lines.add(cur.toString())
-                if (textPaint.measureText(word) <= maxW) {
-                    cur = StringBuilder(word)
-                } else {
-                    // 长串（如中文无空格）按字符折行
-                    var chunk = StringBuilder()
-                    for (ch in word) {
-                        if (textPaint.measureText(chunk.toString() + ch) > maxW && chunk.isNotEmpty()) {
-                            lines.add(chunk.toString())
-                            chunk = StringBuilder()
-                        }
-                        chunk.append(ch)
-                    }
-                    cur = chunk
-                }
-            }
-        }
-        if (cur.isNotEmpty()) lines.add(cur.toString())
-        var y = startBaseline
-        for (line in lines.take(4)) {
-            canvas.drawText(line, cx, y, textPaint)
-            y += lineHeight
-        }
+        canvas.drawText(title, cx, cy - (textPaint.ascent() + textPaint.descent()) / 2f, textPaint)
     }
 
     private fun drawReticle(canvas: Canvas) {
         val half = dp(28f) * reticleScale
         val alpha = reticleAlpha.coerceIn(0f, 1f)
         if (alpha <= 0.01f) return
-        strokePaint.color = CmTheme.withAlpha(CmTheme.SAFE_GREEN, alpha)
+        strokePaint.color = CmTheme.withAlpha(CmTheme.TEXT_PRIMARY, alpha)
         strokePaint.strokeWidth = dp(1.5f)
         canvas.drawRect(reticleX - half, reticleY - half, reticleX + half, reticleY + half, strokePaint)
     }

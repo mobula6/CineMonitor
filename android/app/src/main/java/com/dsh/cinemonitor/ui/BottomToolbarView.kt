@@ -7,14 +7,20 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
+import android.graphics.Rect
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -32,31 +38,42 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 双声道峰值保持音频电平表（对齐 iPad `CMAudioLevelMeterView`）：
- * 水平 L/R 双轨（-60..0 dBFS 线性映射）、绿(-12dB 以下)/琥珀(-12..-3)/红(-3..0) 分段、
- * 峰值保持游标（>= -1dB 变红，约 24dB/s 回落）、静音喇叭图标（点击切换静音）、-48/-24/-12/-6/0 刻度。
+ * 双声道峰值保持音频电平表（对齐 iPad `CMAudioLevelMeterView`；P2-3 / 契约 §2.5 / §7 P2-3）：
+ * - 纯逻辑平滑器 [AudioMeterSmoother]：RMS attack 70ms / release 150ms、峰值保持 900ms 后 18dB/s 衰减、
+ *   clipped 保持 1000ms、静默 >300ms 平滑回 -60；
+ * - 视图自持 **15Hz**（66ms）时钟：attach 且可见时启动，`onDetachedFromWindow`/不可见停止；
+ *   每 tick 拉取 [levelsProvider]（A4 注入 `mediaEngine.latestAudioLevels`）；时间戳未更新时走 `tick` 推进衰减；
+ * - 水平 L/R 双轨（-60..0 dBFS 线性映射）、绿(≤-12dB)/琥珀(-12..-3)/红(-3..0) 分段、
+ *   峰值保持游标与填充同宽（`dbToNorm(peak) * w`）、clipped LED 红点、-48/-24/-12/-6/0 刻度；
+ * - 静音样式（不归零）：图标红 + 显示 `settings.mute` 标签；电平条按真实平滑电平以
+ *   `TEXT_DISABLED` alpha 0.35 绘制；峰值游标隐藏；取消静音立即恢复分段色/游标；
+ * - 点击切换静音（按压反馈由 `attachTap` 提供）；断连/停流/切源调用 [reset] 回 -60 并清峰值。
  */
 class AudioMeterView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
 
+    /**
+     * 电平来源（由 A4 注入 `mediaEngine.latestAudioLevels`；须在主线程调用）。
+     * 为 null 时仅靠 15Hz tick 推进峰值/静默衰减，并兼容旧 [setLevels] 推入路径。
+     */
+    var levelsProvider: (() -> AudioLevels)? = null
+
     var muted: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
-                iconOn = tintedIcon(context, R.drawable.ic_cm_audio_on, if (value) CmTheme.TEXT_SECONDARY else CmTheme.TEXT_SECONDARY)
-                iconMuted = tintedIcon(context, R.drawable.ic_cm_audio_muted, CmTheme.RECORD_RED)
                 updateA11y()
                 invalidate()
             }
         }
 
-    private var leftDb = -60f
-    private var rightDb = -60f
-    private var peakLeftDb = -60f
-    private var peakRightDb = -60f
-    private var lastUpdateMs = 0L
+    private val smoother = AudioMeterSmoother()
+    private var out: AudioMeterSmoother.Output = smoother.snapshot()
+    private var lastProviderSampleTs = Long.MIN_VALUE
+    private var lastA11yL = Int.MIN_VALUE
+    private var lastA11yR = Int.MIN_VALUE
 
     private val density = resources.displayMetrics.density
     private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -65,57 +82,142 @@ class AudioMeterView @JvmOverloads constructor(
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         textSize = 10f * scaledDensity
+        setShadowLayer(density,0f,density,0xCC000000.toInt())
         textAlign = Paint.Align.LEFT
     }
-    private var iconOn = tintedIcon(context, R.drawable.ic_cm_audio_on, CmTheme.TEXT_SECONDARY)
-    private var iconMuted = tintedIcon(context, R.drawable.ic_cm_audio_muted, CmTheme.RECORD_RED)
-    private val clipPath = Path()
-    private val rectF = RectF()
+    private val iconOn = tintedIcon(context, R.drawable.ic_cm_audio_on, CmTheme.TEXT_SECONDARY)
+    private val iconMuted = tintedIcon(context, R.drawable.ic_cm_audio_muted, CmTheme.TEXT_SECONDARY)
 
     private fun dp(v: Float) = v * density
-    private val barsHeight = dp(9f)
-    private val iconSize = dp(16f)
+    private val ticks = floatArrayOf(-48f,-24f,-12f,-6f,0f)
+    private val labels = arrayOf("-48","-24","-12","-6","0")
+    private val barsHeight = dp(6f)
+    private val iconSize = dp(22f)
+
+    // 15Hz 刷新时钟（契约 §2.5：METER_REFRESH_HZ=15 / METER_REFRESH_PERIOD_MS≈66.7ms）
+    private val clockHandler = Handler(Looper.getMainLooper())
+    private var clockScheduled = false
+    private val clockRunnable = object : Runnable {
+        override fun run() {
+            clockScheduled = false
+            if (!isAttachedToWindow || visibility != VISIBLE || windowVisibility != VISIBLE) return
+            tickOnce()
+            scheduleClock()
+        }
+    }
 
     init {
         updateA11y()
     }
 
-    fun setLevels(levels: AudioLevels) {
-        val now = SystemClock.uptimeMillis()
-        val dt = if (lastUpdateMs == 0L) 20f else (now - lastUpdateMs).coerceIn(1L, 200L).toFloat()
-        lastUpdateMs = now
-        val decay = dt * 0.024f // 24 dB/s 峰值回落
-        val lPeak = if (levels.leftClipped) 0f else levels.leftPeakDb
-        val rPeak = if (levels.rightClipped) 0f else levels.rightPeakDb
-        peakLeftDb = max(lPeak, peakLeftDb - decay)
-        peakRightDb = max(rPeak, peakRightDb - decay)
-        val newL = if (levels.leftClipped) 0f else levels.leftRmsDb
-        val newR = if (levels.rightClipped) 0f else levels.rightRmsDb
-        var changed = false
-        if (abs(newL - leftDb) > 0.05f) { leftDb = newL; changed = true }
-        if (abs(newR - rightDb) > 0.05f) { rightDb = newR; changed = true }
-        if (abs(peakLeftDb - lastDrawnPeakL) > 0.2f || abs(peakRightDb - lastDrawnPeakR) > 0.2f) changed = true
-        lastDrawnPeakL = peakLeftDb
-        lastDrawnPeakR = peakRightDb
-        if (changed) {
-            val lInt = leftDb.roundToInt()
-            val rInt = rightDb.roundToInt()
-            if (lInt != lastA11yL || rInt != lastA11yR) {
-                lastA11yL = lInt
-                lastA11yR = rInt
-                updateA11y()
-            }
-            invalidate()
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        scheduleClock()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopClock()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) scheduleClock() else stopClock()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) scheduleClock() else stopClock()
+    }
+
+    private fun scheduleClock() {
+        if (clockScheduled) return
+        if (!isAttachedToWindow || visibility != VISIBLE || windowVisibility != VISIBLE) return
+        clockScheduled = true
+        if (!clockHandler.postDelayed(clockRunnable, CmMotion.METER_REFRESH_PERIOD_MS.toLong())) {
+            clockScheduled = false
         }
     }
 
-    private var lastA11yL = Int.MIN_VALUE
-    private var lastA11yR = Int.MIN_VALUE
-    private var lastDrawnPeakL = -60f
-    private var lastDrawnPeakR = -60f
+    private fun stopClock() {
+        clockHandler.removeCallbacks(clockRunnable)
+        clockScheduled = false
+    }
+
+    private fun tickOnce() {
+        val now = SystemClock.elapsedRealtime()
+        val provider = levelsProvider
+        val next: AudioMeterSmoother.Output? = if (provider != null) {
+            val levels: AudioLevels? = try {
+                provider.invoke()
+            } catch (_: Throwable) {
+                null
+            }
+            if (levels == null) {
+                smoother.tick(now)
+            } else {
+                val ts = levels.timestampMs
+                if (ts > 0L && ts == lastProviderSampleTs) {
+                    // 无新包（时间戳未变化）：推进峰值保持/衰减与静默超时，不做平滑推进
+                    smoother.tick(now)
+                } else {
+                    lastProviderSampleTs = ts
+                    smoother.feed(levels, now)
+                }
+            }
+        } else {
+            smoother.tick(now)
+        }
+        if (next != null) publish(next)
+    }
+
+    private fun publish(next: AudioMeterSmoother.Output) {
+        out = next
+        val lInt = next.leftDb.roundToInt()
+        val rInt = next.rightDb.roundToInt()
+        if (lInt != lastA11yL || rInt != lastA11yR) {
+            lastA11yL = lInt
+            lastA11yR = rInt
+            updateA11y()
+        }
+        invalidate()
+    }
+
+    /** 断连/停流/切源复位：电平/峰值回 -60、清除 clipped 与保持状态。 */
+    fun reset() {
+        smoother.reset()
+        lastProviderSampleTs = Long.MIN_VALUE
+        out = smoother.snapshot()
+        lastA11yL = Int.MIN_VALUE
+        lastA11yR = Int.MIN_VALUE
+        updateA11y()
+        invalidate()
+    }
+
+    /**
+     * 兼容旧推入路径（`MonitorUiImpl` 集成前/初始同步）：直接喂入一帧电平并交由平滑器处理。
+     * 新路径由 [levelsProvider] + 15Hz 时钟驱动。
+     */
+    fun setLevels(levels: AudioLevels) {
+        val now = SystemClock.elapsedRealtime()
+        val ts = levels.timestampMs
+        val next = if (ts > 0L && ts == lastProviderSampleTs) {
+            smoother.tick(now)
+        } else {
+            lastProviderSampleTs = ts
+            smoother.feed(levels, now)
+        }
+        if (next != null) publish(next)
+    }
+
+    /** 语言切换后刷新 MUTE 标签/无障碍文本。 */
+    fun refreshLanguage() {
+        updateA11y()
+        invalidate()
+    }
 
     private fun updateA11y() {
-        contentDescription = "${L10n.string(context, "x.audio_meter_a11y")} L ${leftDb.roundToInt()}dB R ${rightDb.roundToInt()}dB" +
+        contentDescription = "${L10n.string(context, "x.audio_meter_a11y")} L ${out.leftDb.roundToInt()}dB R ${out.rightDb.roundToInt()}dB" +
             if (muted) " (${L10n.string(context, "settings.mute")})" else ""
     }
 
@@ -131,77 +233,83 @@ class AudioMeterView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 4f || h <= 4f) return
-        val r = dp(3f)
-        clipPath.reset()
-        clipPath.addRoundRect(0f, 0f, w, h, r, r, Path.Direction.CW)
-        canvas.save()
-        canvas.clipPath(clipPath)
-        canvas.drawColor(CmTheme.SURFACE)
-
-        // 喇叭图标
         val icon = if (muted) iconMuted else iconOn
-        icon.setBounds(dp(8f).toInt(), dp(14f).toInt(), dp(8f).toInt() + iconSize.toInt(), dp(14f).toInt() + iconSize.toInt())
+        val ix=((min(w,dp(42f))-iconSize)/2).roundToInt()
+        val iy=((h-iconSize)/2).roundToInt()
+        icon.setBounds(ix,iy,ix+iconSize.toInt(),iy+iconSize.toInt())
         icon.draw(canvas)
 
-        val meterX = dp(32f)
-        val meterW = w - meterX - dp(10f)
-        if (meterW >= dp(40f)) {
-            val yL = dp(12f)
-            val yR = dp(25f)
-            drawChannel(canvas, meterX, yL, meterW, barsHeight, leftDb, peakLeftDb)
-            drawChannel(canvas, meterX, yR, meterW, barsHeight, rightDb, peakRightDb)
-
-            // 刻度标签 -48 / -24 / -12 / -6 / 0
-            textPaint.color = CmTheme.TEXT_SECONDARY
-            val ticks = floatArrayOf(-48f, -24f, -12f, -6f, 0f)
-            val labels = arrayOf("-48", "-24", "-12", "-6", "0")
-            for (i in ticks.indices) {
-                val nx = dbToNorm(ticks[i])
-                var tx = meterX + nx * meterW
-                tx -= if (i == 4) dp(8f) else dp(9f)
-                canvas.drawText(labels[i], tx, dp(40f) + textPaint.textSize * 0.8f, textPaint)
+        val meterX = dp(36f)
+        val meterW = w - meterX - dp(12f)
+        if (meterW >= dp(36f)) {
+            val yL = h/2-dp(15f)
+            val yR = yL+dp(9f)
+            drawChannel(canvas,meterX,yL,meterW,barsHeight,out.leftDb,out.peakLeftDb)
+            drawChannel(canvas,meterX,yR,meterW,barsHeight,out.rightDb,out.peakRightDb)
+            drawClipLed(canvas,w)
+            if (meterW >= dp(54f)) {
+                val baseline = yR+dp(10f)-textPaint.ascent()
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.color = CmTheme.TEXT_PRIMARY
+                var edge = 0f
+                for (i in ticks.indices) {
+                    val tx = meterX+dbToNorm(ticks[i])*meterW
+                    val half = textPaint.measureText(labels[i])/2
+                    if (tx-half<edge) continue
+                    canvas.drawText(labels[i],tx,baseline,textPaint)
+                    edge = tx+half+dp(3f)
+                }
             }
-            canvas.restore()
-
-            strokePaint.color = CmTheme.HAIRLINE
-            strokePaint.strokeWidth = dp(1f)
-            rectF.set(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f))
-            canvas.drawRoundRect(rectF, r, r, strokePaint)
-            return
         }
-        canvas.restore()
+    }
+
+    private fun drawClipLed(canvas: Canvas, w: Float) {
+        val cx = w - dp(7f)
+        val cy = height/2f - dp(13f)
+        val r = dp(2.5f)
+        val clipped = out.clippedLeft || out.clippedRight
+        if (!clipped) return
+        fillPaint.color = CmTheme.RECORD_RED
+        canvas.drawCircle(cx, cy, r, fillPaint)
         strokePaint.color = CmTheme.HAIRLINE
-        strokePaint.strokeWidth = dp(1f)
-        rectF.set(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f))
-        canvas.drawRoundRect(rectF, r, r, strokePaint)
+        strokePaint.strokeWidth = dp(0.75f).coerceAtLeast(1f)
+        canvas.drawCircle(cx, cy, r, strokePaint)
     }
 
     private fun drawChannel(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, db: Float, peakDb: Float) {
-        fillPaint.color = CmTheme.CANVAS_BLACK
+        fillPaint.color = 0x66000000
         canvas.drawRect(x, y, x + w, y + h, fillPaint)
-        val norm = if (muted) 0f else dbToNorm(db)
-        val fillW = norm * w
+        // 静音时也按真实平滑电平绘制（只是换成 TEXT_DISABLED alpha 0.35），不归零
+        val fillW = dbToNorm(db) * w
         if (fillW > 0.5f) {
-            val xGreenEnd = w * 0.80f
-            val xAmberEnd = w * 0.95f
-            val gW = min(fillW, xGreenEnd)
-            if (gW > 0f) {
-                fillPaint.color = CmTheme.SAFE_GREEN
-                canvas.drawRect(x, y, x + gW, y + h, fillPaint)
-            }
-            if (fillW > xGreenEnd) {
-                fillPaint.color = CmTheme.WARN_ORANGE
-                canvas.drawRect(x + xGreenEnd, y, x + min(fillW, xAmberEnd), y + h, fillPaint)
-            }
-            if (fillW > xAmberEnd) {
-                fillPaint.color = CmTheme.RECORD_RED
-                canvas.drawRect(x + xAmberEnd, y, x + fillW, y + h, fillPaint)
+            if (muted) {
+                fillPaint.color = CmTheme.withAlpha(CmTheme.TEXT_DISABLED, 0.35f)
+                canvas.drawRect(x, y, x + fillW, y + h, fillPaint)
+            } else {
+                val xGreenEnd = w * 0.80f
+                val xAmberEnd = w * 0.95f
+                val gW = min(fillW, xGreenEnd)
+                if (gW > 0f) {
+                    fillPaint.color = CmTheme.TEXT_PRIMARY
+                    canvas.drawRect(x, y, x + gW, y + h, fillPaint)
+                }
+                if (fillW > xGreenEnd) {
+                    fillPaint.color = CmTheme.WARN_ORANGE
+                    canvas.drawRect(x + xGreenEnd, y, x + min(fillW, xAmberEnd), y + h, fillPaint)
+                }
+                if (fillW > xAmberEnd) {
+                    fillPaint.color = CmTheme.RECORD_RED
+                    canvas.drawRect(x + xAmberEnd, y, x + fillW, y + h, fillPaint)
+                }
             }
         }
         if (!muted && peakDb > -58f) {
-            val px = x + dbToNorm(peakDb) * (w - dp(2f))
+            // 修复“峰值游标 width-2dp 偏差”：与填充同宽（dbToNorm(peak) * w）
+            val tip = x + dbToNorm(peakDb) * w
+            val half = dp(1f)
+            val cx = tip.coerceIn(x + half, x + w - half)
             fillPaint.color = if (peakDb >= -1f) CmTheme.RECORD_RED else CmTheme.TEXT_PRIMARY
-            canvas.drawRect(px, y, px + dp(2f), y + h, fillPaint)
+            canvas.drawRect(cx - half, y, cx + half, y + h, fillPaint)
         }
     }
 }
@@ -220,7 +328,7 @@ class ToolButtonView(
         ellipsize = android.text.TextUtils.TruncateAt.END
     }
     private val activeBar = View(context).apply {
-        setBackgroundColor(CmTheme.ASSIST_CYAN)
+        setBackgroundColor(CmTheme.SELECTED_INK)
         visibility = INVISIBLE
     }
     private val density = resources.displayMetrics.density
@@ -243,13 +351,13 @@ class ToolButtonView(
     fun setActive(isActive: Boolean) {
         if (active == isActive && background != null) return
         active = isActive
-        val tint = if (isActive) CmTheme.ASSIST_CYAN else CmTheme.TEXT_SECONDARY
+        val tint = if (isActive) CmTheme.SELECTED_INK else CmTheme.TEXT_SECONDARY
         iconView.setImageDrawable(tintedIcon(context, iconRes(), tint))
         labelView.setTextColor(if (isActive) CmTheme.TEXT_PRIMARY else CmTheme.TEXT_SECONDARY)
         activeBar.visibility = if (isActive) VISIBLE else INVISIBLE
         background = roundedBox(
-            CmTheme.SURFACE,
-            if (isActive) CmTheme.withAlpha(CmTheme.ASSIST_CYAN, 0.55f) else CmTheme.HAIRLINE,
+            if (isActive) CmTheme.SURFACE_HIGHLIGHT else Color.TRANSPARENT,
+            android.graphics.Color.TRANSPARENT,
             CmTheme.dp(context, 3f),
             CmTheme.dp(context, 0.75f),
         )
@@ -278,11 +386,12 @@ class ToolButtonView(
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val w = right - left
         val h = bottom - top
-        val icon = dpi(22f)
-        place(iconView, (w - icon) / 2, dpi(10f), icon, icon)
-        place(labelView, dpi(2f), dpi(42f), w - dpi(4f), dpi(14f))
+        val icon = dpi(if (h < dpi(52f)) 20f else 24f)
+        val start = (h - icon - dpi(18f)) / 2
+        place(iconView, (w - icon) / 2, start, icon, icon)
+        place(labelView, dpi(1f), start + icon + dpi(3f), w - dpi(2f), dpi(15f))
         val barH = max(2, (2.5f * density).toInt())
-        place(activeBar, dpi(8f), h - dpi(3f), w - dpi(16f), barH)
+        place(activeBar, (w-dpi(20f))/2, h-dpi(3f), dpi(20f), barH)
     }
 }
 
@@ -295,10 +404,42 @@ class RecordButtonView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val protectionTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(66, 255, 255, 255)
+    }
+    private val protectionProgressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
     private val rectF = RectF()
+    private val ringRectF = RectF()
     private var recording = false
     private var recordFrac = 0f // 0 = 圆点（待机）, 1 = 圆角方块（录制中）
     private var anim: ValueAnimator? = null
+    private val protection = RecordProtectionAnimator { invalidate() }
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var protectionTracking = false
+    private var protectionDownX = 0f
+    private var protectionDownY = 0f
+
+    /** 仅当“录制中且安全锁开启”时由宿主打开；维护原 0.35s 长按命令路径不变。 */
+    fun setProtectionEligible(eligible: Boolean) {
+        protection.setEligible(eligible)
+    }
+
+    // Non-interactive copy in clean view uses exactly the same ring and rebound.
+    internal fun beginGestureFeedback(stopping: Boolean) {
+        anim?.cancel()
+        recording = stopping
+        recordFrac = if (stopping) 1f else 0f
+        protection.setEligible(true)
+        protection.begin()
+    }
+
+    internal fun cancelGestureFeedback() = protection.cancel()
 
     fun setRecording(isRecording: Boolean) {
         if (recording == isRecording) return
@@ -333,6 +474,31 @@ class RecordButtonView @JvmOverloads constructor(
 
     private fun dp(v: Float) = v * density
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                protectionTracking = true
+                protectionDownX = event.x
+                protectionDownY = event.y
+                protection.begin()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (protectionTracking &&
+                    (abs(event.x - protectionDownX) > touchSlop ||
+                        abs(event.y - protectionDownY) > touchSlop)
+                ) {
+                    protectionTracking = false
+                    protection.cancel()
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                protectionTracking = false
+                protection.cancel()
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun onDraw(canvas: Canvas) {
         val s = min(width, height).toFloat()
         if (s <= 4f) return
@@ -352,11 +518,47 @@ class RecordButtonView @JvmOverloads constructor(
         val core = restCore + (recCore - restCore) * recordFrac
         val corner = (core * 0.5f) + (dp(5f) - core * 0.5f) * recordFrac
         fillPaint.color = CmTheme.RECORD_RED
+        val scale = protection.coreScale
+        canvas.save()
+        canvas.scale(scale, scale, cx, cy)
         rectF.set(cx - core * 0.5f, cy - core * 0.5f, cx + core * 0.5f, cy + core * 0.5f)
         canvas.drawRoundRect(rectF, corner.coerceAtLeast(0f), corner.coerceAtLeast(0f), fillPaint)
+        canvas.restore()
+
+        val ringAlpha = protection.ringAlpha
+        if (ringAlpha > 0.01f) {
+            val ringRadius = r - dp(5f)
+            if (ringRadius > dp(2f)) {
+                val alpha = (255f * ringAlpha.coerceIn(0f, 1f)).toInt()
+                protectionTrackPaint.alpha = (66f * ringAlpha.coerceIn(0f, 1f)).toInt()
+                protectionProgressPaint.alpha = alpha
+                val ringWidth = max(dp(3f), min(dp(4.2f), s * 0.06f))
+                protectionTrackPaint.strokeWidth = ringWidth
+                protectionProgressPaint.strokeWidth = ringWidth
+                canvas.drawCircle(cx, cy, ringRadius, protectionTrackPaint)
+                ringRectF.set(cx - ringRadius, cy - ringRadius, cx + ringRadius, cy + ringRadius)
+                canvas.drawArc(
+                    ringRectF,
+                    -90f,
+                    360f * protection.progress.coerceIn(0f, 1f),
+                    false,
+                    protectionProgressPaint,
+                )
+            }
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            protectionTracking = false
+            protection.abort()
+        }
     }
 
     override fun onDetachedFromWindow() {
+        protectionTracking = false
+        protection.abort()
         anim?.cancel()
         super.onDetachedFromWindow()
     }
@@ -385,12 +587,16 @@ class BottomToolbarView @JvmOverloads constructor(
     }
 
     var listener: Listener? = null
+    var compactRail = false
+        set(value) {
+            if (field != value) { field = value; requestLayout() }
+        }
     var rightRailExpanded = false
         set(value) {
             if (field != value) {
                 field = value
                 refreshRailStyle()
-                requestLayout()
+                if (!compactRail) requestLayout()
             }
         }
     var isRecording = false
@@ -398,9 +604,16 @@ class BottomToolbarView @JvmOverloads constructor(
             if (field != value) {
                 field = value
                 recordButton.setRecording(value)
+                syncRecordProtection()
             }
         }
     var recordSafetyLockEnabled = true
+        set(value) {
+            if (field != value) {
+                field = value
+                syncRecordProtection()
+            }
+        }
     var audioMuted = false
         set(value) {
             if (field != value) {
@@ -409,19 +622,130 @@ class BottomToolbarView @JvmOverloads constructor(
             }
         }
 
+    /** 音频电平来源（A4 注入 `mediaEngine.latestAudioLevels`，由音频表 15Hz 时钟拉取）。 */
+    var levelsProvider: (() -> AudioLevels)?
+        get() = audioMeter.levelsProvider
+        set(value) {
+            audioMeter.levelsProvider = value
+        }
+
     private val density = resources.displayMetrics.density
-    private val topDivider = View(context).apply { setBackgroundColor(CmTheme.HAIRLINE) }
+    var stackKeys = true
+        set(value) { if (field!=value) { field=value; requestLayout() } }
+    var reservedWidth = 0
+        set(value) { if (field!=value) { field=value; requestLayout() } }
+
+    private val done = makeLabel(context,15f,CmTheme.TEXT_PRIMARY,CmTheme.sansBold).apply {
+        id = R.id.tools_done
+        gravity = Gravity.CENTER
+        styleTile(this,CmTheme.SURFACE_HIGHLIGHT,CmTheme.HAIRLINE,CmTheme.SELECTED_INK)
+        attachTap(this) { closePalette() }
+    }
+    val toolPanel: FrameLayout = object : FrameLayout(context) {
+        override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int) {
+            layoutTools(r-l,b-t)
+        }
+        override fun onDetachedFromWindow() {
+            finishPalette()
+            super.onDetachedFromWindow()
+        }
+    }.apply {
+        id = R.id.tools_panel
+        setBackgroundColor(CmTheme.CHROME_BG)
+        isClickable = true
+        visibility = INVISIBLE
+        addView(done)
+    }
+    var paletteOpen=false
+        private set
+    private var anim: ValueAnimator? = null
+    private var originW=0
+    private var originH=0
+    private var progress=0f
+
+    private fun finishPalette() {
+        val old=anim
+        anim=null
+        old?.cancel()
+        paletteOpen=false
+        progress=0f
+        toolPanel.visibility=INVISIBLE
+        toolPanel.clipBounds=null
+    }
+
+    fun openPalette(w:Int,h:Int) {
+        if (paletteOpen) return
+        originW=w
+        originH=h
+        setPalette(true)
+    }
+    fun closePalette(immediate:Boolean=false):Boolean {
+        val wasOpen=paletteOpen
+        if (immediate) finishPalette() else if (wasOpen) setPalette(false)
+        return wasOpen
+    }
+    // Same timing and clip animation as the parameter editor. The eight
+    // controls are measured only when the window actually changes size.
+    private fun setPalette(open:Boolean) {
+        val old=anim
+        anim=null
+        old?.cancel()
+        paletteOpen=open
+        val start=progress
+        val end=if(open) 1f else 0f
+        toolPanel.visibility=VISIBLE
+        val bounds=Rect()
+        fun render(t:Float) {
+            progress=t
+            bounds.set(0,0,(originW+(toolPanel.width-originW)*t).roundToInt(),
+                (originH+(toolPanel.height-originH)*t).roundToInt())
+            toolPanel.clipBounds=bounds
+            toolPanel.alpha=if(open) t else kotlin.math.sqrt(t.coerceAtLeast(0f))
+        }
+        render(start)
+        val next=ValueAnimator.ofFloat(start,end)
+        next.duration=if (open) CmMotion.MOTION_EDITOR_OPEN_MS else CmMotion.MOTION_EDITOR_CLOSE_MS
+        next.interpolator=CmMotion.editorInterpolator(open)
+        next.addUpdateListener { render(it.animatedValue as Float) }
+        next.addListener(object:AnimatorListenerAdapter(){
+            override fun onAnimationEnd(animation:Animator) {
+                if(anim!==next) return
+                anim=null
+                toolPanel.clipBounds=null
+                if (!open) toolPanel.visibility=INVISIBLE
+            }
+        })
+        anim=next
+        next.start()
+    }
+    private fun layoutTools(w:Int,h:Int) {
+        fun px(n:Int)=dp(n.toFloat()).roundToInt()
+        val cols=if(w>=px(590)) 8 else 4
+        val rows=8/cols
+        val pad=px(8)
+        val action=if(cols==8) min(px(116),w/7) else px(62)
+        val span=w-action-pad*3
+        val trackH=(h-pad*2)/rows
+        place(done,w-pad-action,(h-px(48))/2,action,px(48))
+        toolButtons.values.forEachIndexed { i,button ->
+            val x=(i%cols)*span/cols
+            val next=((i%cols)+1)*span/cols
+            place(button,pad+x+px(1),pad+i/cols*trackH,next-x-px(2),trackH)
+        }
+    }
     private val toolButtons = LinkedHashMap<MonitorTool, ToolButtonView>()
-    private val audioMeter = AudioMeterView(context).apply { id = R.id.audio_meter }
+    val audioMeter = AudioMeterView(context).apply { id = R.id.audio_meter }
     private val cleanButton = IconTextButton(context, vertical = true).apply { id = R.id.btn_clean }
     private val railButton = IconTextButton(context, vertical = true).apply { id = R.id.btn_rail }
     private val recordButton = RecordButtonView(context).apply { id = R.id.btn_record }
 
+    private fun syncRecordProtection() {
+        recordButton.setProtectionEligible(isRecording && recordSafetyLockEnabled)
+    }
+
     init {
-        setBackgroundColor(CmTheme.CHROME_BG)
-        isClickable = true
-        setOnClickListener { }
-        addView(topDivider)
+        background=null
+        isClickable=false
         val defs = listOf(
             Triple(MonitorTool.PEAKING, R.id.tool_btn_peaking, "tool.peak"),
             Triple(MonitorTool.ZEBRA, R.id.tool_btn_zebra, "tool.zebra"),
@@ -438,12 +762,11 @@ class BottomToolbarView @JvmOverloads constructor(
                 b,
                 holdMs = 350L,
                 onTap = { listener?.onToolTap(tool) },
-                onHold = { listener?.onToolLongPress(tool, b.left + b.width / 2) },
+                onHold = { listener?.onToolLongPress(tool, anchorCenterX(tool)) },
             )
             toolButtons[tool] = b
-            addView(b)
+            toolPanel.addView(b)
         }
-        addView(audioMeter)
         addView(cleanButton)
         addView(railButton)
         addView(recordButton)
@@ -460,9 +783,11 @@ class BottomToolbarView @JvmOverloads constructor(
 
         refreshLanguage()
         refreshRailStyle()
+        syncRecordProtection()
     }
 
     fun refreshLanguage() {
+        done.text = L10n.string(context,"wheel.done")
         toolButtons[MonitorTool.PEAKING]?.setLabel(L10n.string(context, "tool.peak"))
         toolButtons[MonitorTool.ZEBRA]?.setLabel(L10n.string(context, "tool.zebra"))
         toolButtons[MonitorTool.FALSE_COLOR]?.setLabel(L10n.string(context, "tool.false_color"))
@@ -473,40 +798,45 @@ class BottomToolbarView @JvmOverloads constructor(
         toolButtons[MonitorTool.TRANSFORM]?.setLabel(L10n.string(context, "tool.transform"))
         applyVerticalTile(cleanButton, L10n.string(context, "tool.clean"), R.drawable.ic_cm_clean_feed)
         applyVerticalTile(railButton, L10n.string(context, "tool.rail"), R.drawable.ic_cm_control_rail)
+        refreshRailStyle()
         recordButton.setLabelStrings(L10n.string(context, "x.rec_start"), L10n.string(context, "x.rec_stop"))
+        audioMeter.refreshLanguage()
     }
 
     private fun applyVerticalTile(btn: IconTextButton, label: String, iconRes: Int) {
         btn.labelView.text = label
-        btn.labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        btn.labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         btn.labelView.setTextColor(CmTheme.TEXT_SECONDARY)
         btn.labelView.typeface = CmTheme.sansBold
         btn.labelView.letterSpacing = 0.05f
         btn.labelView.gravity = Gravity.CENTER
-        btn.setIcon(iconRes, 20f, CmTheme.TEXT_PRIMARY)
+        btn.setIcon(iconRes, 24f, CmTheme.TEXT_PRIMARY)
         val lp = btn.labelView.layoutParams as LinearLayout.LayoutParams
         lp.topMargin = CmTheme.dp(context, 4f).toInt()
         btn.labelView.layoutParams = lp
-        btn.background = roundedBox(CmTheme.SURFACE, CmTheme.HAIRLINE, CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
+        btn.background = roundedBox(CmTheme.SURFACE, android.graphics.Color.TRANSPARENT, CmTheme.dp(context, 3f), CmTheme.dp(context, 0.75f))
         btn.contentDescription = label
     }
 
     private fun refreshRailStyle() {
-        railButton.background = roundedBox(
-            CmTheme.SURFACE,
-            if (rightRailExpanded) CmTheme.PARAM_AMBER else CmTheme.HAIRLINE,
-            CmTheme.dp(context, 3f),
-            CmTheme.dp(context, 0.75f),
-        )
+        railButton.isSelected = rightRailExpanded
+        railButton.labelView.setTextColor(if (rightRailExpanded) CmTheme.TEXT_PRIMARY else CmTheme.TEXT_SECONDARY)
+        railButton.background = if (rightRailExpanded)
+            CmTheme.finish(CmTheme.Finish.ACTIVE, dp(6f), max(1,dp(.5f).roundToInt()), CmTheme.SELECTED_INK)
+        else roundedBox(CmTheme.SURFACE, CmTheme.HAIRLINE, dp(6f), dp(.5f))
     }
 
     /** 工具按钮中心 X（供迷你配置条对齐锚点）。 */
     fun anchorCenterX(tool: MonitorTool): Int {
         val b = toolButtons[tool] ?: return width / 2
-        return b.left + b.width / 2
+        return toolPanel.left + b.left + b.width / 2
     }
 
+    /** 兼容旧推入路径（集成前/初始同步）：直接喂入一帧电平，内部仍经平滑器处理。 */
     fun updateAudioLevels(levels: AudioLevels) = audioMeter.setLevels(levels)
+
+    /** 断连/停流/切源复位音频表（电平与峰值回 -60，清 clipped）。 */
+    fun resetAudioMeter() = audioMeter.reset()
 
     private var lastRenderConfig: RenderConfig? = null
 
@@ -538,46 +868,20 @@ class BottomToolbarView @JvmOverloads constructor(
         child.layout(x, y, x + ww, y + hh)
     }
 
-    private fun dp(v: Float) = v * density
+    private fun dp(v: Float) = v*density
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        val W = width
-        val H = height
-        // 8dp 底部防误触安全带（对应 iOS 18pt Control Center 带）
-        val usableH = H - dp(8f)
-        val btnH = min(dp(68f), usableH - dp(12f)).toInt()
-        val btnY = floor((usableH - btnH) * 0.5f).toInt() + dp(2f).toInt()
-        val hairline = max(1, (0.5f * density).toInt())
-        place(topDivider, 0, 0, W, hairline)
-
-        val leftPad = dp(12f)
-        val gap = dp(6f)
-        val rightControlW = dp(if (rightRailExpanded) 128f else 206f)
-        val audioW = max(dp(170f), min(dp(240f), W - rightControlW - dp(560f)))
-        val toolsAvailW = W - leftPad - rightControlW - audioW - dp(28f)
-        var toolW = floor((toolsAvailW - gap * 7f) / 8f)
-        toolW = max(dp(52f), min(dp(68f), toolW))
-
-        var x = leftPad
-        for (b in toolButtons.values) {
-            place(b, x.roundToInt(), btnY, toolW.roundToInt(), btnH)
-            x += toolW + gap
-        }
-        place(audioMeter, (x + dp(8f)).roundToInt(), btnY + dp(4f).toInt(), audioW.roundToInt(), btnH - dp(8f).toInt())
-
-        var rx = W - dp(14f)
-        if (!rightRailExpanded) {
-            recordButton.visibility = VISIBLE
-            val recSize = dp(66f).toInt()
-            val recY = floor((usableH - recSize) * 0.5f).toInt() + dp(2f).toInt()
-            place(recordButton, rx.roundToInt() - recSize, recY, recSize, recSize)
-            rx -= recSize + dp(10f)
-        } else {
-            recordButton.visibility = GONE
-        }
-        val ctrlW = dp(54f).toInt()
-        place(railButton, rx.roundToInt() - ctrlW, btnY, ctrlW, btnH)
-        rx -= ctrlW + dp(6f)
-        place(cleanButton, rx.roundToInt() - ctrlW, btnY, ctrlW, btnH)
+        val w=width
+        val h=height
+        val cell=reservedWidth/2
+        fun px(n:Int)=dp(n.toFloat()).roundToInt()
+        val key=min(px(if (stackKeys) 52 else 54),h-px(4))
+        val rec=if (stackKeys) px(60) else min(px(56),h-px(6))
+        val y=if(stackKeys) px(4) else (h-key)/2
+        place(cleanButton,px(2),y,cell-px(4),key)
+        place(railButton,cell+px(2),y,cell-px(4),key)
+        val cx=if (stackKeys) w/2 else w-px(40)
+        val cy=if (stackKeys) h-px(39) else h/2
+        place(recordButton,cx-rec/2,cy-rec/2,rec,rec)
     }
 }

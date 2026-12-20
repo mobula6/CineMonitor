@@ -1,0 +1,5 @@
+<resources>
+    <item name="top_btn_tools" type="id" />
+    <item name="tools_panel" type="id" />
+    <item name="tools_done" type="id" />
+</resources>

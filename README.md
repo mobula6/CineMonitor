@@ -11,13 +11,25 @@
 
 [![Release](https://img.shields.io/github/v/release/mobula6/CineMonitor?style=flat-square&color=FF4F00)](https://github.com/mobula6/CineMonitor/releases)
 [![License](https://img.shields.io/badge/License-MIT-34C759?style=flat-square)](LICENSE)
-[![iOS](https://img.shields.io/badge/iOS-10.3.3%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
+[![iOS](https://img.shields.io/badge/iOS-10.0%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
 [![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%2C%20arm64--v8a)-3DDC84?style=flat-square)](#android-版)
 [![Protocol](https://img.shields.io/badge/Protocol-Remote%20Camera%20v5.0-6B7280?style=flat-square)](#协议与媒体)
 
 </div>
 
-## 界面预览
+## iPad 0.5.14 · Android 0.3.13
+
+**三指双击进入纯净监看，单击退出。** 纯净模式下单指长按对焦，三指长按开始或停止录制。录制时红框和计时保持可见。
+
+[下载 iPad 版](https://github.com/mobula6/CineMonitor/releases/tag/v0.5.14) · [下载 Android 版](https://github.com/mobula6/CineMonitor/releases/tag/android-v0.3.13) · [完整更新与验证范围](CHANGELOG.md)
+
+| iPad · 普通监看 | Android · 控制轨与录制提示 |
+| --- | --- |
+| ![iPad 监看界面](docs/assets/ipad-0.5.14.png) | ![Android 监看界面](docs/assets/android-0.3.13.png) |
+
+以上截图取自实机手势测试，使用相同静帧与模拟相机状态。
+
+## 早期版本界面预览
 
 截图均取自 iPad Pro 10.5（iOS 10.3.3）实机，监看端连接同一局域网内运行 Blackmagic Camera 的 iPhone 13。
 
@@ -38,15 +50,15 @@
 
 ## Android 版
 
-`android/` 目录是功能对齐 iPad 版 v0.4.4 的原生 Android 实现：Kotlin + C99/NDK + GLES 3.0 单 Pass 渲染 + MediaCodec HEVC/H.264 硬解 + libopus，复用同一套 Blackmagic Remote Camera v5.0 协议与 WebRTC 接收栈，包含 8 项监看辅助、远程控制、诊断中心与中英实时切换。
+`android/` 目录是功能对齐 iPad 版 v0.5.14 的原生 Android 实现：Kotlin + C99/NDK + GLES 3.0 单 Pass 渲染 + MediaCodec HEVC/H.264 硬解 + libopus，复用同一套 Blackmagic Remote Camera v5.0 协议与 WebRTC 接收栈，包含 8 项监看辅助、远程控制、诊断中心与中英实时切换。
 
 <p align="center">
   <img src="android/docs/screenshots/34_rail.png" width="700" alt="CineMonitor Android 主界面" />
 </p>
 
-- **安装**：从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 `CineMonitor-Android-0.1.0-debug.apk`（Android 10 / API 29 及以上，arm64-v8a）。
+- **安装**：从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 `CineMonitor-Android-0.3.13-debug.apk`（Android 10 / API 29 及以上，arm64-v8a）。
 - **源码与构建**：见 [android/README.md](android/README.md)，包含架构、目录结构、构建步骤、调试钩子与许可说明。
-- **当前状态**：`v0.1.0` 首版，141 项 JVM 单测通过，真机安装/渲染/交互与媒体/渲染探针已验证；与 iPhone 13 Blackmagic Camera 的端到端连接仍待实测，完整边界见 [android/README.md §6](android/README.md#6-已知限制与未验证项如实声明)。
+- Android 0.3.13 已通过 335 项 JVM 单测，详见[更新记录](CHANGELOG.md)。
 
 ## 功能概览
 
@@ -58,7 +70,7 @@
 
 ## 安装
 
-从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 `CineMonitor-0.4.4-iOS10.3.3.ipa` 与 `SHA256SUMS.txt`，安装前校验：
+从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 `CineMonitor-0.5.14-iOS10.3.3.ipa` 与 `SHA256SUMS.txt`，安装前校验：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -67,7 +79,7 @@ shasum -a 256 -c SHA256SUMS.txt
 - 适用于已越狱并安装 AppSync Unified 的 iPad Pro 10.5（`iPad7,3`，iOS 10.3.3），也可用 AltStore / Sideloadly 或个人证书重签安装。
 - iPhone 端需运行 Blackmagic Camera 3.4 及以上，打开 **Remote Camera**，并与 iPad 处于同一局域网。
 - 首次连接在 App 内选择相机并输入配对 PIN；之后会记住上次相机并自动重连。
-- **Android 版**：从同一 Releases 页面下载 `CineMonitor-Android-0.1.0-debug.apk` 与 `SHA256SUMS.txt`，校验后 `adb install -r` 安装（Android 10 / API 29+，arm64-v8a）。
+- **Android 版**：从同一 Releases 页面下载 `CineMonitor-Android-0.3.13-debug.apk` 与 `SHA256SUMS.txt`，校验后 `adb install -r` 安装（Android 10 / API 29+，arm64-v8a）。
 
 ## 从源码构建
 
@@ -111,8 +123,7 @@ Android 版的 141 项 JVM 单测可通过 `cd android && ./gradlew :app:testDeb
 | --- | --- | --- |
 | iPad Pro 10.5（`iPad7,3`）/ iOS 10.3.3 | 已实机验证 | 主力开发与测试设备，连接、监看、远程控制、录制中 60fps 预览与打包流程均已实测 |
 | iPhone 13 / Blackmagic Camera 3.4+ | 已实机验证 | 协议与媒体流基线来源 |
-| 其他 arm64 iPad / iOS 10.3.x | 未验证 | 代码以 iOS 10.3 SDK 公共 API 编译（`MinimumOSVersion 10.3`、`UIDeviceFamily = 2` 仅 iPad、`arm64` + `metal`），锁定 4:3 1112×834pt 布局 |
-| iOS 11 – iOS 18 | 不支持 | 未做适配与验证；本项目只面向 iOS 10.3.3（并非 iOS 10 到 18 通用） |
+| 其他 arm64 iPad / iOS 10.0 及以上 | 未验证 | 最低部署版本为 10.0，实际兼容性需在目标设备上确认 |
 | iPhone / iPod touch | 不支持 | IPA 仅声明 iPad（`UIDeviceFamily = 2`），且布局按 iPad 横屏锁定 |
 | 其他 iPhone 型号与系统版本 | 未验证 | 相机端行为可能随 Blackmagic Camera 版本变化 |
 | Huawei MatePad 10.4（`BAH3-W09`）/ Android 10（API 29，arm64-v8a） | Android 版已实机验证（界面、渲染探针、媒体 loopback；未与 iPhone 相机端到端） | 见 [android/README.md](android/README.md#兼容性) |

@@ -8,6 +8,9 @@ import java.nio.ByteBuffer
 
 enum class MediaVideoCodec { UNKNOWN, H264, HEVC }
 
+/** 视频解码后端（契约 §3.1；对齐 iPad `CMDecodeBackend`）：NONE=未就绪，HARD=硬解，SOFT=软解。 */
+enum class DecodeBackend { NONE, HARD, SOFT }
+
 enum class WebRtcState { IDLE, CONNECTING, ICE_CONNECTED, DTLS_CONNECTED, READY, DISCONNECTED, FAILED }
 
 enum class FrameFormat { YUV420_PLANAR, NV12, NV21 }
@@ -73,10 +76,74 @@ data class MediaStats(
     val pliCount: Int = 0,
     val audioBufferMs: Int = 0,
     val activeVideoCodec: MediaVideoCodec = MediaVideoCodec.UNKNOWN,
+    /** 实际解码后端（P2-1；未就绪 NONE）。 */
+    val decodeBackend: DecodeBackend = DecodeBackend.NONE,
+    /** 实际解码器名（如 "OMX.hisi.video.decoder.hevc" / "OMX.google.hevc.decoder"）。 */
+    val decoderName: String = "",
+    /** 视频 profile 文本（"Main" / "Main10" / "Main422-10" / "High" / ""）。 */
+    val videoProfile: String = "",
+    /** 音频编码名（协议固定 "Opus"）。 */
+    val audioCodecName: String = "",
+    /** 音频采样率（Hz，协议固定 48000；0=未知）。 */
+    val audioSampleRate: Int = 0,
+    /** 音频声道数（实际渲染声道，默认 2）。 */
+    val audioChannels: Int = 0,
+    /** 协商/上报支持的视频 codec 列表。 */
+    val supportedVideoCodecs: List<MediaVideoCodec> = emptyList(),
     val pipeline: MediaPipelineStats = MediaPipelineStats(),
 ) {
     companion object {
         val EMPTY = MediaStats()
+    }
+}
+
+/** 遥测文本映射纯函数（契约 §3.2；A3/A4 与单测共用）。 */
+object MediaTelemetryMath {
+    /**
+     * videoCodec 统一显示文本：H264→"H.264"；HEVC→"HEVC" / "HEVC 10bit" / "HEVC 422 10bit"；
+     * 未知/未连接→"--"。禁用 "H264" 作为显示文本。
+     */
+    fun videoCodecDisplayText(codec: MediaVideoCodec, videoProfile: String = ""): String = when (codec) {
+        MediaVideoCodec.H264 -> "H.264"
+        MediaVideoCodec.HEVC -> {
+            val p = videoProfile.lowercase()
+            when {
+                p.contains("422") && p.contains("10") -> "HEVC 422 10bit"
+                p == "main10" || p.contains("main10") || p.contains("10bit") -> "HEVC 10bit"
+                else -> "HEVC"
+            }
+        }
+        MediaVideoCodec.UNKNOWN -> "--"
+    }
+
+    /**
+     * decodeBackend 回退规则：优先用 `MediaCodecInfo.isSoftwareOnly / isHardwareAccelerated`
+     *（API 29+，查询异常传 null）；未知时按解码器名回退：含 google / c2.android / sw.decoder → SOFT，
+     * 其余 → HARD；解码器名也为空 → NONE。
+     */
+    fun decodeBackendFor(
+        decoderName: String,
+        isSoftwareOnly: Boolean? = null,
+        isHardwareAccelerated: Boolean? = null,
+    ): DecodeBackend {
+        if (isSoftwareOnly == true) return DecodeBackend.SOFT
+        if (isSoftwareOnly == false && isHardwareAccelerated == true) return DecodeBackend.HARD
+        if (decoderName.isBlank()) return DecodeBackend.NONE
+        val lower = decoderName.lowercase()
+        return if (lower.contains("google") || lower.contains("c2.android") || lower.contains("sw.decoder")) {
+            DecodeBackend.SOFT
+        } else {
+            DecodeBackend.HARD
+        }
+    }
+
+    /** 协议 RECORDING_FORMAT.color_space 映射（契约 §3.2；1 按实测 SDR 输出暂定 Rec.709）。 */
+    fun colorSpaceDisplayText(colorSpace: Int): String = when (colorSpace) {
+        0, 1 -> "Rec.709"
+        2 -> "Rec.2020"
+        3 -> "Rec.2020 HLG"
+        4 -> "Rec.2020 PQ"
+        else -> "ColorSpace($colorSpace)"
     }
 }
 

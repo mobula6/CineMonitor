@@ -10,6 +10,7 @@ import android.os.Process
 import android.util.Log
 import android.view.Surface
 import com.dsh.cinemonitor.media.VideoFrame
+import com.dsh.cinemonitor.ui.CmMotion
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -142,6 +143,7 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
     private val oesMatrix = FloatArray(16)
     private var frameCounter = 0
     private var notifiedReady = false
+    private var resizeSettleAttempts = 0
 
     private var activeLut: CubeLut? = null
     private var pendingLut: CubeLut? = null
@@ -155,6 +157,32 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
     private var gOverlay = false
     private var gVw = -1f
     private var gVh = -1f
+    private var gSafeNum = Int.MIN_VALUE
+    private var gSafeDen = Int.MIN_VALUE
+    private var gSafePct = Float.NaN
+    private var gVideoAspect = -1f
+
+    // P2-2 渲染动效（峰值混合/径向揭示/伪色/斑马淡入淡出；时间轴 token 统一取自 CmMotion）
+    private val fxAnimator = RenderFxAnimator(
+        RenderFxAnimator.Timing(
+            peakMixInMs = CmMotion.MOTION_PEAK_MIX_IN_MS,
+            peakMixOutMs = CmMotion.MOTION_PEAK_MIX_OUT_MS,
+            revealInMs = CmMotion.MOTION_REVEAL_IN_MS,
+            revealOutMs = CmMotion.MOTION_REVEAL_OUT_MS,
+            fxFadeInMs = CmMotion.MOTION_FX_FADE_IN_MS,
+            fxFadeOutMs = CmMotion.MOTION_FX_FADE_OUT_MS,
+        )
+    )
+    @Volatile
+    private var fxState = fxAnimator.state
+    private var fxTickScheduled = false
+    private val fxTickRunnable = object : Runnable {
+        override fun run() {
+            fxTickScheduled = false
+            if (released || !isReady || !surfaceAttached || !egl.hasWindow || !sceneInitialized) return
+            renderNow()
+        }
+    }
 
     private var lastScopeNanos = 0L
     private val scopeScratch = ScopeComputer.Scratch()
@@ -204,7 +232,7 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         requestedH = h
         handler.post {
             if (released) return@post
-            egl.updateSize(requestedW, requestedH)
+            resizeSettleAttempts = 2
             guidesDirty = true
             if (surfaceAttached && egl.hasWindow && isReady) {
                 renderNow()
@@ -229,6 +257,10 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         handler.post {
             if (released) return@post
             handler.removeCallbacks(interactiveTick)
+            handler.removeCallbacks(fxTickRunnable)
+            fxTickScheduled = false
+            fxAnimator.reset()
+            fxState = fxAnimator.state
             releasePendingFrame()
             oesFramePending.set(false)
             if (surfaceAttached) {
@@ -504,6 +536,10 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
 
     private fun cleanupOnRenderThread() {
         handler.removeCallbacks(interactiveTick)
+        handler.removeCallbacks(fxTickRunnable)
+        fxTickScheduled = false
+        fxAnimator.reset()
+        fxState = fxAnimator.state
         releasePendingFrame()
         oesFramePending.set(false)
         if (sceneInitialized) {
@@ -538,6 +574,7 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
             return
         }
         surfaceAttached = true
+        resizeSettleAttempts = 2
         guidesDirty = true
         if (!notifiedReady) {
             notifiedReady = true
@@ -597,6 +634,8 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         processPendingOes()
         val t1 = System.nanoTime()
         drawScene(cfg, (frameCounter++) and 0xFFFF)
+        // P2-2：动效未结束时按 ~16ms 自调度重绘，动画完成后自动停止（无帧冻结时不再空转）
+        if (fxState.animating) scheduleFxTick()
         // 统计口径对齐 iOS lastRenderDurationMs：帧上传 + 示波器 + GL 指令提交耗时，
         // 不含 eglSwapBuffers 的垂直同步等待（swapInterval=1 时可能阻塞至下一个 vsync）。
         val t2 = System.nanoTime()
@@ -605,6 +644,13 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         val t3 = System.nanoTime()
         if (err != EGL14.EGL_SUCCESS) {
             handleSurfaceError(err)
+        } else if (egl.hasWindow &&
+            (egl.width != requestedW || egl.height != requestedH) &&
+            resizeSettleAttempts > 0
+        ) {
+            // 首个 swap 后驱动会切到新尺寸 back buffer；补一帧让静态测试图和视频恢复原生分辨率。
+            resizeSettleAttempts--
+            handler.post { renderIfAttached() }
         }
         debugLastUploadMs = (t1 - t0) / 1_000_000.0
         debugLastDrawMs = (t2 - t1) / 1_000_000.0
@@ -689,14 +735,44 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         }
     }
 
-    private fun drawScene(cfg: RenderConfig, counter: Int) {
+    private fun scheduleFxTick() {
+        if (fxTickScheduled || released) return
+        if (!surfaceAttached || !egl.hasWindow || !isReady || !sceneInitialized) return
+        fxTickScheduled = true
+        if (!handler.postDelayed(fxTickRunnable, FX_TICK_INTERVAL_MS)) fxTickScheduled = false
+    }
+
+    private fun drawScene(cfg: RenderConfig, counter: Int, nowNs: Long = System.nanoTime()) {
+        // P2-2：推进渲染动效；关闭中的特性在淡出完成前保持有效 flag，之后才撤销（避免硬切）
+        val fx = fxAnimator.update(cfg, nowNs)
+        fxState = fx
+        val effPeaking = cfg.peakingEnabled || fx.peakingActive
+        val effFalseColor = cfg.falseColorEnabled || fx.falseColorActive
+        val effZebra = cfg.zebraEnabled || fx.zebraActive
+        val effZebraMid = effZebra && (cfg.zebraMidEnabled || fx.zebraMidActive)
+        val effCfg = if (effPeaking != cfg.peakingEnabled || effFalseColor != cfg.falseColorEnabled ||
+            effZebra != cfg.zebraEnabled || effZebraMid != cfg.zebraMidEnabled
+        ) {
+            cfg.copy(
+                peakingEnabled = effPeaking,
+                falseColorEnabled = effFalseColor,
+                zebraEnabled = effZebra,
+                zebraMidEnabled = effZebraMid,
+            )
+        } else {
+            cfg
+        }
+        // glViewport 必须与当前 EGL drawable（而非尚在滞后的 Surface 回调尺寸）一致。
+        if (egl.width != requestedW || egl.height != requestedH) {
+            egl.refreshWindowSize()
+        }
         val vw = egl.width.toFloat()
         val vh = egl.height.toFloat()
         val vidW = if (hasVideo) videoWidth.toFloat() else 1920f
         val vidH = if (hasVideo) videoHeight.toFloat() else 1080f
         val uv = RenderMath.buildUvTransform(vidW, vidH, vw, vh, cfg)
         val hasLut = activeLut != null
-        val flags = RenderMath.buildFlags(cfg, hasVideo, hasLut)
+        val flags = RenderMath.buildFlags(effCfg, hasVideo, hasLut)
         val lutSize = if ((flags and ShaderFlags.LUT) != 0) (activeLut?.size ?: 0).toFloat() else 0f
         val params = MainPassParams(
             uvTransform = uv,
@@ -704,9 +780,13 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
             peakingThreshold = cfg.peakingThreshold,
             zebraHighThreshold = cfg.zebraHighThreshold,
             zebraMidThreshold = cfg.zebraMidThreshold,
-            frameMatteOpacity = cfg.frameMatteOpacity,
+            frameMatteOpacity = cfg.frameMatteOpacity.coerceIn(0f, 1f),
             targetAspectRatio = RenderMath.frameGuideRatio(cfg.frameGuideAspect),
             viewportAspectRatio = if (vh > 0f) vw / vh else (16f / 9f),
+            peakingMix = fx.peakingMix,
+            reveal = fx.reveal,
+            falseColorMix = fx.falseColorMix,
+            zebraMix = fx.zebraMix,
             lutSize = lutSize,
             flags = flags,
             frameCounter = counter,
@@ -720,7 +800,7 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
             oesMatrix = oesMatrix,
         )
         scene.drawMain(params)
-        updateGuidesIfNeeded(cfg, vw, vh)
+        updateGuidesIfNeeded(effCfg, vw, vh)
         scene.drawGuides(vw, vh)
     }
 
@@ -729,11 +809,20 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
     }
 
     private fun updateGuidesIfNeeded(cfg: RenderConfig, vw: Float, vh: Float) {
+        val videoAspect = if (hasVideo) {
+            RenderMath.effectiveVideoAspect(videoWidth.toFloat(), videoHeight.toFloat(), cfg.rotation)
+        } else {
+            0f
+        }
         if (!guidesDirty &&
             gAspect == cfg.frameGuideAspect &&
             gThirds == cfg.ruleOfThirdsEnabled &&
             gCross == cfg.centerCrossEnabled &&
             gSafe == cfg.safeAreaEnabled &&
+            gSafeNum == cfg.safeAreaAspectNum &&
+            gSafeDen == cfg.safeAreaAspectDen &&
+            gSafePct == cfg.safeAreaWidthPercent &&
+            gVideoAspect == videoAspect &&
             gOverlay == guideOverlayInGl &&
             gVw == vw && gVh == vh
         ) {
@@ -744,10 +833,18 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         gThirds = cfg.ruleOfThirdsEnabled
         gCross = cfg.centerCrossEnabled
         gSafe = cfg.safeAreaEnabled
+        gSafeNum = cfg.safeAreaAspectNum
+        gSafeDen = cfg.safeAreaAspectDen
+        gSafePct = cfg.safeAreaWidthPercent
+        gVideoAspect = videoAspect
         gOverlay = guideOverlayInGl
         gVw = vw
         gVh = vh
-        val tris = if (guideOverlayInGl) RenderMath.buildGuideTriangles(vw, vh, cfg, density) else FloatArray(0)
+        val tris = if (guideOverlayInGl) {
+            RenderMath.buildGuideTriangles(vw, vh, cfg, density, videoAspect)
+        } else {
+            FloatArray(0)
+        }
         scene.updateGuides(tris)
     }
 
@@ -772,6 +869,10 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
         Log.w(TAG, msg)
         notifiedReady = false
         surfaceAttached = false
+        handler.removeCallbacks(fxTickRunnable)
+        fxTickScheduled = false
+        fxAnimator.reset()
+        fxState = fxAnimator.state
         isReady = false
         if (sceneInitialized) {
             scene.destroy()
@@ -900,6 +1001,13 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
     internal fun debugPerfSnapshot(): DoubleArray =
         doubleArrayOf(lastRenderMs, debugLastUploadMs, debugLastDrawMs, debugLastSwapMs)
 
+    /** 调试钩子：P2-2 当前动效 uniform 快照 [peakingMix, reveal, falseColorMix, zebraMix]。 */
+    internal fun debugFxUniforms(): FloatArray =
+        floatArrayOf(fxState.peakingMix, fxState.reveal, fxState.falseColorMix, fxState.zebraMix)
+
+    /** 调试钩子：P2-2 动效是否仍在进行（关闭动画完成后 false，渲染器停止自调度）。 */
+    internal fun debugFxAnimating(): Boolean = fxState.animating
+
     /** 调试钩子：在最简纯色着色器下做微基准，返回 [提交 ms/帧, 含 glFinish ms/帧, swap ms/帧]。 */
     internal fun debugBenchmarkSolidQuad(iterations: Int, withSwap: Boolean = false): DoubleArray {
         if (released || !isReady || !sceneInitialized || !egl.hasWindow) return doubleArrayOf(-1.0, -1.0, -1.0)
@@ -948,5 +1056,6 @@ class GlesMonitorRenderer(initialListener: MonitorRenderer.Listener? = null) :
     companion object {
         private const val TAG = "CMRender"
         private const val FRAME_INTERVAL_NANOS = 16_666_667L
+        private const val FX_TICK_INTERVAL_MS = 16L
     }
 }

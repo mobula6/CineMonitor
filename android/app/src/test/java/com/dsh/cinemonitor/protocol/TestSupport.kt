@@ -168,6 +168,8 @@ class RecordingListener : ProtocolEngine.Listener {
     val switchCompleted = ArrayList<Triple<PreviewProfile, Boolean, String?>>()
     val zoomStates = ArrayList<ZoomState>()
     val diagEvents = ArrayList<String>()
+    val connectionSteps = ArrayList<ConnectionStep>()
+    val parameterWriteFailures = ArrayList<WriteFailureInfo>()
 
     override fun onSessionStateChanged(state: SessionState, detail: String?) {
         states.add(state to detail)
@@ -183,6 +185,14 @@ class RecordingListener : ProtocolEngine.Listener {
 
     override fun onWritePropertyFailed(propertyId: Int, statusCode: Int, reason: String) {
         writeFailures.add(Triple(propertyId, statusCode, reason))
+    }
+
+    override fun onConnectionStep(step: ConnectionStep) {
+        connectionSteps.add(step)
+    }
+
+    override fun onParameterWriteFailed(info: WriteFailureInfo) {
+        parameterWriteFailures.add(info)
     }
 
     override fun onRecordingCommandFailed(isStart: Boolean, statusCode: Int, reason: String) {

@@ -156,6 +156,53 @@ class RemoteControllerEngineTest {
         assertArrayEquals(ProtobufCodec.encodeHeartbeatRequest(o.msgId), last)
     }
 
+    @Test
+    fun xiaomiStopsPreviewAndUsesLiveSignalingBeforeReusingTransport() {
+        val h = EngineHarness()
+        h.connect()
+        h.authenticate("Xiaomi M2101K9G")
+        h.dcHello()
+        val old = h.ws
+        val before = old.sentTexts.size
+        h.engine.disconnect(clean = true)
+        val stop = h.transport.dcSent.last()
+        assertArrayEquals(ProtobufCodec.encodeStopPreview(parseOutbound(stop).msgId), stop)
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        h.scheduler.advance(1999)
+        assertEquals(before, old.sentTexts.size)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertEquals("bye_message", MiniJson.parseObjectOrNull(old.sentTexts.last())!!["type"])
+        h.scheduler.advance(399)
+        assertFalse(old.closed)
+        h.scheduler.advance(1)
+        assertTrue(old.closed)
+        h.scheduler.advance(799)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertEquals(1, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+    }
+
+    @Test
+    fun noFrameRecoveryWaitsForCameraAndUserDisconnectCancelsIt() {
+        for (cancel in listOf(false, true)) {
+            val h = EngineHarness()
+            h.connect()
+            h.authenticate("Xiaomi M2101K9G")
+            h.dcHello()
+            assertTrue(h.engine.retryMissingStream())
+            assertEquals(SessionState.RECONNECTING, h.engine.sessionState)
+            h.scheduler.advance(500)
+            if (cancel) h.engine.disconnect()
+            h.scheduler.advance(10_499)
+            assertEquals(1, h.sockets.size)
+            h.scheduler.advance(1)
+            assertEquals(if (cancel) 1 else 2, h.sockets.size)
+            assertEquals(1, h.transport.closedPcCount)
+        }
+    }
+
     private fun assertLastDisconnectEvent(h: EngineHarness) {
         val last = h.transport.dcSent.last()
         val o = parseOutbound(last)
@@ -275,12 +322,24 @@ class RemoteControllerEngineTest {
         assertArrayEquals(expectedCore, RemoteControllerEngine.CORE_PROPERTY_IDS)
         assertEquals(28, RemoteControllerEngine.CORE_PROPERTY_IDS.size)
         assertEquals(ProtocolEngine.CORE_PROPERTY_COUNT, RemoteControllerEngine.CORE_PROPERTY_IDS.size)
-        assertEquals(29, h.transport.dcSent.size)
+        // 43/44 不在发送清单（相机端 proto 枚举未定义，读取会导致相机崩溃）
+        val expectedExtended = intArrayOf(2, 17, 20, 21, 31, 32, 35, 36, 37, 38, 39)
+        assertArrayEquals(expectedExtended, RemoteControllerEngine.EXTENDED_PROPERTY_IDS)
+        assertEquals(11, RemoteControllerEngine.EXTENDED_PROPERTY_IDS.size)
+        // HelloRequest + 28 core reads + 11 extended reads
+        assertEquals(40, h.transport.dcSent.size)
         for (i in expectedCore.indices) {
             assertArrayEquals(
                 "core read #$i",
                 ProtobufCodec.encodeReadProperty(2L + i, expectedCore[i]),
                 h.transport.dcSent[1 + i],
+            )
+        }
+        for (i in expectedExtended.indices) {
+            assertArrayEquals(
+                "extended read #$i",
+                ProtobufCodec.encodeReadProperty(30L + i, expectedExtended[i]),
+                h.transport.dcSent[29 + i],
             )
         }
 
@@ -294,7 +353,7 @@ class RemoteControllerEngineTest {
         // DC SDP Answer 路由（subId != 0 → webrtc_sdp_response，controller_message_id 透传）
         h.transport.transportListener!!.onSdpAnswer("dc-answer", 888L)
         assertArrayEquals(
-            ProtobufCodec.encodeWebrtcSdpResponse(30, 888, "dc-answer".toByteArray(Charsets.UTF_8)),
+            ProtobufCodec.encodeWebrtcSdpResponse(41, 888, "dc-answer".toByteArray(Charsets.UTF_8)),
             h.transport.dcSent.last(),
         )
 
@@ -495,46 +554,50 @@ class RemoteControllerEngineTest {
     fun heartbeatEvery2sAndWatchdog12s() {
         val h = EngineHarness()
         h.connectAndHello()
-        assertEquals(29, h.transport.dcSent.size)
+        assertEquals(40, h.transport.dcSent.size)
 
         h.scheduler.advance(1999)
-        assertEquals(29, h.transport.dcSent.size)
+        assertEquals(40, h.transport.dcSent.size)
         h.scheduler.advance(1) // t=2000 心跳请求 #1
-        assertEquals(30, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeHeartbeatRequest(30), h.transport.dcSent.last())
+        assertEquals(41, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeHeartbeatRequest(41), h.transport.dcSent.last())
         assertEquals(11, parseOutbound(h.transport.dcSent.last()).field)
 
         // 相机发 HeartbeatRequest → 立即回 HeartbeatResponse（携带 sub_msg_id = 请求 message_id）并刷新 lastRx
         h.transport.transportListener!!.onDataChannelData(
             ServerPb.controllerMessage(42, null, SubKind.HEARTBEAT_REQUEST, ByteArray(0))
         )
-        assertEquals(31, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeHeartbeatResponse(31, 42), h.transport.dcSent.last())
+        assertEquals(42, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeHeartbeatResponse(42, 42), h.transport.dcSent.last())
 
         // 之后 12s 无其它收包：t=14000 仍在 CONNECTED（证明 lastRx 被 HeartbeatRequest 刷新）
         h.scheduler.advance(12_000)
         assertEquals(SessionState.CONNECTED, h.engine.sessionState)
         assertLastHeartbeat(h)
 
-        // t=16000 看门狗触发（now - lastRx = 14000 > 12000）：DisconnectEvent → 150ms 关 DC → 100ms 关 PC
+        // t=16000 看门狗触发（now - lastRx = 14000 > 12000）：
+        // DisconnectEvent → WS/DC 保持 400ms 后一起关 → 再等 800ms 关 PC
         h.scheduler.advance(2_000)
         assertEquals(SessionState.RECONNECTING, h.engine.sessionState)
         assertEquals("Reconnecting in 2s", h.listener.states.last().second)
-        assertTrue(h.ws.closed)
+        assertFalse(h.ws.closed)
         assertLastDisconnectEvent(h)
         assertEquals(0, h.transport.closedDcCount)
-        h.scheduler.advance(149)
+        assertEquals(0, h.transport.closedPcCount)
+        h.scheduler.advance(399)
+        assertFalse(h.ws.closed)
         assertEquals(0, h.transport.closedDcCount)
         h.scheduler.advance(1)
+        assertTrue(h.ws.closed)
         assertEquals(1, h.transport.closedDcCount)
         assertEquals(0, h.transport.closedPcCount)
-        h.scheduler.advance(99)
+        h.scheduler.advance(799)
         assertEquals(0, h.transport.closedPcCount)
         h.scheduler.advance(1)
         assertEquals(1, h.transport.closedPcCount)
         // 2s 后重连新 socket
         assertEquals(1, h.sockets.size)
-        h.scheduler.advance(1_749)
+        h.scheduler.advance(799)
         assertEquals(1, h.sockets.size)
         h.scheduler.advance(1)
         assertEquals(2, h.sockets.size)
@@ -546,18 +609,21 @@ class RemoteControllerEngineTest {
         h.connectAndHello()
         h.engine.disconnect(clean = true)
 
-        assertEquals(30, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(30), h.transport.dcSent.last())
-        assertTrue(h.ws.closed)
+        assertEquals(41, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(41), h.transport.dcSent.last())
+        assertFalse(h.ws.closed)
         assertEquals(SessionState.DISCONNECTED, h.engine.sessionState)
         assertNull(h.listener.states.last().second)
         assertEquals(0, h.transport.closedDcCount)
-        h.scheduler.advance(149)
+        assertEquals(0, h.transport.closedPcCount)
+        h.scheduler.advance(399)
+        assertFalse(h.ws.closed)
         assertEquals(0, h.transport.closedDcCount)
         h.scheduler.advance(1)
+        assertTrue(h.ws.closed)
         assertEquals(1, h.transport.closedDcCount)
         assertEquals(0, h.transport.closedPcCount)
-        h.scheduler.advance(99)
+        h.scheduler.advance(799)
         assertEquals(0, h.transport.closedPcCount)
         h.scheduler.advance(1)
         assertEquals(1, h.transport.closedPcCount)
@@ -568,11 +634,202 @@ class RemoteControllerEngineTest {
     }
 
     @Test
+    fun cleanDisconnectRetriesFailedDisconnectEventThenSucceedsWithoutBye() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val initialSent = h.transport.dcSent.size
+        h.transport.sendDcResult = false
+        h.scheduler.schedule(50L) { h.transport.sendDcResult = true }
+
+        h.engine.disconnect(clean = true)
+        assertEquals(initialSent + 1, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(41), h.transport.dcSent.last())
+        assertFalse(h.ws.sentTexts.any { MiniJson.parseObjectOrNull(it)?.get("type") == "bye_message" })
+
+        h.scheduler.advance(100) // t=100：第 2 次发送成功，停止补发
+        assertEquals(initialSent + 2, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(41), h.transport.dcSent.last())
+        assertFalse(h.ws.sentTexts.any { MiniJson.parseObjectOrNull(it)?.get("type") == "bye_message" })
+
+        h.scheduler.advance(1_100) // t=1200：仍按 400ms/800ms 完成关闭
+        assertEquals(initialSent + 2, h.transport.dcSent.size)
+        assertTrue(h.ws.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        assertEquals(1, h.transport.closedPcCount)
+    }
+
+    @Test
+    fun cleanDisconnectFallsBackToWsByeAfterLimitedRetriesFail() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val initialSent = h.transport.dcSent.size
+        h.transport.sendDcResult = false
+
+        h.engine.disconnect(clean = true)
+        assertEquals(initialSent + 1, h.transport.dcSent.size)
+        assertFalse(h.ws.closed)
+
+        h.scheduler.advance(100) // t=100：第 2 次尝试仍失败
+        assertEquals(initialSent + 2, h.transport.dcSent.size)
+        assertFalse(h.ws.sentTexts.any { MiniJson.parseObjectOrNull(it)?.get("type") == "bye_message" })
+
+        h.scheduler.advance(100) // t=200：第 3 次失败，重试耗尽后改用 WS bye 兜底
+        assertEquals(initialSent + 3, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(41), h.transport.dcSent.last())
+        val bye = MiniJson.parseObjectOrNull(h.ws.sentTexts.last())!!
+        assertEquals("bye_message", bye["type"])
+        assertEquals("app_suspended", (bye["data"] as Map<*, *>)["reason"])
+        assertFalse(h.ws.closed)
+        assertEquals(0, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+
+        h.scheduler.advance(200) // t=400：WS 与 DC 一起关闭
+        assertTrue(h.ws.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+        h.scheduler.advance(799)
+        assertEquals(0, h.transport.closedPcCount)
+        h.scheduler.advance(1) // t=1200：再等 800ms 后关 PC
+        assertEquals(1, h.transport.closedPcCount)
+        h.scheduler.advance(1_000)
+        assertEquals("重试次数有限，结束后不得继续发送", initialSent + 3, h.transport.dcSent.size)
+        assertEquals(1, h.sockets.size)
+        assertEquals(SessionState.DISCONNECTED, h.engine.sessionState)
+    }
+
+    @Test
+    fun activeSwitchGracefullyDisconnectsOldBeforeStartingNewTarget() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val oldWs = h.ws
+        val initialSent = h.transport.dcSent.size
+
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+        assertEquals("10.0.0.8:44000", h.listener.states.last().second)
+        assertEquals("旧清理完成前不得创建新 socket", 1, h.sockets.size)
+        assertEquals(initialSent + 1, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeDisconnectEvent(41), h.transport.dcSent.last())
+        assertFalse(oldWs.closed)
+        assertEquals(0, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+
+        h.scheduler.advance(399)
+        assertFalse(oldWs.closed)
+        assertEquals(0, h.transport.closedDcCount)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertTrue(oldWs.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+        assertEquals(1, h.sockets.size)
+
+        h.scheduler.advance(799)
+        assertEquals(0, h.transport.closedPcCount)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertEquals(1, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.8", h.ws.connectHost)
+        assertEquals(44000, h.ws.connectPort)
+
+        h.authenticate(deviceName = "Camera B")
+        h.dcHello()
+        assertEquals(SessionState.CONNECTED, h.engine.sessionState)
+        val dcClosed = h.transport.closedDcCount
+        val pcClosed = h.transport.closedPcCount
+        h.scheduler.advance(1_000)
+        assertEquals(SessionState.CONNECTED, h.engine.sessionState)
+        assertEquals(dcClosed, h.transport.closedDcCount)
+        assertEquals(pcClosed, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+    }
+
+    @Test
+    fun activeSwitchUsesOldWsByeFallbackWhenDisconnectEventFails() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val oldWs = h.ws
+        val initialSent = h.transport.dcSent.size
+        h.transport.sendDcResult = false
+
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        h.scheduler.advance(200)
+        assertEquals(initialSent + 3, h.transport.dcSent.size)
+        val bye = MiniJson.parseObjectOrNull(oldWs.sentTexts.last())!!
+        assertEquals("bye_message", bye["type"])
+        assertFalse(oldWs.closed)
+        assertEquals(1, h.sockets.size)
+
+        h.scheduler.advance(200) // t=400
+        assertTrue(oldWs.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(800) // t=1200
+        assertEquals(1, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.8", h.ws.connectHost)
+    }
+
+    @Test
+    fun immediateReconnectAfterPreDcGracefulDisconnectWaitsForByeCleanup() {
+        val h = EngineHarness()
+        h.connect()
+        h.authenticate()
+        val oldWs = h.ws
+
+        h.engine.disconnect(clean = true)
+        assertEquals("bye_message", MiniJson.parseObjectOrNull(oldWs.sentTexts.last())!!["type"])
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+        assertEquals(1, h.sockets.size)
+        assertFalse(oldWs.closed)
+
+        h.scheduler.advance(299)
+        assertFalse(oldWs.closed)
+        assertEquals(0, h.transport.closedPcCount)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertTrue(oldWs.closed)
+        assertEquals(1, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.8", h.ws.connectHost)
+    }
+
+    @Test
+    fun disconnectDuringGracefulCleanupCancelsQueuedReconnect() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        h.engine.disconnect(clean = true)
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+
+        h.engine.disconnect(clean = true)
+        assertEquals(SessionState.DISCONNECTED, h.engine.sessionState)
+        h.scheduler.advance(399)
+        assertFalse(h.ws.closed)
+        h.scheduler.advance(1)
+        assertTrue(h.ws.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        h.scheduler.advance(800)
+        assertEquals(1, h.transport.closedPcCount)
+        h.scheduler.advance(1_000)
+        assertEquals("取消后的待连请求不得再启动", 1, h.sockets.size)
+        assertEquals(SessionState.DISCONNECTED, h.engine.sessionState)
+
+        // 清理真正结束后，新的显式连接可以立即启动。
+        h.engine.connect(ConnectionRequest(host = "10.0.0.9", port = 45000, pin = h.pin))
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.9", h.ws.connectHost)
+        assertEquals(45000, h.ws.connectPort)
+    }
+
+    @Test
     fun abruptDisconnectUsesReconnectPolicyAndSkipsDisconnectEvent() {
         val h = EngineHarness()
         h.connectAndHello()
         h.transport.transportListener!!.onDataChannelClosed()
-        assertEquals(29, h.transport.dcSent.size) // 非 clean：不发 DisconnectEvent
+        assertEquals(40, h.transport.dcSent.size) // 非 clean：不发 DisconnectEvent
         assertTrue(h.ws.closed)
         assertEquals(SessionState.RECONNECTING, h.engine.sessionState)
         assertEquals("Reconnecting in 2s", h.listener.states.last().second)
@@ -596,7 +853,7 @@ class RemoteControllerEngineTest {
         val h3 = EngineHarness()
         h3.connectAndHello()
         h3.engine.disconnect(clean = false)
-        assertEquals(29, h3.transport.dcSent.size)
+        assertEquals(40, h3.transport.dcSent.size)
         assertEquals(SessionState.DISCONNECTED, h3.engine.sessionState)
     }
 
@@ -653,38 +910,39 @@ class RemoteControllerEngineTest {
         val base = h.transport.dcSent.size // 29
 
         h.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(30, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(41, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
 
         // 相机 60fps 时 AUTO_CAP30 仍封顶 30
         h.transport.transportListener!!.onDataChannelData(ServerPb.propChanged(501, PropId.CAM_FRAMERATE, ServerPb.framerate(60000, 1000)))
         h.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(31, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(42, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
 
         h.engine.previewProfile = PreviewProfile.FPS24
         h.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(32, PbCodec.H265_MAIN, 24, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(43, PbCodec.H265_MAIN, 24, 1, 2), h.transport.dcSent.last())
 
         h.engine.previewProfile = PreviewProfile.FPS30
         h.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(33, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(44, PbCodec.H265_MAIN, 30, 1, 2), h.transport.dcSent.last())
 
         h.engine.previewProfile = PreviewProfile.FPS60
         h.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(34, PbCodec.H265_MAIN, 60, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(45, PbCodec.H265_MAIN, 60, 1, 2), h.transport.dcSent.last())
 
         // 显式 fps 覆盖档位；audioChannels=0 回退 2
         h.engine.startPreview(48, 0)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(35, PbCodec.H265_MAIN, 48, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(46, PbCodec.H265_MAIN, 48, 1, 2), h.transport.dcSent.last())
 
         h.engine.startPreview(0, 1)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(36, PbCodec.H265_MAIN, 60, 1, 1), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(47, PbCodec.H265_MAIN, 60, 1, 1), h.transport.dcSent.last())
         assertEquals(7, h.transport.dcSent.size - base)
 
         // 相机宣告 H.264 → 优先 H.264
         val h2 = EngineHarness()
         h2.connectAndHello(ServerPb.helloResponse(500, codecs = listOf(2, 1), packed = false))
         h2.engine.startPreview(0, 2)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(30, PbCodec.H264, 30, 1, 2), h2.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(41, PbCodec.H264, 30, 1, 2), h2.transport.dcSent.last())
+        assertEquals(ConnectionStep.PREVIEW, h.listener.connectionSteps.last())
     }
 
     @Test
@@ -701,7 +959,7 @@ class RemoteControllerEngineTest {
         assertEquals(listOf(PreviewProfile.FPS60), h.listener.switchBegan)
         assertTrue(h.transport.calls.contains("prepareReneg"))
         assertEquals(baseCount + 1, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeStopPreview(30), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStopPreview(41), h.transport.dcSent.last())
 
         // 相同 pending 档位重复调用忽略
         h.engine.applyPreviewProfile(PreviewProfile.FPS60)
@@ -714,7 +972,7 @@ class RemoteControllerEngineTest {
         assertEquals(baseCount + 1, h.transport.dcSent.size)
         h.scheduler.advance(1)
         assertEquals(baseCount + 2, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(31, PbCodec.H264, 60, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(42, PbCodec.H264, 60, 1, 2), h.transport.dcSent.last())
 
         // 重复的 StopPreviewResponse 不得再次触发 StartPreview
         h.transport.transportListener!!.onDataChannelData(ServerPb.statusResp(502, SubKind.STOP_PREVIEW_RESPONSE, 0))
@@ -740,13 +998,13 @@ class RemoteControllerEngineTest {
         val baseCount = h.transport.dcSent.size
 
         h.engine.applyPreviewProfile(PreviewProfile.FPS24)
-        assertArrayEquals(ProtobufCodec.encodeStopPreview(30), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStopPreview(41), h.transport.dcSent.last())
 
         h.scheduler.advance(449)
         assertEquals(baseCount + 1, h.transport.dcSent.size)
         h.scheduler.advance(1)
         assertEquals(baseCount + 2, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(31, PbCodec.H264, 24, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(42, PbCodec.H264, 24, 1, 2), h.transport.dcSent.last())
 
         // 迟到的 StopPreviewResponse 被忽略
         h.transport.transportListener!!.onDataChannelData(ServerPb.statusResp(503, SubKind.STOP_PREVIEW_RESPONSE, 0))
@@ -765,7 +1023,7 @@ class RemoteControllerEngineTest {
         val baseCount = h.transport.dcSent.size
 
         h.engine.applyPreviewProfile(PreviewProfile.FPS60)
-        assertArrayEquals(ProtobufCodec.encodeStopPreview(30), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStopPreview(41), h.transport.dcSent.last())
         val prepareCallsBefore = h.transport.calls.count { it == "prepareReneg" }
 
         // 相机拒绝 StartPreview（status 2）→ 自动回滚到 AUTO_CAP30
@@ -777,12 +1035,12 @@ class RemoteControllerEngineTest {
             h.listener.switchCompleted,
         )
         assertEquals(prepareCallsBefore + 1, h.transport.calls.count { it == "prepareReneg" })
-        assertArrayEquals(ProtobufCodec.encodeStopPreview(31), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStopPreview(42), h.transport.dcSent.last())
 
         // 回滚流程：StopPreviewResponse → 120ms → StartPreview(AUTO→30fps)
         h.transport.transportListener!!.onDataChannelData(ServerPb.statusResp(505, SubKind.STOP_PREVIEW_RESPONSE, 0))
         h.scheduler.advance(120)
-        assertArrayEquals(ProtobufCodec.encodeStartPreview(32, PbCodec.H264, 30, 1, 2), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeStartPreview(43, PbCodec.H264, 30, 1, 2), h.transport.dcSent.last())
 
         // 回滚态恢复：只清标志，不额外回调 success
         h.engine.notifyPreviewStreamRecovered()
@@ -838,48 +1096,80 @@ class RemoteControllerEngineTest {
     // 写属性回读 / 失败回滚
     // =========================================================================
 
+    private fun sensRange(min: Int, max: Int): ByteArray {
+        val w = ServerPb.Writer(); w.i32(2, min); w.i32(3, max); return w.bytes()
+    }
+
+    private fun wbRange(min: Int, max: Int): ByteArray {
+        val w = ServerPb.Writer(); w.i32(2, min); w.i32(3, max); return w.bytes()
+    }
+
+    private fun tintRange(min: Int, max: Int): ByteArray {
+        val w = ServerPb.Writer(); w.i32(2, min); w.i32(3, max); return w.bytes()
+    }
+
     @Test
     fun writePropertySuccessFailureAndReadbackSemantics() {
         val h = EngineHarness()
-        h.connectAndHello()
+        h.connectAndHello() // HelloRequest + 28 core + 13 extended reads = 42
         val tl = h.transport.transportListener!!
-        assertEquals(29, h.transport.dcSent.size)
+        assertEquals(40, h.transport.dcSent.size)
+
+        // 相机先回报范围（属性 27/26/25）；未收到范围前手动写会被拒绝
+        tl.onDataChannelData(ServerPb.propChanged(400, PropId.CAM_SENSIBILITY_RANGE, sensRange(50, 3200)))
+        tl.onDataChannelData(ServerPb.propChanged(401, PropId.CAM_TINT_RANGE, tintRange(0, 50)))
+        tl.onDataChannelData(ServerPb.propChanged(402, PropId.CAM_WHITE_BALANCE_RANGE, wbRange(2500, 10000)))
+        assertTrue(h.engine.cameraState.isIsoRangeAvailable)
 
         // 写成功（带属性回值）→ 应用状态、不追加回读
         h.engine.setIso(800, false)
-        assertEquals(30, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeWriteIso(30, false, 800), h.transport.dcSent.last())
+        assertEquals(41, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeWriteIso(41, false, 800), h.transport.dcSent.last())
         tl.onDataChannelData(
-            ServerPb.writeResp(600, 30, 0, ServerPb.propBytes(PropId.CAM_SENSIBILITY, ServerPb.iso(2, 800)))
+            ServerPb.writeResp(600, 41, 0, ServerPb.propBytes(PropId.CAM_SENSIBILITY, ServerPb.iso(2, 800)))
         )
         assertEquals(800, h.engine.cameraState.iso)
         assertEquals(PropId.CAM_SENSIBILITY, h.listener.cameraUpdates.last().second)
-        assertEquals(30, h.transport.dcSent.size)
+        assertEquals(41, h.transport.dcSent.size)
         assertTrue(h.listener.writeFailures.isEmpty())
 
-        // status 1 视为成功；无属性 → 回读同一属性
+        // status 1 视为成功；无属性 → 回读同一属性（msgId 44 → read 45）
         h.engine.setIso(400, false)
-        assertArrayEquals(ProtobufCodec.encodeWriteIso(31, false, 400), h.transport.dcSent.last())
-        tl.onDataChannelData(ServerPb.writeResp(601, 31, 1, null))
-        assertEquals(32, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(32, PropId.CAM_SENSIBILITY), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteIso(42, false, 400), h.transport.dcSent.last())
+        tl.onDataChannelData(ServerPb.writeResp(601, 42, 1, null))
+        assertEquals(43, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(43, PropId.CAM_SENSIBILITY), h.transport.dcSent.last())
+        // 结算窗口（300ms）内匹配目标 400 的回读被接受并确认
+        tl.onDataChannelData(ServerPb.readPropResp(602, PropId.CAM_SENSIBILITY, ServerPb.iso(2, 400)))
+        assertEquals(400, h.engine.cameraState.iso)
 
-        // 失败 status 3 无属性 → 回读 + 中文原因
+        // 失败 status 3 无属性 → 回读 + 中文原因 + WriteFailureInfo(READ_ONLY) + readOnlyProps 记录
         h.engine.setTint(10, false)
-        assertArrayEquals(ProtobufCodec.encodeWriteTint(33, false, 10), h.transport.dcSent.last())
-        tl.onDataChannelData(ServerPb.writeResp(602, 33, 3, null))
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(34, PropId.CAM_TINT), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteTint(44, false, 10), h.transport.dcSent.last())
+        val failBefore = h.listener.parameterWriteFailures.size
+        tl.onDataChannelData(ServerPb.writeResp(603, 44, 3, null))
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(45, PropId.CAM_TINT), h.transport.dcSent.last())
         assertEquals(
             Triple(PropId.CAM_TINT, 3, "当前模式下该参数为只读，无法修改"),
             h.listener.writeFailures.last(),
         )
+        assertEquals(failBefore + 1, h.listener.parameterWriteFailures.size)
+        val readOnlyInfo = h.listener.parameterWriteFailures.last()
+        assertEquals(PropId.CAM_TINT, readOnlyInfo.propertyId)
+        assertEquals("tint", readOnlyInfo.paramKey)
+        assertEquals(10.0, readOnlyInfo.targetValue!!, 0.0)
+        assertEquals(0.0, readOnlyInfo.rangeMin!!, 0.0)
+        assertEquals(50.0, readOnlyInfo.rangeMax!!, 0.0)
+        assertEquals(WriteErrorCode.READ_ONLY, readOnlyInfo.errorCode)
+        assertEquals(3, readOnlyInfo.statusCode)
+        assertTrue(h.engine.readOnlyProps.contains(PropId.CAM_TINT))
 
         // 失败 status 4 带属性 → 直接应用相机回报值并回调，不追加回读
         h.engine.setTint(10, false)
-        assertArrayEquals(ProtobufCodec.encodeWriteTint(35, false, 10), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteTint(46, false, 10), h.transport.dcSent.last())
         val countBefore = h.transport.dcSent.size
         tl.onDataChannelData(
-            ServerPb.writeResp(603, 35, 4, ServerPb.propBytes(PropId.CAM_TINT, tintValue(2, 0)))
+            ServerPb.writeResp(604, 46, 4, ServerPb.propBytes(PropId.CAM_TINT, tintValue(2, 0)))
         )
         assertEquals(0, h.engine.cameraState.tint)
         assertEquals(countBefore, h.transport.dcSent.size)
@@ -887,30 +1177,68 @@ class RemoteControllerEngineTest {
             Triple(PropId.CAM_TINT, 4, "参数修改存在告警，已回读相机状态"),
             h.listener.writeFailures.last(),
         )
+        assertEquals(WriteErrorCode.UNKNOWN, h.listener.parameterWriteFailures.last().errorCode)
+        assertEquals(4, h.listener.parameterWriteFailures.last().statusCode)
 
-        // controller_message_id 不匹配 → 按 pending FIFO 顺序取最先写入的属性
-        h.engine.setIso(200, false) // msg 36 → CAM_SENSIBILITY
-        h.engine.setTint(5, false) // msg 37 → CAM_TINT
-        tl.onDataChannelData(ServerPb.writeResp(604, 999, 2, null))
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(38, PropId.CAM_SENSIBILITY), h.transport.dcSent.last())
+        // 不匹配 controller_message_id（>0 但查不到）→ 仅 unmatchedWriteResponses++，不清 pending
+        h.engine.setIso(200, false) // msg 47 → CAM_SENSIBILITY
+        h.engine.setTint(5, false) // msg 48 → CAM_TINT
+        val failuresBeforeUnmatched = h.listener.writeFailures.size
+        val sentBeforeUnmatched = h.transport.dcSent.size
+        tl.onDataChannelData(ServerPb.writeResp(605, 997, 2, null)) // 不匹配 id
+        assertEquals("不匹配响应不得触发回读或清 pending", sentBeforeUnmatched, h.transport.dcSent.size)
+        assertEquals(failuresBeforeUnmatched, h.listener.writeFailures.size)
+
+        // 实测 Xiaomi Blackmagic Camera 3.3.2：所有写响应 controller_message_id=0。
+        // (1) 带 property 的失败响应按属性 id 归属（即使不是最早在途写）：命中 TINT(msg48)，ISO(msg47) 仍保留在途。
+        val sentBeforePropMatch = h.transport.dcSent.size
+        tl.onDataChannelData(
+            ServerPb.writeResp(606, 0, 2, ServerPb.propBytes(PropId.CAM_TINT, tintValue(2, 0))),
+        )
+        assertEquals("带属性响应直接应用相机回报值，不追加回读", sentBeforePropMatch, h.transport.dcSent.size)
+        assertEquals(0, h.engine.cameraState.tint)
         assertEquals(
-            Triple(PropId.CAM_SENSIBILITY, 2, "参数值超出范围或当前镜头不支持，已恢复真实值"),
+            Triple(PropId.CAM_TINT, 2, "参数值超出范围或当前镜头不支持，已恢复真实值"),
             h.listener.writeFailures.last(),
         )
-        // controller_message_id=0 → 跳过 msgId 映射，继续 FIFO → CAM_TINT
-        tl.onDataChannelData(ServerPb.writeResp(605, 0, 5, null))
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(39, PropId.CAM_TINT), h.transport.dcSent.last())
-        assertEquals(Triple(PropId.CAM_TINT, 5, "该修改需要在相机端确认"), h.listener.writeFailures.last())
+        val tintRangeInfo = h.listener.parameterWriteFailures.last()
+        assertEquals("tint", tintRangeInfo.paramKey)
+        assertEquals(5.0, tintRangeInfo.targetValue!!, 0.0)
+        assertEquals(0.0, tintRangeInfo.rangeMin!!, 0.0)
+        assertEquals(50.0, tintRangeInfo.rangeMax!!, 0.0)
+        assertEquals(WriteErrorCode.OUT_OF_RANGE, tintRangeInfo.errorCode)
+        assertEquals(2, tintRangeInfo.statusCode)
 
-        // 默认原因（其它状态码）
-        h.engine.setTorchEnabled(true, 50) // msg 40
-        assertArrayEquals(ProtobufCodec.encodeWriteLight(40, true, 50), h.transport.dcSent.last())
-        tl.onDataChannelData(ServerPb.writeResp(606, 40, 9, null))
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(41, PropId.CAM_LIGHT), h.transport.dcSent.last())
+        // (2) 无 property 的 cmid=0 响应按发送顺序 FIFO 归属最早在途写：命中 ISO(msg47) → 回读 msg49 + 失败回调
+        tl.onDataChannelData(ServerPb.writeResp(607, 0, 5, null))
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(49, PropId.CAM_SENSIBILITY), h.transport.dcSent.last())
+        assertEquals(
+            Triple(PropId.CAM_SENSIBILITY, 5, "该修改需要在相机端确认"),
+            h.listener.writeFailures.last(),
+        )
+        val isoAckInfo = h.listener.parameterWriteFailures.last()
+        assertEquals("iso", isoAckInfo.paramKey)
+        assertEquals(200.0, isoAckInfo.targetValue!!, 0.0)
+        assertEquals(50.0, isoAckInfo.rangeMin!!, 0.0)
+        assertEquals(3200.0, isoAckInfo.rangeMax!!, 0.0)
+        assertEquals(WriteErrorCode.UNKNOWN, isoAckInfo.errorCode)
+        assertEquals(5, isoAckInfo.statusCode)
+
+        // 默认原因（其它状态码）与 LIGHT 合并写
+        h.engine.setTorchEnabled(true, 50) // msg 50
+        assertArrayEquals(ProtobufCodec.encodeWriteLight(50, true, 50), h.transport.dcSent.last())
+        tl.onDataChannelData(ServerPb.writeResp(609, 50, 9, null))
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(51, PropId.CAM_LIGHT), h.transport.dcSent.last())
         assertEquals(
             Triple(PropId.CAM_LIGHT, 9, "相机拒绝修改参数，已恢复真实值"),
             h.listener.writeFailures.last(),
         )
+        assertEquals("light", h.listener.parameterWriteFailures.last().paramKey)
+        assertEquals(50.0, h.listener.parameterWriteFailures.last().targetValue!!, 0.0)
+
+        // 未匹配计数（仅 997 一次）累计进诊断快照
+        val snap = h.engine.consumeDiagSnapshot()
+        assertEquals(1L, snap.unmatchedWriteResponses)
     }
 
     @Test
@@ -918,19 +1246,19 @@ class RemoteControllerEngineTest {
         val h = EngineHarness()
         h.connectAndHello()
         val tl = h.transport.transportListener!!
-        assertEquals(29, h.transport.dcSent.size)
+        assertEquals(40, h.transport.dcSent.size)
 
         h.engine.startRecording(true)
-        assertEquals(30, h.transport.dcSent.size)
+        assertEquals(41, h.transport.dcSent.size)
         assertLastStartRecording(h, true)
         // 5s 在途保护：期间 stop/pause/start 全部忽略
         h.engine.stopRecording()
         h.engine.pauseRecording()
         h.engine.startRecording(false)
-        assertEquals(30, h.transport.dcSent.size)
+        assertEquals(41, h.transport.dcSent.size)
 
         h.scheduler.advance(4_999) // 期间心跳 2 次（t=2000/4000）
-        assertEquals(32, h.transport.dcSent.size)
+        assertEquals(43, h.transport.dcSent.size)
         assertLastHeartbeat(h)
         h.scheduler.advance(1) // t=5000 在途保护到期 → 回读 RECORDING_STATE
         assertLastReadProperty(h, PropId.RECORDING_STATE)
@@ -983,7 +1311,7 @@ class RemoteControllerEngineTest {
         val tl = h.transport.transportListener!!
 
         h.engine.setFrameRate(25, 1)
-        assertArrayEquals(ProtobufCodec.encodeWriteFramerate(30, 25, 1), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteFramerate(41, 25, 1), h.transport.dcSent.last())
 
         tl.onDataChannelData(ServerPb.propChanged(600, PropId.RECORDING_STATE, ServerPb.recordingState(true)))
         val countBefore = h.transport.dcSent.size
@@ -996,7 +1324,7 @@ class RemoteControllerEngineTest {
 
         tl.onDataChannelData(ServerPb.propChanged(601, PropId.RECORDING_STATE, ServerPb.recordingState(false)))
         h.engine.setFrameRate(30000, 1001)
-        assertArrayEquals(ProtobufCodec.encodeWriteFramerate(31, 30000, 1001), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteFramerate(42, 30000, 1001), h.transport.dcSent.last())
     }
 
     // =========================================================================
@@ -1008,23 +1336,32 @@ class RemoteControllerEngineTest {
         val h = EngineHarness()
         h.connectAndHello()
         val tl = h.transport.transportListener!!
-        var expectId = 30L
+        // 先注入相机范围（P1-14：范围未就绪前手动写入会被拒绝）
+        tl.onDataChannelData(ServerPb.propChanged(400, PropId.CAM_SENSIBILITY_RANGE, sensRange(50, 3200)))
+        tl.onDataChannelData(ServerPb.propChanged(401, PropId.CAM_WHITE_BALANCE_RANGE, wbRange(2500, 10000)))
+        tl.onDataChannelData(ServerPb.propChanged(402, PropId.CAM_TINT_RANGE, tintRange(-50, 50)))
+        var expectId = 41L
 
-        fun check(expected: ByteArray) {
-            assertArrayEquals("msgId=$expectId", expected, h.transport.dcSent.last())
+        // 校验本端发出的写入字节；随后立即 ACK（带空 echo property 避免额外回读，保持 msgId 可预测）
+        fun check(expected: ByteArray, propId: Int) {
+            val sentId = expectId
+            assertArrayEquals("msgId=$sentId", expected, h.transport.dcSent.last())
+            tl.onDataChannelData(
+                ServerPb.writeResp(9000 + sentId, sentId, 1, ServerPb.propBytes(propId, ByteArray(0)))
+            )
             expectId++
         }
 
         // POI：点按对焦 = SINGLE_SHOT_AF；长按单次点测 = SINGLE_SHOT_AE_AF；锁定 = LOCK_AE_AF
         h.engine.tapFocus(0.25f, 0.5f)
-        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.SINGLE_SHOT_AF, 0.25f, 0.5f))
+        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.SINGLE_SHOT_AF, 0.25f, 0.5f), PropId.CAM_POINT_OF_INTEREST)
         h.engine.singleShotAeAf(0.3f, 0.6f)
-        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.SINGLE_SHOT_AE_AF, 0.3f, 0.6f))
+        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.SINGLE_SHOT_AE_AF, 0.3f, 0.6f), PropId.CAM_POINT_OF_INTEREST)
         h.engine.lockExposureAndFocus(0.5f, 0.5f)
-        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.LOCK_AE_AF, 0.5f, 0.5f))
+        check(ProtobufCodec.encodeWritePoi(expectId, PoiType.LOCK_AE_AF, 0.5f, 0.5f), PropId.CAM_POINT_OF_INTEREST)
         assertTrue(h.engine.cameraState.aeAfLocked)
         h.engine.unlockFocusAndExposure()
-        check(ProtobufCodec.encodeWriteFocus(expectId, isAuto = true, focusValue = 0.0f, isLocked = false))
+        check(ProtobufCodec.encodeWriteFocus(expectId, isAuto = true, focusValue = 0.0f, isLocked = false), PropId.CAM_FOCUS)
         assertFalse(h.engine.cameraState.aeAfLocked)
 
         // 快门显示模式仅本地切换并通知
@@ -1034,45 +1371,53 @@ class RemoteControllerEngineTest {
         assertEquals(updateCountBefore + 1, h.listener.cameraUpdates.size)
         assertEquals(PropId.CAM_SHUTTER, h.listener.cameraUpdates.last().second)
 
-        // 角度 → 等效快门分母（使用实际拍摄 FPS 30）
+        // P1-7：角度模式优先写 field3 shutter_angle；Auto 只写 metering=AUTO；速度模式写 field2
         h.engine.setShutterAngle(180f, false)
-        check(ProtobufCodec.encodeWriteShutterSpeed(expectId, isAuto = false, den = 60))
+        check(ProtobufCodec.encodeWriteShutterAngle(expectId, isAuto = false, angleDeg = 180f), PropId.CAM_SHUTTER)
         h.engine.setShutterAngle(180f, true)
-        check(ProtobufCodec.encodeWriteShutterSpeed(expectId, isAuto = true, den = 0))
+        check(ProtobufCodec.encodeWriteShutterSpeed(expectId, isAuto = true, den = 0), PropId.CAM_SHUTTER)
         h.engine.setShutterSpeedDenominator(48, false)
-        check(ProtobufCodec.encodeWriteShutterSpeed(expectId, isAuto = false, den = 48))
+        check(ProtobufCodec.encodeWriteShutterSpeed(expectId, isAuto = false, den = 48), PropId.CAM_SHUTTER)
         h.engine.setIso(800, false)
-        check(ProtobufCodec.encodeWriteIso(expectId, false, 800))
+        check(ProtobufCodec.encodeWriteIso(expectId, false, 800), PropId.CAM_SENSIBILITY)
         h.engine.setIso(0, true)
-        check(ProtobufCodec.encodeWriteIso(expectId, true, 0))
+        check(ProtobufCodec.encodeWriteIso(expectId, true, 0), PropId.CAM_SENSIBILITY)
         h.engine.setExposureCompensation(1.5f)
-        check(ProtobufCodec.encodeWriteExposureComp(expectId, 1.5f))
+        check(ProtobufCodec.encodeWriteExposureComp(expectId, 1.5f), PropId.CAM_EXPOSURE_COMP)
         h.engine.setWhiteBalanceKelvin(5600, false)
-        check(ProtobufCodec.encodeWriteWhiteBalance(expectId, false, 5600))
+        check(ProtobufCodec.encodeWriteWhiteBalance(expectId, false, 5600), PropId.CAM_WHITE_BALANCE)
         h.engine.setTint(-12, false)
-        check(ProtobufCodec.encodeWriteTint(expectId, false, -12))
+        check(ProtobufCodec.encodeWriteTint(expectId, false, -12), PropId.CAM_TINT)
 
         // Focus：写值保留当前锁状态；写锁保留当前 auto/value
         h.engine.setFocusValue(0.5f, false)
-        check(ProtobufCodec.encodeWriteFocus(expectId, false, 0.5f, false))
+        check(ProtobufCodec.encodeWriteFocus(expectId, false, 0.5f, false), PropId.CAM_FOCUS)
+        // 等 CAM_FOCUS 300ms 结算窗口结束，再注入相机回读（旧值 0.4 不被忽略）
+        h.scheduler.advance(300)
         tl.onDataChannelData(ServerPb.propChanged(610, PropId.CAM_FOCUS, ServerPb.focus(auto = false, value = 0.4f, locked = true)))
         h.engine.setFocusLocked(false)
-        check(ProtobufCodec.encodeWriteFocus(expectId, false, 0.4f, false))
+        check(ProtobufCodec.encodeWriteFocus(expectId, false, 0.4f, false), PropId.CAM_FOCUS)
 
         h.engine.setStabilizationLevel(2)
-        check(ProtobufCodec.encodeWriteStabilization(expectId, 2))
+        check(ProtobufCodec.encodeWriteStabilization(expectId, 2), PropId.CAM_STABILIZATION)
         h.engine.setTorchEnabled(true, 75)
-        check(ProtobufCodec.encodeWriteLight(expectId, true, 75))
+        check(ProtobufCodec.encodeWriteLight(expectId, true, 75), PropId.CAM_LIGHT)
+        h.engine.setAperture(1.79f)
+        check(ProtobufCodec.encodeWriteAperture(expectId, 1.79f), PropId.CAM_APERTURE)
+        h.engine.setAutoExposurePreference(3)
+        check(ProtobufCodec.encodeWriteAutoExposurePreference(expectId, 3), PropId.CAM_AUTO_EXPOSURE_PREFERENCE)
         h.engine.setLutName("Film.cube", true, false)
-        check(ProtobufCodec.encodeWriteLut(expectId, "Film.cube", true, false))
+        check(ProtobufCodec.encodeWriteLut(expectId, "Film.cube", true, false), PropId.LUT)
         h.engine.setLutName(null, false, false)
-        check(ProtobufCodec.encodeWriteLut(expectId, "", false, false))
+        check(ProtobufCodec.encodeWriteLut(expectId, "", false, false), PropId.LUT)
         h.engine.setFrameRate(30000, 1001)
-        check(ProtobufCodec.encodeWriteFramerate(expectId, 30000, 1001))
+        check(ProtobufCodec.encodeWriteFramerate(expectId, 30000, 1001), PropId.CAM_FRAMERATE)
         h.engine.identifyCamera()
-        check(ProtobufCodec.encodeIdentify(expectId))
+        assertArrayEquals(ProtobufCodec.encodeIdentify(expectId), h.transport.dcSent.last())
+        expectId++
 
-        assertEquals(expectId - 30, h.transport.dcSent.size - 29L)
+        assertEquals(expectId - 41, h.transport.dcSent.size - 40L)
+        assertTrue(h.listener.parameterWriteFailures.isEmpty())
     }
 
     @Test
@@ -1097,49 +1442,67 @@ class RemoteControllerEngineTest {
 
         // 1.0x 跨镜头：只发 ACTIVE_CAM（不夹带 CAM_ZOOM）
         h.engine.jumpToGlobalZoom(1.0f)
-        assertArrayEquals(ProtobufCodec.encodeWriteActiveCam(30, "Lens24mm", false), h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteActiveCam(41, "Lens24mm", false), h.transport.dcSent.last())
         assertFalse(h.engine.zoomState.isLensLocked)
         assertTrue(h.listener.zoomStates.size > zoomBefore)
 
-        // 写成功且响应不带属性 → 回读 ACTIVE_CAM；等 160ms settle 后目标=光变基点 → 跳过 CAM_ZOOM
-        tl.onDataChannelData(ServerPb.writeResp(710, 30, 0, null))
+        // 写成功且响应不带属性 → 回读 ACTIVE_CAM（msgId 44）；等 160ms settle 后目标=光变基点 → 跳过 CAM_ZOOM
+        tl.onDataChannelData(ServerPb.writeResp(710, 41, 0, null))
         assertLastReadProperty(h, PropId.ACTIVE_CAM)
         val afterAck = h.transport.dcSent.size
         h.scheduler.advance(160)
         assertEquals("目标等于 24mm 光变基点，不应发 CAM_ZOOM", afterAck, h.transport.dcSent.size)
         assertEquals("Lens24mm", h.engine.cameraState.activeCameraId)
+        assertTrue("切镜完成后进入 settle 等相机回读确认", h.engine.zoomState.isSettling)
+        assertTrue(h.engine.zoomState.isTargetAuthoritative)
 
-        // 交互拖到 1.25x（同镜头）→ CAM_ZOOM ×1；写失败在切镜 0.65s 窗口内 → 静默重试且不报错
+        // 交互拖到 1.25x（同镜头）→ CAM_ZOOM ×1（控制器高位 msgId）；写失败在切镜 0.65s 窗口内 → 静默重试且不报错
         h.engine.beginZoomInteraction()
         h.engine.updateTargetGlobalZoom(1.25f)
-        assertArrayEquals(ProtobufCodec.encodeWriteZoom(32, 1.25f), h.transport.dcSent.last())
-        tl.onDataChannelData(ServerPb.writeResp(711, 32, 2, null))
+        val z1 = parseOutbound(h.transport.dcSent.last())
+        assertEquals(6, z1.field)
+        assertArrayEquals(ProtobufCodec.encodeWriteZoom(z1.msgId, 1.25f), h.transport.dcSent.last())
+        assertTrue("zoom 写使用控制器 msgId 段（>= 2^32）", z1.msgId >= ZoomController.ZOOM_MSG_ID_BASE)
+        tl.onDataChannelData(ServerPb.writeResp(711, z1.msgId, 2, null))
         assertTrue("首次瞬态失败应静默重试", h.listener.writeFailures.isEmpty())
         val countAfterSilentFail = h.transport.dcSent.size
         h.scheduler.advance(119)
         assertEquals(countAfterSilentFail, h.transport.dcSent.size)
         h.scheduler.advance(1)
-        assertArrayEquals(ProtobufCodec.encodeWriteZoom(33, 1.25f), h.transport.dcSent.last())
+        val z2 = parseOutbound(h.transport.dcSent.last())
+        assertTrue(z2.msgId > z1.msgId)
+        assertArrayEquals(ProtobufCodec.encodeWriteZoom(z2.msgId, 1.25f), h.transport.dcSent.last())
 
-        // 第二次失败不再静默：回读 CAM_ZOOM 并报错
-        tl.onDataChannelData(ServerPb.writeResp(712, 33, 2, null))
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(34, PropId.CAM_ZOOM), h.transport.dcSent.last())
+        // 第二次失败不再静默：控制器回滚触发 3 项轻量回读（45/46/47），引擎失败回读 CAM_ZOOM（48）并报错
+        tl.onDataChannelData(ServerPb.writeResp(712, z2.msgId, 2, null))
+        assertEquals(48, h.transport.dcSent.size)
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(43, PropId.ACTIVE_CAM), h.transport.dcSent[44])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(44, PropId.CAM_ZOOM), h.transport.dcSent[45])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(45, PropId.CAM_APERTURE), h.transport.dcSent[46])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(46, PropId.CAM_ZOOM), h.transport.dcSent[47])
         assertEquals(
             Triple(PropId.CAM_ZOOM, 2, "参数值超出范围或当前镜头不支持，已恢复真实值"),
             h.listener.writeFailures.last(),
         )
 
-        // 松手：立即提交最终目标 + 280ms 后轻量回读（ACTIVE_CAM / CAM_ZOOM / CAM_APERTURE）
+        // 松手：立即提交最终目标（zoom 写）+ 280ms 后轻量回读（ACTIVE_CAM / CAM_ZOOM / CAM_APERTURE）
         h.engine.endZoomInteraction(1.5f)
-        assertArrayEquals(ProtobufCodec.encodeWriteZoom(35, 1.5f), h.transport.dcSent.last())
+        val z3 = parseOutbound(h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteZoom(z3.msgId, 1.5f), h.transport.dcSent.last())
         val beforeCalibrate = h.transport.dcSent.size
+        assertEquals(49, beforeCalibrate)
         h.scheduler.advance(279)
         assertEquals(beforeCalibrate, h.transport.dcSent.size)
         h.scheduler.advance(1)
         assertEquals(beforeCalibrate + 3, h.transport.dcSent.size)
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(36, PropId.ACTIVE_CAM), h.transport.dcSent[beforeCalibrate])
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(37, PropId.CAM_ZOOM), h.transport.dcSent[beforeCalibrate + 1])
-        assertArrayEquals(ProtobufCodec.encodeReadProperty(38, PropId.CAM_APERTURE), h.transport.dcSent[beforeCalibrate + 2])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(47, PropId.ACTIVE_CAM), h.transport.dcSent[beforeCalibrate])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(48, PropId.CAM_ZOOM), h.transport.dcSent[beforeCalibrate + 1])
+        assertArrayEquals(ProtobufCodec.encodeReadProperty(49, PropId.CAM_APERTURE), h.transport.dcSent[beforeCalibrate + 2])
+
+        // 让松手写 ACK 成功并回读相机 1.0x（进入 settle 后回读旧值不影响 cameraState）
+        tl.onDataChannelData(ServerPb.writeResp(713, z3.msgId, 0, null))
+        tl.onDataChannelData(ServerPb.readPropResp(714, PropId.CAM_ZOOM, ServerPb.zoom(1.0f)))
+        assertEquals(1.0f, h.engine.cameraState.zoomFactor)
 
         // 锁镜后连续变焦钳制到当前镜头范围（24mm 的 1.0x..15x）
         val countBeforeLock = h.transport.dcSent.size
@@ -1149,7 +1512,8 @@ class RemoteControllerEngineTest {
         h.engine.beginZoomInteraction()
         h.engine.updateTargetGlobalZoom(0.5f)
         assertEquals(1.0f, h.engine.zoomState.userTargetGlobalZoom)
-        assertArrayEquals(ProtobufCodec.encodeWriteZoom(39, 1.0f), h.transport.dcSent.last())
+        val z4 = parseOutbound(h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteZoom(z4.msgId, 1.0f), h.transport.dcSent.last())
         assertEquals(countBeforeLock + 1, h.transport.dcSent.size)
         assertEquals("锁镜期间不得发出 ACTIVE_CAM 切镜", "Lens24mm", h.engine.cameraState.activeCameraId)
     }
@@ -1244,5 +1608,263 @@ class RemoteControllerEngineTest {
         h.ws.serverSendText(jsonMsg("unknown_type", linkedMapOf("x" to 1)))
         assertEquals(sentBefore, h.ws.sentTexts.size)
         assertEquals(SessionState.AUTHENTICATING, h.engine.sessionState)
+    }
+
+    // =========================================================================
+    // 真机修复回归：Xiaomi 写响应 cmid=0 / 防抖成功不超时 / 变焦全局↔镜头本地换算
+    // =========================================================================
+
+    private fun camIdValue(id: String): ByteArray {
+        val w = ServerPb.Writer(); w.str(1, id); return w.bytes()
+    }
+
+    private fun zoomValue(z: Float): ByteArray {
+        val w = ServerPb.Writer(); w.f32(1, z); return w.bytes()
+    }
+
+    private fun stabValue(level: Int): ByteArray {
+        val w = ServerPb.Writer(); w.u(1, level.toLong()); return w.bytes()
+    }
+
+    private fun stabValuesValue(levels: IntArray): ByteArray {
+        val w = ServerPb.Writer()
+        w.str(1, "Lens25mm")
+        w.len(2, levels.map { it.toByte() }.toByteArray())
+        return w.bytes()
+    }
+
+    @Test
+    fun stabilizationWriteWithCameraCmidZeroAcksWithoutTimeout() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val tl = h.transport.transportListener!!
+        tl.onDataChannelData(
+            ServerPb.propChanged(400, PropId.CAM_STABILIZATION_VALUES, stabValuesValue(intArrayOf(1, 2))),
+        )
+        tl.onDataChannelData(ServerPb.propChanged(401, PropId.CAM_STABILIZATION, stabValue(1)))
+        assertEquals(listOf(1, 2), h.engine.cameraState.availableStabilizationLevels)
+        assertEquals(1, h.engine.cameraState.stabilizationLevel)
+
+        val sentBefore = h.transport.dcSent.size
+        h.engine.setStabilizationLevel(2)
+        assertEquals(sentBefore + 1, h.transport.dcSent.size)
+        val writeMsg = dcMsg(h.transport.dcSent.last())
+        assertArrayEquals(ProtobufCodec.encodeWriteStabilization(writeMsg.messageId, 2), h.transport.dcSent.last())
+
+        // 真实相机（3.3.2）写响应 controller_message_id=0 且无 property 回显：必须归属在途写（不能当 unmatched 超时）
+        val dcBeforeAck = h.transport.dcSent.size
+        tl.onDataChannelData(ServerPb.writeResp(700, 0, 1, null))
+        assertTrue("成功无属性回显 → 回读确认", h.transport.dcSent.size > dcBeforeAck)
+        val readMsg = dcMsg(h.transport.dcSent.last())
+        assertArrayEquals(
+            ProtobufCodec.encodeReadProperty(readMsg.messageId, PropId.CAM_STABILIZATION),
+            h.transport.dcSent.last(),
+        )
+        // 回读 2 与相机主动推送 2 均可确认
+        tl.onDataChannelData(ServerPb.propChanged(701, PropId.CAM_STABILIZATION, stabValue(2)))
+        tl.onDataChannelData(ServerPb.readPropResp(702, PropId.CAM_STABILIZATION, stabValue(2)))
+        assertEquals(2, h.engine.cameraState.stabilizationLevel)
+
+        // 远超 2s TTL 后仍不得出现超时回滚
+        h.scheduler.advance(2_500)
+        assertTrue("防抖写成功不得超时/失败", h.listener.parameterWriteFailures.isEmpty())
+        assertTrue(h.listener.writeFailures.isEmpty())
+        val diag = h.engine.consumeDiagSnapshot()
+        assertEquals(0L, diag.unmatchedWriteResponses)
+    }
+
+    @Test
+    fun xiaomiZoomGlobalToCameraScaleAndCmidZeroWriteMatch() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        val tl = h.transport.transportListener!!
+        val cams = ServerPb.availableCams(
+            listOf(
+                ServerPb.CamSpec("LensFront26mm", 4, 26, 1.0f, 1.0f, 10.0f),
+                ServerPb.CamSpec("LensAuto", 2, 25, 1.0f, 0.6f, 10.0f),
+                ServerPb.CamSpec("Lens25mm", 5, 25, 1.0f, 1.0f, 10.0f),
+                ServerPb.CamSpec("Lens49mm", 3, 49, 2.0f, 1.0f, 10.0f),
+                ServerPb.CamSpec("Lens15mm", 1, 15, 0.6f, 1.0f, 10.0f),
+            ),
+        )
+        tl.onDataChannelData(ServerPb.propChanged(400, PropId.AVAILABLE_CAMS, cams))
+        tl.onDataChannelData(ServerPb.propChanged(401, PropId.ACTIVE_CAM, camIdValue("Lens25mm")))
+        tl.onDataChannelData(ServerPb.propChanged(402, PropId.CAM_ZOOM, zoomValue(1.0f)))
+        assertEquals(1.0f, h.engine.cameraState.zoomFactor, 1e-4f)
+        assertEquals(CameraLensKind.WIDE_MAIN, h.engine.cameraState.activeLens?.lensKind)
+
+        // 0.6x：切到 Lens15mm（ACTIVE_CAM），基点跳过 CAM_ZOOM 写
+        h.engine.jumpToGlobalZoom(0.6f)
+        val activeWrite = dcMsg(h.transport.dcSent.last())
+        assertArrayEquals(
+            ProtobufCodec.encodeWriteActiveCam(activeWrite.messageId, "Lens15mm", false),
+            h.transport.dcSent.last(),
+        )
+        tl.onDataChannelData(ServerPb.writeResp(700, 0, 1, null))
+        tl.onDataChannelData(ServerPb.propChanged(701, PropId.ACTIVE_CAM, camIdValue("Lens15mm")))
+        tl.onDataChannelData(ServerPb.propChanged(702, PropId.CAM_ZOOM, zoomValue(1.0f)))
+        h.scheduler.advance(200)
+        // 相机本地 1.0 × optical 0.6 → 全局 0.6（不再停留在 1.00x）
+        assertEquals("Lens15mm", h.engine.cameraState.activeCameraId)
+        assertEquals(0.6f, h.engine.cameraState.zoomFactor, 1e-4f)
+        assertTrue("基点切镜跳过 CAM_ZOOM 写", h.engine.cameraState.zoomFactorRaw == 1.0f)
+
+        // 拖到 0.9x：同一 Lens15mm，发送 CAM_ZOOM 换算为相机本地 0.9 / 0.6 = 1.5
+        h.engine.beginZoomInteraction()
+        h.engine.updateTargetGlobalZoom(0.9f)
+        val firstZoom = dcMsg(h.transport.dcSent.last())
+        assertArrayEquals(
+            "全局 0.9x → Lens15mm 本地 1.5",
+            ProtobufCodec.encodeWriteZoom(firstZoom.messageId, 0.9f / 0.6f),
+            h.transport.dcSent.last(),
+        )
+        h.engine.endZoomInteraction(0.9f) // 在途写完成前松手：最终目标待 ACK 后补发
+        tl.onDataChannelData(ServerPb.writeResp(703, 0, 1, null))
+        val finalZoom = dcMsg(h.transport.dcSent.last())
+        assertArrayEquals(
+            "松手补发最终值仍换算为本地 1.5",
+            ProtobufCodec.encodeWriteZoom(finalZoom.messageId, 0.9f / 0.6f),
+            h.transport.dcSent.last(),
+        )
+        tl.onDataChannelData(ServerPb.writeResp(704, 0, 1, null))
+        tl.onDataChannelData(ServerPb.propChanged(705, PropId.CAM_ZOOM, zoomValue(1.5f)))
+        h.scheduler.advance(1_500)
+        assertEquals(0.9f, h.engine.cameraState.zoomFactor, 1e-4f)
+        assertTrue(h.listener.parameterWriteFailures.isEmpty())
+    }
+
+    // =========================================================================
+    // 重连端点 / 旧对象与旧回调隔离
+    // =========================================================================
+
+    @Test
+    fun newConnectCancelsOldReconnectTimerAndIgnoresStaleCallbacks() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        h.transport.transportListener!!.onDataChannelClosed()
+        assertEquals(SessionState.RECONNECTING, h.engine.sessionState)
+        val staleSocket = h.ws
+
+        // 退避计时尚未触发时用户改连新目标：旧定时器必须失效，不能稍后再连回旧对象。
+        h.engine.connect(ConnectionRequest(host = "10.0.0.9", port = 43000, pin = h.pin))
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.9", h.ws.connectHost)
+        assertEquals(43000, h.ws.connectPort)
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+
+        val statesBeforeStale = h.listener.states.size
+        val tl = h.transport.transportListener!!
+        tl.onSdpAnswer("stale-answer", 0L)
+        tl.onLocalIceCandidate("candidate:stale 1 udp 1 10.0.0.9 5000 typ host", null, 0)
+        tl.onDataChannelOpen()
+        tl.onDataChannelData(ServerPb.helloResponse(900))
+        tl.onDataChannelClosed()
+        tl.onTransportStateChanged("FAILED")
+        staleSocket.serverClose(-1, "closed old session")
+        staleSocket.serverError(-1, "old session error")
+
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+        assertEquals(statesBeforeStale, h.listener.states.size)
+
+        h.scheduler.advance(10_000)
+        assertEquals("旧会话退避不得重连覆盖新目标", 2, h.sockets.size)
+        assertEquals("10.0.0.9", h.ws.connectHost)
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+    }
+
+    @Test
+    fun lateSrvWakesOnlyTheMatchingReconnectAndInvalidatesOldTimer() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        h.engine.reconnectEndpointResolver = { host, _ -> host to 45120 }
+        h.transport.transportListener!!.onDataChannelClosed()
+        h.engine.onDiscoveredPortChanged("192.168.1.99", 45120)
+        h.scheduler.advance(400)
+        assertEquals(1, h.sockets.size)
+        h.engine.onDiscoveredPortChanged("192.168.1.50", 45120)
+        h.scheduler.advance(350)
+        assertEquals(45120, h.ws.connectPort)
+        h.scheduler.advance(2000)
+        assertEquals(2, h.sockets.size)
+    }
+
+    @Test
+    fun reconnectResolvesLatestDiscoveredEndpointAndConnectsNewPort() {
+        val h = EngineHarness()
+        var resolverCalls = 0
+        h.engine.reconnectEndpointResolver = { host, currentPort ->
+            resolverCalls++
+            if (host == "192.168.1.50" && currentPort == 2222) {
+                "192.168.1.60" to 46821
+            } else {
+                null
+            }
+        }
+
+        h.connectAndHello()
+        assertEquals("首次连接不得调用重连解析器", 0, resolverCalls)
+
+        h.transport.transportListener!!.onDataChannelClosed()
+        assertEquals(SessionState.RECONNECTING, h.engine.sessionState)
+        h.scheduler.advance(1_999)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertEquals(1, resolverCalls)
+        assertEquals(2, h.sockets.size)
+        assertEquals("192.168.1.60", h.ws.connectHost)
+        assertEquals(46821, h.ws.connectPort)
+        assertEquals("192.168.1.60:46821", h.listener.states.last().second)
+
+        h.authenticate()
+        h.dcHello()
+        assertEquals(SessionState.CONNECTED, h.engine.sessionState)
+    }
+
+    @Test
+    fun newConnectDuringGracefulTeardownWaitsForOldCleanupThenConnectsNewSession() {
+        val h = EngineHarness()
+        h.connectAndHello()
+        h.engine.disconnect(clean = true)
+        assertEquals(SessionState.DISCONNECTED, h.engine.sessionState)
+        assertEquals(0, h.transport.closedPcCount)
+
+        // 优雅退场的 400ms/800ms 延迟清理尚未完成时，用户立刻重连新相机：必须排队等待旧清理完成。
+        h.engine.connect(ConnectionRequest(host = "10.0.0.8", port = 44000, pin = h.pin))
+        assertEquals(SessionState.CONNECTING, h.engine.sessionState)
+        assertEquals("旧清理完成前不得创建新 socket", 1, h.sockets.size)
+        assertFalse(h.ws.closed)
+        assertEquals(0, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+
+        h.scheduler.advance(399)
+        assertEquals(1, h.sockets.size)
+        assertFalse(h.ws.closed)
+        h.scheduler.advance(1)
+        assertTrue(h.ws.closed)
+        assertEquals(1, h.transport.closedDcCount)
+        assertEquals(0, h.transport.closedPcCount)
+        assertEquals(1, h.sockets.size)
+
+        h.scheduler.advance(799)
+        assertEquals(0, h.transport.closedPcCount)
+        assertEquals(1, h.sockets.size)
+        h.scheduler.advance(1)
+        assertEquals(1, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
+        assertEquals("10.0.0.8", h.ws.connectHost)
+        assertEquals(44000, h.ws.connectPort)
+        assertEquals("旧清理完成后应只启动一次新连接", "10.0.0.8:44000", h.listener.states.last().second)
+
+        h.authenticate()
+        h.dcHello()
+        assertEquals(SessionState.CONNECTED, h.engine.sessionState)
+
+        val dcClosed = h.transport.closedDcCount
+        val pcClosed = h.transport.closedPcCount
+        h.scheduler.advance(1_000)
+        assertEquals("旧拆除定时器不得关闭新会话", SessionState.CONNECTED, h.engine.sessionState)
+        assertEquals(dcClosed, h.transport.closedDcCount)
+        assertEquals(pcClosed, h.transport.closedPcCount)
+        assertEquals(2, h.sockets.size)
     }
 }

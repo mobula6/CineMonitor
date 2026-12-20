@@ -11,6 +11,21 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <simd/simd.h>
+#include <stdint.h>
+#include <string.h>
+
+// Shared guide / safe-area constants (frozen in dual-platform contract §2.1)
+static const float kCMGuideDefaultMatteOpacity = 0.5f;
+static const float kCMGuideMatteLight           = 0.50f;
+static const float kCMGuideMatteMedium          = 0.75f;
+static const float kCMGuideMatteDeep            = 1.00f;
+static const int32_t kCMSafeAreaDefaultAspectNum = 16;
+static const int32_t kCMSafeAreaDefaultAspectDen = 9;
+static const float kCMSafeAreaDefaultWidthPct   = 90.0f;
+static const float kCMSafeAreaMinWidthPct       = 50.0f;
+static const float kCMSafeAreaMaxWidthPct       = 100.0f;
+static const CGFloat kCMGuideCenterCrossArm     = 14.0;
+static const float kCMDefaultPeakingMix         = 1.0f;
 
 typedef NS_ENUM(NSInteger, CMPeakingColor) {
     CMPeakingColorRed   = 0,
@@ -68,10 +83,16 @@ typedef struct {
 
     // Frame Guides & Aspect Matte
     CMFrameGuideAspect frameGuideAspect;
-    float frameMatteOpacity;  // 0.0, 0.5, 0.75, 1.0
+    float frameMatteOpacity;  // 0.5f (light), 0.75f (medium), 1.0f (deep)
     BOOL ruleOfThirdsEnabled;
     BOOL centerCrossEnabled;
     BOOL safeAreaEnabled;
+
+    // P2-2 / P1-11 (v0.4.5 contract additions)
+    float peakingMix;              // default 1.0f (0..1)
+    int32_t safeAreaAspectNum;     // default 16; 0 = follow picture
+    int32_t safeAreaAspectDen;     // default 9 (>= 1)
+    float safeAreaWidthPercent;    // default 90.0f (50..100)
 
     // Geometry Transform & Focus Zoom
     CMVideoRotation rotation;
@@ -106,10 +127,15 @@ static inline CMRenderConfig CMRenderConfigDefault(void) {
     cfg.lutEnabled = NO;
 
     cfg.frameGuideAspect = CMFrameGuideAspectNone;
-    cfg.frameMatteOpacity = 0.5f;
+    cfg.frameMatteOpacity = kCMGuideDefaultMatteOpacity;
     cfg.ruleOfThirdsEnabled = NO;
     cfg.centerCrossEnabled = NO;
     cfg.safeAreaEnabled = NO;
+
+    cfg.peakingMix = kCMDefaultPeakingMix;
+    cfg.safeAreaAspectNum = kCMSafeAreaDefaultAspectNum;
+    cfg.safeAreaAspectDen = kCMSafeAreaDefaultAspectDen;
+    cfg.safeAreaWidthPercent = kCMSafeAreaDefaultWidthPct;
 
     cfg.rotation = CMVideoRotation0;
     cfg.mirrorHorizontal = NO;
@@ -121,6 +147,38 @@ static inline CMRenderConfig CMRenderConfigDefault(void) {
     cfg.isRecording = NO;
     cfg.isSignalLost = NO;
     cfg.isFullRangeYUV = NO;
+    return cfg;
+}
+
+
+// Clamp a frame-matte opacity to the frozen legal set {0.5, 0.75, 1.0} (nearest).
+static inline float CMGuideNormalizeMatteOpacity(float opacity) {
+    if (!(opacity == opacity)) return kCMGuideDefaultMatteOpacity; // NaN
+    if (opacity <= (kCMGuideMatteLight + kCMGuideMatteMedium) * 0.5f) return kCMGuideMatteLight;
+    if (opacity <= (kCMGuideMatteMedium + kCMGuideMatteDeep) * 0.5f) return kCMGuideMatteMedium;
+    return kCMGuideMatteDeep;
+}
+
+static inline float CMClampFloat(float v, float lo, float hi) {
+    if (!(v == v)) return lo; // NaN -> lo
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+// Normalize/validate every persisted render-config field (contract §1.4 / §2.1):
+//   peakingMix 0..1; frameMatteOpacity in {0.5, 0.75, 1.0};
+//   safeAreaAspectNum < 0 -> 0; safeAreaAspectDen <= 0 -> 1 (when num > 0 den forced >= 1);
+//   safeAreaWidthPercent clamped to 50..100.
+static inline CMRenderConfig CMRenderConfigNormalize(CMRenderConfig cfg) {
+    cfg.peakingMix = CMClampFloat(cfg.peakingMix, 0.0f, 1.0f);
+    cfg.frameMatteOpacity = CMGuideNormalizeMatteOpacity(cfg.frameMatteOpacity);
+    cfg.zebraHighThreshold = CMClampFloat(cfg.zebraHighThreshold, 0.0f, 1.0f);
+    cfg.zebraMidThreshold = CMClampFloat(cfg.zebraMidThreshold, 0.0f, 1.0f);
+    if (cfg.safeAreaAspectNum < 0) cfg.safeAreaAspectNum = 0;
+    if (cfg.safeAreaAspectDen <= 0) cfg.safeAreaAspectDen = 1;
+    if (cfg.safeAreaAspectNum > 0 && cfg.safeAreaAspectDen <= 0) cfg.safeAreaAspectDen = 1;
+    cfg.safeAreaWidthPercent = CMClampFloat(cfg.safeAreaWidthPercent, kCMSafeAreaMinWidthPct, kCMSafeAreaMaxWidthPct);
     return cfg;
 }
 

@@ -1417,7 +1417,10 @@ static void process_command(CMWebRtcEngine *e, CMCommand *cmd) {
             cm_h265_depack_force_wait_irap(e->h265, cm_now_ms());
             break;
         case CMD_SET_DEBUG:
-            if (e->h265) cm_h265_depack_configure(e->h265, (uint32_t)cmd->i0, (uint32_t)cmd->i1);
+            if (e->h265) {
+                cm_h265_depack_enable_repair(e->h265, false);
+                cm_h265_depack_configure(e->h265, (uint32_t)cmd->i0, (uint32_t)cmd->i1);
+            }
             break;
         case CMD_GET_STATS:
             if (cmd->stats_out) build_stats(e, cmd->stats_out);
@@ -1586,7 +1589,8 @@ CMWebRtcEngine *cm_engine_create(const CMWebRtcCallbacks *cbs) {
     e->h264 = cm_h264_depack_create(e, cm_on_h264_frame, cm_on_h264_param_sets, cm_on_request_pli);
     e->h265 = cm_h265_depack_create(e, cm_on_h265_frame, cm_on_request_pli);
     e->opus = cm_opus_depack_create(e, cm_on_opus_packet);
-    cm_h265_depack_configure(e->h265, 64, 40);
+    cm_h265_depack_configure(e->h265, 128, 40);
+    cm_h265_depack_enable_repair(e->h265, true);
     e->audio = cm_audio_create(engine_audio_levels_cb, e);
 
     if (!e->h264 || !e->h265 || !e->opus || !e->audio) {

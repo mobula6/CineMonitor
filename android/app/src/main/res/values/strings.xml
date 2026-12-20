@@ -15,7 +15,7 @@
     <string name="hud_status_stby">待机</string>
     <string name="hud_status_rec">录制中</string>
     <string name="hud_status_waiting_camera">等待连接相机</string>
-    <string name="hud_status_waiting_hint">点击右上角「连接」或在 iPhone 开启远程摄影机</string>
+    <string name="hud_status_waiting_hint">点右上角「连接」选择相机</string>
     <string name="hud_status_reconnecting_banner">画面已冻结 · 正在重新连接 (%1$d)</string>
     <string name="hud_status_connecting">正在连接相机...</string>
     <!-- 底部监看辅助工具 -->
@@ -26,7 +26,7 @@
     <string name="tool_waveform">波形</string>
     <string name="tool_frame">辅助线</string>
     <string name="tool_lut">LUT</string>
-    <string name="tool_transform">变换</string>
+    <string name="tool_transform">镜像</string>
     <string name="tool_clean">纯净</string>
     <string name="tool_rail">控制轨</string>
     <!-- 底部工具长按配置 -->
@@ -42,7 +42,7 @@
     <string name="tool_cfg_hist_rgb">RGB</string>
     <string name="tool_cfg_frame_title">画幅辅助线</string>
     <string name="tool_cfg_off">关闭</string>
-    <string name="tool_cfg_transform_title">画面变换</string>
+    <string name="tool_cfg_transform_title">画面镜像</string>
     <string name="tool_cfg_mirror">水平镜像</string>
     <string name="tool_cfg_flip">垂直翻转</string>
     <string name="tool_cfg_rot180">旋转 180°</string>
@@ -69,13 +69,13 @@
     <string name="viewport_monitor_zoom_badge">监看放大 %1$.1fx</string>
     <string name="viewport_frozen_banner">画面已冻结 · 正在重新连接</string>
     <string name="viewport_waiting_title">等待相机信号</string>
-    <string name="viewport_waiting_subtitle">请确认 iPhone Blackmagic Camera 已开启「远程摄影机」并处于同一局域网</string>
+    <string name="viewport_waiting_subtitle">请在同一局域网内打开 Blackmagic Camera，开启「远程摄影机」</string>
     <!-- 连接与设备发现页 -->
     <string name="conn_title">相机连接 · BLACKMAGIC 远程摄影机</string>
     <string name="conn_scan">扫描局域网</string>
     <string name="conn_close">关闭</string>
     <string name="conn_discovered_header">已发现的局域网相机 (_bmd-cam-control._tcp)</string>
-    <string name="conn_scanning_empty">正在扫描局域网...\n请确保 iPhone 已打开 Blackmagic Camera 并开启「远程摄影机」。</string>
+    <string name="conn_scanning_empty">正在搜索局域网内的相机…\n请在拍摄设备上打开 Blackmagic Camera，\n开启「远程摄影机」并连接同一网络。</string>
     <string name="conn_manual_header">手动 IP 连接</string>
     <string name="conn_host_placeholder">相机 IP（例如 192.168.0.101）</string>
     <string name="conn_port_placeholder">端口（默认 2222）</string>
@@ -99,7 +99,6 @@
     <string name="settings_profile_30">标准 30P</string>
     <string name="settings_profile_60">流畅 60P</string>
     <string name="settings_monitor_volume">监听音量</string>
-    <string name="settings_screen_brightness">屏幕亮度</string>
     <string name="settings_mute">静音</string>
     <string name="settings_unmute">取消静音</string>
     <string name="settings_rec_safety_lock">录制防误触锁（长按 0.35 秒停录）</string>
@@ -156,7 +155,7 @@
     <string name="app_name">CineMonitor</string>
 
     <!-- ================= Android 侧补充 key（x_ 前缀，非 iPad 138 条 key 之内；界面工程师维护；勿删减以上 138 条） ================= -->
-    <!-- 峰值灵敏度 / 斑马 / 辅助线 / 变换 / LUT / 波形长按配置补充 -->
+    <!-- 峰值灵敏度 / 斑马 / 辅助线 / 镜像 / LUT / 波形长按配置补充 -->
     <string name="x_peaking_sensitivity">峰值灵敏度</string>
     <string name="x_sens_low">低</string>
     <string name="x_sens_medium">中</string>
@@ -201,4 +200,70 @@
     <string name="x_monitor_volume">监听音量 %1$d%%</string>
     <string name="x_audio_muted_toast">监听已静音</string>
     <string name="x_audio_unmuted_toast">监听已取消静音</string>
+
+    <!-- ================= 契约 v1 新增：顶栏解码/辅助线与安全框/相机扩展/连接步骤/快捷设置（A2 主 strings） ================= -->
+    <string name="hud_decode_hw">硬解</string>
+    <string name="hud_decode_sw">软解</string>
+    <string name="tool_guide_title">辅助线与安全框</string>
+    <string name="tool_guide_done">完成</string>
+    <string name="tool_guide_section_aspect">画幅参考</string>
+    <string name="tool_guide_section_overlay">叠加</string>
+    <string name="tool_guide_section_matte">遮罩浓度</string>
+    <string name="tool_guide_section_safe_area">安全框设置</string>
+    <string name="guide_thirds">三分线</string>
+    <string name="guide_center_cross">中心十字</string>
+    <string name="guide_safe_area">安全框</string>
+    <string name="guide_matte_light">浅</string>
+    <string name="guide_matte_medium">中</string>
+    <string name="guide_matte_deep">深</string>
+    <string name="guide_matte_hint">画幅外的压暗程度</string>
+    <string name="guide_safe_follow">跟随画面</string>
+    <string name="guide_safe_custom">自定义</string>
+    <string name="guide_safe_width">宽度</string>
+    <string name="guide_safe_ratio_wh">比例</string>
+    <string name="settings_camera_ext">相机扩展参数</string>
+    <string name="settings_camera_ops">相机操作</string>
+    <string name="cam_ext_readonly">相机端只读</string>
+    <string name="cam_ext_unsupported">相机未提供</string>
+    <string name="cam_ext_stabilization">防抖</string>
+    <string name="cam_ext_aperture">光圈</string>
+    <string name="cam_ext_light">补光灯</string>
+    <string name="cam_ext_light_level">亮度</string>
+    <string name="cam_ext_ae_pref">自动曝光偏好</string>
+    <string name="cam_ext_zoom_transition">变焦过渡</string>
+    <string name="cam_ext_presets">场景预设</string>
+    <string name="cam_ext_format">录制格式</string>
+    <string name="cam_ext_audio_source">音频源</string>
+    <string name="cam_stab_level1">标准</string>
+    <string name="cam_stab_level2">增强</string>
+    <string name="cam_stab_level_unknown">等级 %1$d</string>
+    <string name="cam_ae_speed">速度优先</string>
+    <string name="cam_ae_balanced">均衡</string>
+    <string name="cam_ae_quality">质量优先</string>
+    <string name="cam_ae_unknown">偏好 #%1$d</string>
+    <string name="conn_step_ws">建立连接</string>
+    <string name="conn_step_hello">设备鉴权</string>
+    <string name="conn_step_pin">等待配对码</string>
+    <string name="conn_step_sdp">媒体协商</string>
+    <string name="conn_step_ice">建立通路</string>
+    <string name="conn_step_dtls">安全握手</string>
+    <string name="conn_step_data_channel">控制通道</string>
+    <string name="conn_step_proto_hello">遥控握手</string>
+    <string name="conn_step_preview">等待首帧画面</string>
+    <string name="conn_slow_hint">连接较慢，请确认相机在线</string>
+    <string name="conn_cancel">取消</string>
+    <string name="x_conn_connecting">正在连接 %1$s</string>
+    <string name="x_conn_preparing">正在准备连接…</string>
+    <string name="x_wheel_wb_temp">色温</string>
+    <string name="x_wheel_wb_tint">色调</string>
+    <string name="x_cam_disconnected">相机未连接</string>
+    <string name="x_cam_open_gate_on">OpenGate 开</string>
+    <string name="x_cam_open_gate_off">OpenGate 关</string>
+    <string name="x_cam_flicker_free">防闪烁快门</string>
+    <string name="x_cam_continuous_recording">连续录制</string>
+    <string name="x_cam_readonly_section">只读信息（格式 / 音频 / 其他）</string>
+    <string name="conn_local_network_hint">请到 系统设置 &gt; 隐私与安全性 &gt; 本地网络 允许 CineMonitor</string>
+    <string name="tool_palette">工具</string>
+    <string name="settings_clean_info">纯净模式显示相机信息</string>
+    <string name="clean_record_hint">单击退出 · 单指长按对焦 · 三指长按开始或停止录制（0.35 秒）</string>
 </resources>

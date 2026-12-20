@@ -395,6 +395,45 @@ bool cm_pb_encode_write_lut(cm_pb_buf_t *out, uint64_t msg_id, const char *lut_n
     return ok;
 }
 
+bool cm_pb_encode_write_aperture(cm_pb_buf_t *out, uint64_t msg_id, float aperture) {
+    cm_pb_buf_t v;
+    cm_pb_buf_init(&v);
+    pb_write_float(&v, 1, aperture);
+    bool ok = !v.oom && wrap_write_property(out, msg_id, CM_PB_PROP_CAM_APERTURE, &v);
+    cm_pb_buf_free(&v);
+    return ok;
+}
+
+bool cm_pb_encode_write_auto_exposure_preference(cm_pb_buf_t *out, uint64_t msg_id, int32_t pref) {
+    cm_pb_buf_t v;
+    cm_pb_buf_init(&v);
+    pb_write_int32(&v, 1, pref);
+    bool ok = !v.oom && wrap_write_property(out, msg_id, CM_PB_PROP_CAM_AUTO_EXPOSURE_PREFERENCE, &v);
+    cm_pb_buf_free(&v);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+uint32_t CMClampIso(uint32_t iso, uint32_t min_iso, uint32_t max_iso) {
+    if (min_iso == 0 || max_iso < min_iso) return iso;
+    if (iso < min_iso) return min_iso;
+    if (iso > max_iso) return max_iso;
+    return iso;
+}
+
+const char *cm_pb_video_codec_display_name(cm_pb_video_codec_t codec) {
+    switch (codec) {
+        case CM_PB_CODEC_H264: return "H.264";
+        case CM_PB_CODEC_H265_MAIN: return "HEVC";
+        case CM_PB_CODEC_H265_MAIN_10: return "HEVC 10bit";
+        case CM_PB_CODEC_H265_MAIN_422_10: return "HEVC 422 10bit";
+        default: return "--";
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Decoder primitives
 // ---------------------------------------------------------------------------
@@ -463,6 +502,28 @@ static void copy_str_field(char *dst, size_t dst_cap, const uint8_t *src, size_t
     size_t n = (len < dst_cap - 1) ? len : (dst_cap - 1);
     memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+// Packed float32 (little-endian) decoder; ignores trailing partial bytes.
+static void decode_packed_f32(const uint8_t *data, size_t len, float *out, size_t cap, size_t *count) {
+    size_t n = len / 4;
+    for (size_t i = 0; i < n && *count < cap; i++) {
+        const uint8_t *p = data + i * 4;
+        uint32_t bits = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        float f = 0.0f;
+        memcpy(&f, &bits, sizeof(f));
+        out[(*count)++] = f;
+    }
+}
+
+// Packed varint int32 decoder; stops on malformed varint.
+static void decode_packed_i32(const uint8_t *data, size_t len, int32_t *out, size_t cap, size_t *count) {
+    pb_reader_t r = {data, data + len};
+    uint64_t v = 0;
+    while (r.p < r.end && *count < cap && rd_varint(&r, &v)) {
+        out[(*count)++] = (int32_t)v;
+    }
 }
 
 static void decode_rational(const uint8_t *data, size_t len, cm_pb_rational_t *out) {
@@ -621,6 +682,15 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                     else if (sf == 2 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->is_vertical_video = (sv != 0);
                     else handled = false;
                     break;
+                case CM_PB_PROP_CAM_FOCUS_MARKERS:
+                    if (sf == 1 && swt == WT_32BIT && rd_float(&sr, &sfv)) p->focus_marker_pos = sfv;
+                    else if (sf == 5 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->focus_marker_state = (int32_t)sv;
+                    else handled = false;
+                    break;
+                case CM_PB_PROP_STATE:
+                    if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->camera_state_code = (int32_t)sv;
+                    else handled = false;
+                    break;
                 case CM_PB_PROP_CAM_STABILIZATION:
                     if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->stabilization_level = (int32_t)sv;
                     else handled = false;
@@ -691,6 +761,54 @@ static void decode_property(const uint8_t *data, size_t len, cm_pb_property_t *p
                     break;
                 case CM_PB_PROP_CAM_APERTURE:
                     if (sf == 1 && swt == WT_32BIT && rd_float(&sr, &sfv)) p->aperture = sfv;
+                    else handled = false;
+                    break;
+                case CM_PB_PROP_CAM_APERTURE_VALUES:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        copy_str_field(p->aperture_lens_name, sizeof(p->aperture_lens_name), ssp, ssl);
+                    } else if (sf == 2 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        decode_packed_f32(ssp, ssl, p->aperture_values, 16, &p->aperture_value_count);
+                    } else if (sf == 2 && swt == WT_32BIT && rd_float(&sr, &sfv)) {
+                        if (p->aperture_value_count < 16) p->aperture_values[p->aperture_value_count++] = sfv;
+                    } else handled = false;
+                    break;
+                case CM_PB_PROP_CAM_STABILIZATION_VALUES:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        copy_str_field(p->stabilization_lens_name, sizeof(p->stabilization_lens_name), ssp, ssl);
+                    } else if (sf == 2 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        decode_packed_i32(ssp, ssl, p->stabilization_values, 16, &p->stabilization_value_count);
+                    } else if (sf == 2 && swt == WT_VARINT && rd_varint(&sr, &sv)) {
+                        if (p->stabilization_value_count < 16) p->stabilization_values[p->stabilization_value_count++] = (int32_t)sv;
+                    } else handled = false;
+                    break;
+                case CM_PB_PROP_AVAILABLE_SETTINGS_PRESETS:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        if (p->available_settings_preset_count < 16) {
+                            copy_str_field(p->available_settings_presets[p->available_settings_preset_count++], 64, ssp, ssl);
+                        }
+                    } else handled = false;
+                    break;
+                case CM_PB_PROP_SETTINGS_PRESET:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        copy_str_field(p->settings_preset, sizeof(p->settings_preset), ssp, ssl);
+                        p->has_settings_preset = (ssl > 0);
+                    } else handled = false;
+                    break;
+                case CM_PB_PROP_CAM_ZOOM_TRANSITION:
+                    if (sf == 1 && swt == WT_32BIT && rd_float(&sr, &sfv)) p->zoom_transition = sfv;
+                    else handled = false;
+                    break;
+                case CM_PB_PROP_AVAILABLE_AUTO_EXPOSURE_PREFERENCES:
+                    if (sf == 1 && swt == WT_LEN && rd_len(&sr, &ssp, &ssl)) {
+                        decode_packed_i32(ssp, ssl, p->auto_exposure_preferences, 16, &p->auto_exposure_preference_count);
+                    } else if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) {
+                        if (p->auto_exposure_preference_count < 16) {
+                            p->auto_exposure_preferences[p->auto_exposure_preference_count++] = (int32_t)sv;
+                        }
+                    } else handled = false;
+                    break;
+                case CM_PB_PROP_CAM_AUTO_EXPOSURE_PREFERENCE:
+                    if (sf == 1 && swt == WT_VARINT && rd_varint(&sr, &sv)) p->auto_exposure_preference = (int32_t)sv;
                     else handled = false;
                     break;
                 case CM_PB_PROP_CAM_FOCUS_RANGE:

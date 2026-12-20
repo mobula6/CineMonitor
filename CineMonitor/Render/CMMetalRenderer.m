@@ -7,9 +7,12 @@
 
 #import "CMMetalRenderer.h"
 #import "CMMetalShaders.h"
+#import "CMRenderAnimation.h"
+#import "CMUVTransform.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <math.h>
+#import <pthread.h>
 #import <string.h>
 
 static const NSUInteger kCMHistogramBinCount  = 1024;          // 4 * 256
@@ -69,7 +72,9 @@ static inline uint16_t CMFloatToHalf(float f) {
     dispatch_queue_t _renderQueue;
     dispatch_semaphore_t _inFlightSemaphore;
 
-    CADisplayLink *_displayLink;
+    CADisplayLink *_animDisplayLink;   // P2-2 shader fade ticker (60Hz while fading)
+    CMRenderAnimator _animator;        // P2-2 shader fade state machine
+    pthread_mutex_t _animMutex;        // guards _config, _animator, _drawableSize
     uint32_t _frameCounter;
     CGSize _drawableSize;
     double _lastRenderDurationMs;
@@ -91,7 +96,9 @@ static inline uint16_t CMFloatToHalf(float f) {
     if (!self) return nil;
 
     _metalLayer = metalLayer;
+    pthread_mutex_init(&_animMutex, NULL);
     _config = CMRenderConfigDefault();
+    cm_render_animator_init(&_animator, _config, 0.0);
     _renderQueue = dispatch_queue_create("com.cinemonitor.metal.render", DISPATCH_QUEUE_SERIAL);
     _inFlightSemaphore = dispatch_semaphore_create(2);
     _drawableSize = CGSizeZero;
@@ -101,8 +108,10 @@ static inline uint16_t CMFloatToHalf(float f) {
 }
 
 - (void)dealloc {
-    [_displayLink invalidate];
-    _displayLink = nil;
+    if (_animDisplayLink) {
+        [_animDisplayLink invalidate];
+        _animDisplayLink = nil;
+    }
     if (_lastPixelBuffer) {
         CVPixelBufferRelease(_lastPixelBuffer);
         _lastPixelBuffer = NULL;
@@ -111,6 +120,7 @@ static inline uint16_t CMFloatToHalf(float f) {
         CFRelease(_textureCache);
         _textureCache = NULL;
     }
+    pthread_mutex_destroy(&_animMutex);
 }
 
 #pragma mark - Metal Setup
@@ -257,14 +267,103 @@ static inline uint16_t CMFloatToHalf(float f) {
     // Align to even pixel counts for crisp 16:9 sampling
     if (((int)w & 1) != 0) w += 1.0;
     if (((int)h & 1) != 0) h += 1.0;
-    _drawableSize = CGSizeMake(w, h);
+    CGSize newDrawableSize = CGSizeMake(w, h);
+    pthread_mutex_lock(&_animMutex);
+    _drawableSize = newDrawableSize;
+    pthread_mutex_unlock(&_animMutex);
     _metalLayer.contentsScale = scale;
-    _metalLayer.drawableSize = _drawableSize;
+    _metalLayer.drawableSize = newDrawableSize;
     [self renderCurrentFrame];
 }
 
 - (void)setConfig:(CMRenderConfig)config {
-    _config = config;
+    [self setConfig:config animated:YES];
+}
+
+- (void)setConfig:(CMRenderConfig)config animated:(BOOL)animated {
+    CMRenderConfig normalized = CMRenderConfigNormalize(config);
+    double now = CACurrentMediaTime();
+    BOOL running = NO;
+    pthread_mutex_lock(&_animMutex);
+    _config = normalized;
+    if (animated) {
+        running = cm_render_animator_set_config(&_animator, normalized, now);
+    } else {
+        cm_render_animator_snap(&_animator, normalized, now, NULL);
+        running = NO;
+    }
+    pthread_mutex_unlock(&_animMutex);
+
+    [self renderCurrentFrame];
+    if (running) {
+        [self startAnimationTickerIfNeeded];
+    } else {
+        [self stopAnimationTicker];
+    }
+}
+
+- (BOOL)isShaderAnimationRunning {
+    double now = CACurrentMediaTime();
+    pthread_mutex_lock(&_animMutex);
+    CMRenderConfig cfg = _config;
+    BOOL running = cm_render_animator_evaluate(&_animator, cfg, now, NULL);
+    pthread_mutex_unlock(&_animMutex);
+    return running;
+}
+
+- (void)snapShaderAnimations {
+    double now = CACurrentMediaTime();
+    pthread_mutex_lock(&_animMutex);
+    CMRenderConfig cfg = _config;
+    cm_render_animator_snap(&_animator, cfg, now, NULL);
+    pthread_mutex_unlock(&_animMutex);
+    [self stopAnimationTicker];
+    [self renderCurrentFrame];
+}
+
++ (CMRenderConfig)cleanFeedConfigFromConfig:(CMRenderConfig)config {
+    return CMRenderConfigCleanFeedCopy(config);
+}
+
+- (void)startAnimationTickerIfNeeded {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf startAnimationTickerIfNeeded];
+        });
+        return;
+    }
+    if (_animDisplayLink) return;
+    _animDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(handleAnimationTick:)];
+    // iOS 10+ API; ProMotion 120Hz interactive link uses the same property.
+    _animDisplayLink.preferredFramesPerSecond = 60;
+    [_animDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopAnimationTicker {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf stopAnimationTicker];
+        });
+        return;
+    }
+    if (_animDisplayLink) {
+        [_animDisplayLink invalidate];
+        _animDisplayLink = nil;
+    }
+}
+
+- (void)handleAnimationTick:(CADisplayLink *)link {
+    double now = CACurrentMediaTime();
+    BOOL running = NO;
+    pthread_mutex_lock(&_animMutex);
+    CMRenderConfig cfg = _config;
+    running = cm_render_animator_evaluate(&_animator, cfg, now, NULL);
+    pthread_mutex_unlock(&_animMutex);
+    if (!running) {
+        [self stopAnimationTicker];
+    }
     [self renderCurrentFrame];
 }
 
@@ -385,7 +484,7 @@ static inline uint16_t CMFloatToHalf(float f) {
 }
 
 - (void)releaseTransientResources {
-    [self setInteractiveHighRefreshEnabled:NO];
+    [self stopAnimationTicker];
     dispatch_async(_renderQueue, ^{
         if (self->_lastPixelBuffer) {
             CVPixelBufferRelease(self->_lastPixelBuffer);
@@ -403,24 +502,6 @@ static inline uint16_t CMFloatToHalf(float f) {
             CVMetalTextureCacheFlush(self->_textureCache, 0);
         }
     });
-}
-
-- (void)setInteractiveHighRefreshEnabled:(BOOL)enabled {
-    if (enabled) {
-        if (!_displayLink) {
-            _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(handleDisplayLink:)];
-            // iOS 10+ ProMotion 120Hz API (no iOS 15 CAFrameRateRange needed)
-            _displayLink.preferredFramesPerSecond = 120;
-            [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        }
-    } else {
-        [_displayLink invalidate];
-        _displayLink = nil;
-    }
-}
-
-- (void)handleDisplayLink:(CADisplayLink *)link {
-    [self renderCurrentFrame];
 }
 
 #pragma mark - .cube 3D LUT Loader
@@ -516,45 +597,43 @@ static inline uint16_t CMFloatToHalf(float f) {
 
 #pragma mark - UV Matrix & Frame Rendering
 
-- (matrix_float4x4)buildUVTransformForVideoSize:(CGSize)videoSize viewportSize:(CGSize)viewportSize {
-    CMRenderConfig cfg = _config;
+- (matrix_float4x4)buildUVTransformForVideoSize:(CGSize)videoSize
+                                  viewportSize:(CGSize)viewportSize
+                                        config:(CMRenderConfig)cfg {
+    float cols[16];
+    CMBuildUVTransformColumns(cols,
+                              (float)videoSize.width,
+                              (float)videoSize.height,
+                              (float)viewportSize.width,
+                              (float)viewportSize.height,
+                              (int)cfg.rotation,
+                              cfg.mirrorHorizontal ? true : false,
+                              cfg.flipVertical ? true : false,
+                              cfg.zoomScale,
+                              (float)cfg.panOffset.x,
+                              (float)cfg.panOffset.y);
 
-    // 1. AspectFit scaling so non-16:9 inputs (e.g. 17:9, 2.39:1, 9:16) stay centered with black bars
-    BOOL swapAxes = (cfg.rotation == CMVideoRotation90 || cfg.rotation == CMVideoRotation270);
-    CGFloat effVideoW = swapAxes ? videoSize.height : videoSize.width;
-    CGFloat effVideoH = swapAxes ? videoSize.width : videoSize.height;
-    float videoAspect = (effVideoH > 0) ? (float)(effVideoW / effVideoH) : (16.0f / 9.0f);
-    float viewAspect  = (viewportSize.height > 0) ? (float)(viewportSize.width / viewportSize.height) : (16.0f / 9.0f);
-
-    float fitX = 1.0f;
-    float fitY = 1.0f;
-    if (viewAspect > videoAspect) {
-        fitX = viewAspect / videoAspect;
-    } else if (viewAspect < videoAspect) {
-        fitY = videoAspect / viewAspect;
-    }
-
-    // 2. Zoom & Pan
-    float zoom = fmaxf(1.0f, fminf(4.0f, cfg.zoomScale));
-    float invZoom = 1.0f / zoom;
-    float sx = fitX * invZoom * (cfg.mirrorHorizontal ? -1.0f : 1.0f);
-    float sy = fitY * invZoom * (cfg.flipVertical ? -1.0f : 1.0f);
-
-    // 3. Rotation
-    float rad = (float)cfg.rotation * (float)M_PI / 180.0f;
-    float c = cosf(rad);
-    float s = sinf(rad);
-
-    // Compose: Rotate * Scale, then translate by panOffset
     matrix_float4x4 m = matrix_identity_float4x4;
-    m.columns[0] = (vector_float4){c * sx,  s * sx, 0.0f, 0.0f};
-    m.columns[1] = (vector_float4){-s * sy, c * sy, 0.0f, 0.0f};
-    m.columns[3] = (vector_float4){(float)cfg.panOffset.x, (float)cfg.panOffset.y, 0.0f, 1.0f};
+    m.columns[0] = (vector_float4){cols[0], cols[1], cols[2], cols[3]};
+    m.columns[1] = (vector_float4){cols[4], cols[5], cols[6], cols[7]};
+    m.columns[2] = (vector_float4){cols[8], cols[9], cols[10], cols[11]};
+    m.columns[3] = (vector_float4){cols[12], cols[13], cols[14], cols[15]};
     return m;
 }
 
 - (void)drawCurrentSourceOnRenderQueue {
-    if (_drawableSize.width < 1.0 || _drawableSize.height < 1.0 ||
+    // Snapshot config + P2-2 shader animation state atomically at this frame's timestamp.
+    double fxNow = CACurrentMediaTime();
+    CMRenderConfig cfg;
+    CMRenderShaderState fx;
+    CGSize drawableSize;
+    pthread_mutex_lock(&_animMutex);
+    cfg = _config;
+    cm_render_animator_evaluate(&_animator, cfg, fxNow, &fx);
+    drawableSize = _drawableSize;
+    pthread_mutex_unlock(&_animMutex);
+
+    if (drawableSize.width < 1.0 || drawableSize.height < 1.0 ||
         _metalLayer.drawableSize.width < 1.0 || _metalLayer.drawableSize.height < 1.0 ||
         !_renderPipeline) {
         return;
@@ -626,31 +705,36 @@ static inline uint16_t CMFloatToHalf(float f) {
             return;
         }
 
-        CMRenderConfig cfg = _config;
         CMRenderUniforms u;
         memset(&u, 0, sizeof(u));
-        u.uvTransform = [self buildUVTransformForVideoSize:videoSize viewportSize:_drawableSize];
+        u.uvTransform = [self buildUVTransformForVideoSize:videoSize viewportSize:drawableSize config:cfg];
         u.peakingColor = CMPeakingColorRGB(cfg.peakingColor);
         u.peakingThreshold = CMPeakingThresholdValue(cfg.peakingSensitivity);
         u.zebraHighThreshold = cfg.zebraHighThreshold;
         u.zebraMidThreshold = cfg.zebraMidThreshold;
         u.frameMatteOpacity = cfg.frameMatteOpacity;
         u.targetAspectRatio = CMFrameGuideTargetRatio(cfg.frameGuideAspect);
-        u.viewportAspectRatio = (_drawableSize.height > 0) ? (float)(_drawableSize.width / _drawableSize.height) : (16.0f / 9.0f);
+        u.viewportAspectRatio = (drawableSize.height > 0) ? (float)(drawableSize.width / drawableSize.height) : (16.0f / 9.0f);
         u.lutSize = (_activeLUTTex && cfg.lutEnabled) ? (float)_activeLUTSize : 0.0f;
         u.frameCounter = _frameCounter++;
         u.texelSize = (vector_float2){1.0f / (float)videoSize.width, 1.0f / (float)videoSize.height};
         u.pixelFormat = pixelFormat;
+        // P2-2 animation uniforms (contract §7 P2-2)
+        u.peakingMix = fx.peakingMix;
+        u.reveal = fx.reveal;
+        u.falseColorMix = fx.falseColorMix;
+        u.zebraMix = fx.zebraMix;
 
         uint32_t flags = 0;
         if (hasVideo) flags |= CMShaderFlagHasVideoFrame;
         if (cfg.isFullRangeYUV) flags |= CMShaderFlagFullRangeYUV;
         if (cfg.lutEnabled && _activeLUTTex) flags |= CMShaderFlagLUTEnabled;
-        if (cfg.falseColorEnabled) flags |= CMShaderFlagFalseColor;
-        if (cfg.zebraEnabled) flags |= CMShaderFlagZebraHigh;
-        if (cfg.zebraEnabled && cfg.zebraMidEnabled) flags |= CMShaderFlagZebraMid;
-        if (cfg.peakingEnabled) flags |= CMShaderFlagPeaking;
-        if (cfg.peakingEnabled && cfg.peakingMonoBackground) flags |= CMShaderFlagPeakingMono;
+        // Latched FX flags stay set until their fade-out reaches 0 (contract P2-2)
+        if (fx.falseColorActive) flags |= CMShaderFlagFalseColor;
+        if (fx.zebraActive) flags |= CMShaderFlagZebraHigh;
+        if (fx.zebraActive && fx.zebraMidActive) flags |= CMShaderFlagZebraMid;
+        if (fx.peakingActive) flags |= CMShaderFlagPeaking;
+        if (fx.peakingActive && fx.peakingMonoActive) flags |= CMShaderFlagPeakingMono;
         if (cfg.isSignalLost) flags |= CMShaderFlagSignalLost;
         u.flags = flags;
 

@@ -4,9 +4,11 @@
 //
 //  Bounded (500-entry) thread-safe ring buffer logger with automatic secret
 //  redaction and structured pipeline/system diagnostic report generation.
+//  CMDiagnosticSnapshot field names/order match Android DiagnosticSnapshot (contract §3.1).
 //
 
 #import <Foundation/Foundation.h>
+#import "CMCompatibility.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,11 +20,28 @@ typedef NS_ENUM(NSInteger, CMDiagLogLevel) {
 
 @interface CMDiagnosticSnapshot : NSObject <NSCopying>
 // Protocol & Codec
-@property (nonatomic, copy) NSString *protocolPath;      // e.g. "Blackmagic Remote WS + WebRTC"
+@property (nonatomic, copy) NSString *protocolPath;      // e.g. "Blackmagic Remote v5.0 (WS + WebRTC)"
 @property (nonatomic, copy) NSString *codecPath;         // e.g. "HEVC Main (FFmpeg NEON) + Opus 48kHz"
 @property (nonatomic, copy) NSString *cameraName;
+@property (nonatomic, copy) NSString *cameraModel;       // camera model_name
 @property (nonatomic, copy) NSString *cameraHost;
+@property (nonatomic, copy) NSString *appVersion;        // @"0.4.5 (9)"
 @property (nonatomic, copy) NSString *sessionStateText;
+
+// P2-1 decode path telemetry (same names as Android)
+@property (nonatomic, copy) NSString *videoCodec;            // "HEVC" / "H.264" / "HEVC 10bit" / "HEVC 422 10bit" / "--"
+@property (nonatomic, assign) CMDecodeBackend decodeBackend; // None / Hard / Soft
+@property (nonatomic, copy) NSString *videoDecoderName;      // e.g. "VideoToolbox H.264" / "FFmpeg HEVC NEON"
+@property (nonatomic, assign) BOOL videoDecoderSoftware;
+@property (nonatomic, assign) BOOL videoDecoderHardwareAccelerated;
+@property (nonatomic, copy) NSString *videoProfile;
+@property (nonatomic, copy) NSString *audioCodecName;
+@property (nonatomic, assign) NSInteger audioSampleRate;
+@property (nonatomic, assign) NSInteger audioChannels;
+@property (nonatomic, copy) NSArray<NSString *> *supportedVideoCodecs;
+@property (nonatomic, assign) NSInteger colorSpace;
+@property (nonatomic, copy) NSString *colorSpaceText;
+@property (nonatomic, assign) BOOL isOpenGate;
 
 // Video & Audio Stream
 @property (nonatomic, assign) int videoWidth;
@@ -31,7 +50,7 @@ typedef NS_ENUM(NSInteger, CMDiagLogLevel) {
 @property (nonatomic, assign) double bitrateMbps;
 @property (nonatomic, assign) NSInteger rttMs;
 
-// Unified Pipeline Bucket Counters
+// Unified Pipeline Bucket Counters (existing names preserved)
 @property (nonatomic, assign) uint64_t udpPacketsRx;
 @property (nonatomic, assign) uint64_t srtpOk;
 @property (nonatomic, assign) uint64_t srtpFail;
@@ -54,6 +73,21 @@ typedef NS_ENUM(NSInteger, CMDiagLogLevel) {
 @property (nonatomic, assign) uint64_t audioFramesRx;
 @property (nonatomic, assign) uint64_t audioUnderruns;
 @property (nonatomic, assign) uint64_t audioOverruns;
+
+// P1-15 platform self-check (same names/order as Android; iPad-specific values documented)
+@property (nonatomic, copy) NSString *osVersion;             // @"10.3.3"
+@property (nonatomic, copy) NSString *osBuild;               // @"14G60"
+@property (nonatomic, copy) NSString *deviceModel;           // @"iPad7,3"
+@property (nonatomic, assign) NSInteger sdkInt;              // iOS major version (10..27); display only
+@property (nonatomic, assign) NSInteger pageSizeBytes;       // sysconf(_SC_PAGESIZE)
+@property (nonatomic, assign) BOOL is16KbPageDevice;
+@property (nonatomic, assign) NSInteger targetSdk;           // 0 (not applicable on iPad)
+@property (nonatomic, copy) NSString *backNavigationPath;    // @"UIKeyCommand Escape / 单窗生命周期"
+@property (nonatomic, copy) NSString *foregroundServiceMode; // @"audio background mode"
+@property (nonatomic, copy) NSString *lifecyclePath;         // @"Legacy AppDelegate UIWindow"
+@property (nonatomic, assign) BOOL safeAreaActive;
+@property (nonatomic, copy) NSString *capabilities;          // @"safeArea=YES;..."
+@property (nonatomic, assign) BOOL localNetworkHintShown;    // §9.1 local network hint state
 @end
 
 @interface CMDiagnosticLogger : NSObject

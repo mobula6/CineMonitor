@@ -73,14 +73,8 @@
     <item name="right_rail" type="id" />
     <item name="rail_clean_btn" type="id" />
     <item name="rail_record_btn" type="id" />
-    <item name="rail_front_rear_btn" type="id" />
     <item name="rail_zoom_value" type="id" />
-    <item name="rail_lens_badge" type="id" />
     <item name="rail_zoom_ruler" type="id" />
-    <item name="rail_quick_stops" type="id" />
-    <item name="rail_quick_stop_0" type="id" />
-    <item name="rail_quick_stop_1" type="id" />
-    <item name="rail_quick_stop_2" type="id" />
     <item name="rail_focus_header" type="id" />
     <item name="rail_afmf_btn" type="id" />
     <item name="rail_focus_value" type="id" />
@@ -120,8 +114,6 @@
     <item name="qs_profile_60" type="id" />
     <item name="qs_volume_label" type="id" />
     <item name="qs_volume_seek" type="id" />
-    <item name="qs_brightness_label" type="id" />
-    <item name="qs_brightness_seek" type="id" />
     <item name="qs_safety_label" type="id" />
     <item name="qs_safety_switch" type="id" />
     <item name="qs_autoconnect_label" type="id" />
@@ -184,4 +176,86 @@
 
     <!-- Toast 横幅 -->
     <item name="toast_banner" type="id" />
+
+    <!-- P1-1 连接加载卡片 -->
+    <item name="conn_connecting_card" type="id" />
+    <item name="conn_spinner" type="id" />
+    <item name="conn_connecting_title" type="id" />
+    <item name="conn_connecting_step" type="id" />
+    <item name="conn_connecting_target" type="id" />
+    <item name="conn_slow_hint" type="id" />
+    <item name="conn_cancel_btn" type="id" />
+
+    <!-- P1-6 / P1-7 / P2-2 参数编辑器（WB 子模 / 连续快门） -->
+    <item name="wheel_shutter_ruler" type="id" />
+    <item name="wheel_wb_temp_btn" type="id" />
+    <item name="wheel_wb_tint_btn" type="id" />
+
+    <!-- P1-2 / P1-3 / P1-12 / P2-4 快捷设置 -->
+    <item name="qs_mute_btn" type="id" />
+    <item name="qs_camera_ext_btn" type="id" />
+    <item name="qs_camera_ops_section" type="id" />
+    <item name="qs_camera_ops_label" type="id" />
+    <item name="qs_cam_clean_btn" type="id" />
+    <item name="qs_cam_front_rear_btn" type="id" />
+    <item name="qs_cam_record_btn" type="id" />
+
+    <!-- P1-10 / P1-11 辅助线与安全框面板 -->
+    <item name="guide_config_panel" type="id" />
+    <item name="guide_done_btn" type="id" />
+    <item name="guide_aspect_chip_0" type="id" />
+    <item name="guide_aspect_chip_1" type="id" />
+    <item name="guide_aspect_chip_2" type="id" />
+    <item name="guide_aspect_chip_3" type="id" />
+    <item name="guide_aspect_chip_4" type="id" />
+    <item name="guide_thirds_chip" type="id" />
+    <item name="guide_center_cross_chip" type="id" />
+    <item name="guide_safe_area_chip" type="id" />
+    <item name="guide_matte_light_chip" type="id" />
+    <item name="guide_matte_medium_chip" type="id" />
+    <item name="guide_matte_deep_chip" type="id" />
+    <item name="guide_matte_hint" type="id" />
+    <item name="guide_safe_follow_chip" type="id" />
+    <item name="guide_safe_16_9_chip" type="id" />
+    <item name="guide_safe_4_3_chip" type="id" />
+    <item name="guide_safe_1_1_chip" type="id" />
+    <item name="guide_safe_239_chip" type="id" />
+    <item name="guide_safe_9_16_chip" type="id" />
+    <item name="guide_safe_custom_chip" type="id" />
+    <item name="guide_safe_width_dec" type="id" />
+    <item name="guide_safe_width_value" type="id" />
+    <item name="guide_safe_width_inc" type="id" />
+    <item name="guide_safe_w_dec" type="id" />
+    <item name="guide_safe_w_value" type="id" />
+    <item name="guide_safe_w_inc" type="id" />
+    <item name="guide_safe_h_dec" type="id" />
+    <item name="guide_safe_h_value" type="id" />
+    <item name="guide_safe_h_inc" type="id" />
+
+    <!-- P2-4 相机扩展参数面板 -->
+    <item name="camera_extras_panel" type="id" />
+    <item name="extras_title" type="id" />
+    <item name="extras_done_btn" type="id" />
+    <item name="extras_disconnected_label" type="id" />
+    <item name="extras_stab_chip_0" type="id" />
+    <item name="extras_stab_chip_1" type="id" />
+    <item name="extras_stab_chip_2" type="id" />
+    <item name="extras_stab_chip_3" type="id" />
+    <item name="extras_aperture_chip_0" type="id" />
+    <item name="extras_aperture_chip_1" type="id" />
+    <item name="extras_aperture_chip_2" type="id" />
+    <item name="extras_aperture_chip_3" type="id" />
+    <item name="extras_light_switch" type="id" />
+    <item name="extras_light_chip_0" type="id" />
+    <item name="extras_light_chip_1" type="id" />
+    <item name="extras_light_chip_2" type="id" />
+    <item name="extras_light_chip_3" type="id" />
+    <item name="extras_light_chip_4" type="id" />
+    <item name="extras_ae_chip_0" type="id" />
+    <item name="extras_ae_chip_1" type="id" />
+    <item name="extras_ae_chip_2" type="id" />
+    <item name="extras_ae_chip_3" type="id" />
+    <item name="extras_presets_value" type="id" />
+    <item name="extras_readonly_toggle" type="id" />
+    <item name="extras_readonly_content" type="id" />
 </resources>

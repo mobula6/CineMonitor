@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Start Bonjour discovery and optionally trigger runtime-env debug auto-connect.
 - (void)start;
 
+/// P1-15: called on UIApplicationDidBecomeActiveNotification; retries Bonjour discovery
+/// (e.g. after the user grants local-network permission on iOS 14+).
+- (void)handleAppDidBecomeActive;
+
 /// Gracefully disconnect from camera (sends DisconnectEvent so camera does not wedge).
 - (void)shutdownCleanly;
 

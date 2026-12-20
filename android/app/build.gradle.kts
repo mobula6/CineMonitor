@@ -9,10 +9,13 @@ android {
 
     defaultConfig {
         applicationId = "com.dsh.cinemonitor"
+        // P1-15：最低 Android 10（API 29），targetSdk 35（Android 15）；compileSdk 36（Android 16）。
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 17
+        versionName = "0.3.13"
+        // 诊断字段 targetSdk（契约 §3.1 / §9.2）
+        buildConfigField("int", "TARGET_SDK", "35")
     }
 
     buildFeatures {

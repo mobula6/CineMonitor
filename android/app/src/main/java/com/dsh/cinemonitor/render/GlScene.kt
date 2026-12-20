@@ -17,6 +17,11 @@ internal data class MainPassParams(
     val frameMatteOpacity: Float,
     val targetAspectRatio: Float,
     val viewportAspectRatio: Float,
+    // P2-2 动效 uniform（由渲染器 RenderFxAnimator 每帧驱动；静态默认 1 = 无动效满强度）
+    val peakingMix: Float = 1f,
+    val reveal: Float = 1f,
+    val falseColorMix: Float = 1f,
+    val zebraMix: Float = 1f,
     val lutSize: Float,
     val flags: Int,
     val frameCounter: Int,
@@ -619,6 +624,10 @@ internal class GlScene {
         GLES30.glUniform1f(prog.u("uFrameMatteOpacity"), params.frameMatteOpacity)
         GLES30.glUniform1f(prog.u("uTargetAspectRatio"), params.targetAspectRatio)
         GLES30.glUniform1f(prog.u("uViewportAspectRatio"), params.viewportAspectRatio)
+        GLES30.glUniform1f(prog.u("uPeakingMix"), params.peakingMix)
+        GLES30.glUniform1f(prog.u("uReveal"), params.reveal)
+        GLES30.glUniform1f(prog.u("uFalseColorMix"), params.falseColorMix)
+        GLES30.glUniform1f(prog.u("uZebraMix"), params.zebraMix)
         GLES30.glUniform1i(prog.u("uFlags"), params.flags)
         if (useOes) {
             val m = params.oesMatrix ?: IDENTITY4
@@ -732,6 +741,7 @@ internal class GlScene {
         private val MAIN_UNIFORMS = arrayOf(
             "uUvTransform", "uPeakingColor", "uPeakingThreshold", "uZebraHighThreshold", "uZebraMidThreshold",
             "uFrameMatteOpacity", "uTargetAspectRatio", "uViewportAspectRatio", "uLutSize", "uFlags",
+            "uPeakingMix", "uReveal", "uFalseColorMix", "uZebraMix",
             "uFrameCounter", "uTexelSize", "uViewportSize", "uPixelFormat", "uOesTransform",
             "uYTex", "uCbCrTex", "uUTex", "uVTex", "uOesTex", "uLutTex",
         )

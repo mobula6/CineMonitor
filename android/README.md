@@ -1,13 +1,21 @@
 # CineMonitor Android
 
-面向 Android 平板的 Blackmagic Camera「远程摄影机（Remote Camera）」协议**原生监看与远程控制端**，是 [CineMonitor](../README.md) 的 Android 版本，功能对齐 iPad 版 **v0.4.4**（iPad 源码在同仓库 `CineMonitor/`，约 2 万行 Objective-C/C99/Metal）。
+面向 Android 平板的 Blackmagic Camera「远程摄影机（Remote Camera）」协议**原生监看与远程控制端**，是 [CineMonitor](../README.md) 的 Android 版本，iPad 源码在同仓库 `CineMonitor/`。
 
 [![Release](https://img.shields.io/github/v/release/mobula6/CineMonitor?style=flat-square&color=FF4F00&label=release)](https://github.com/mobula6/CineMonitor/releases)
 [![License](https://img.shields.io/badge/License-MIT-34C759?style=flat-square)](../LICENSE)
 [![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%2C%20arm64--v8a)-3DDC84?style=flat-square)](#compat)
 [![Protocol](https://img.shields.io/badge/Protocol-Remote%20Camera%20v5.0-6B7280?style=flat-square)](#协议与媒体)
 
-## 界面预览
+## Android 0.3.13 · 构建 17
+
+[下载调试版 APK 和校验文件](https://github.com/mobula6/CineMonitor/releases/tag/android-v0.3.13) · [更新日志](../CHANGELOG.md)
+
+三指双击进入纯净监看，单击退出。纯净模式下单指长按对焦，三指长按启停录像。新版通过 335 项 JVM 单测。下方截图、测试矩阵和限制记录保留首版验证结果。
+
+![Android 控制轨与模拟录制状态](../docs/assets/android-0.3.13.png)
+
+## 首版界面预览
 
 截图取自 Huawei MatePad 10.4（Android 10 / API 29）真机，未连接相机时的待机彩条与各浮层；含个人环境信息（相机 PIN、设备名、局域网 IP）的测试截图未纳入公开仓库。
 
@@ -50,7 +58,7 @@
 
 ---
 
-## 1. 当前状态
+## 1. 首版验证记录
 
 | 项目 | 状态 |
 |---|---|
@@ -140,11 +148,11 @@ android/                                    Gradle 工程根（可由 Android St
 
 ### 直接安装
 
-从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 Android 安装包 `CineMonitor-Android-0.1.0-debug.apk` 与 `SHA256SUMS.txt`，校验后安装（仅 `arm64-v8a`，Android 10 / API 29 及以上）：
+从 [Releases](https://github.com/mobula6/CineMonitor/releases) 下载 Android 安装包 `CineMonitor-Android-0.3.13-debug.apk` 与 `SHA256SUMS.txt`，校验后安装（仅 `arm64-v8a`，Android 10 / API 29 及以上）：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-adb install -r CineMonitor-Android-0.1.0-debug.apk
+adb install -r CineMonitor-Android-0.3.13-debug.apk
 ```
 
 ### 从源码构建
@@ -218,7 +226,7 @@ adb -s <serial> shell am start -W -n com.dsh.cinemonitor/.app.MonitorActivity
 
 ---
 
-## 6. 已知限制与未验证项（如实声明）
+## 6. 首版已知限制与未验证项
 
 ### 6.1 端到端未验证（最关键）
 

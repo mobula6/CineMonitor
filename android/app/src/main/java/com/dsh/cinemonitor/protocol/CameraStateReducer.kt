@@ -13,7 +13,7 @@ import kotlin.math.round
  */
 object CameraStateReducer {
 
-    /** 与 `CMCameraState init` 相同的初始状态。 */
+    /** 与 `CMCameraState init` 相同的初始状态（P1-14：ISO/WB/Tint 范围在相机回报 27/25/26 前显式不可用）。 */
     fun initialState(): CameraState = CameraState(
         fpsNum = 30,
         fpsDen = 1,
@@ -21,12 +21,14 @@ object CameraStateReducer {
         fpsMaxNum = 60,
         shutterMinDen = 24,
         shutterMaxDen = 8000,
-        isoMin = 32,
-        isoMax = 6400,
-        wbMin = 2500,
-        wbMax = 10000,
-        tintMin = -50,
-        tintMax = 50,
+        // P1-14：未收到 CAM_SENSIBILITY_RANGE(27) / WB(25) / TINT(26) 前为 0 → isXxxRangeAvailable=false，
+        // 禁止回退硬编码 50–3200 / 32–6400 / 2500–10000。
+        isoMin = 0,
+        isoMax = 0,
+        wbMin = 0,
+        wbMax = 0,
+        tintMin = 0,
+        tintMax = 0,
         evMin = -2.0f,
         evMax = 2.0f,
         focusMin = 0.0f,
@@ -49,10 +51,14 @@ object CameraStateReducer {
                 storageRuntimeSeconds = prop.storageRuntimeSecs,
             )
 
-            PropId.ACTIVE_CAM -> state.copy(
-                activeCameraId = if (prop.activeCamId.isNotEmpty()) prop.activeCamId else state.activeCameraId,
-                activeCameraAuto = prop.activeCamIsAuto,
-            )
+            PropId.ACTIVE_CAM -> {
+                val next = state.copy(
+                    activeCameraId = if (prop.activeCamId.isNotEmpty()) prop.activeCamId else state.activeCameraId,
+                    activeCameraAuto = prop.activeCamIsAuto,
+                )
+                // 切镜后相机 CAM_ZOOM 回到新镜头光变基点；按新镜头换算系数重新换算已缓存的相机原生值。
+                withZoomConversion(next)
+            }
 
             PropId.CAM_FRAMERATE -> {
                 if (prop.playbackFps.num > 0) {
@@ -109,7 +115,13 @@ object CameraStateReducer {
                 s
             }
 
-            PropId.CAM_ZOOM -> if (prop.zoomFactor > 0.0f) state.copy(zoomFactor = prop.zoomFactor) else state
+            PropId.CAM_ZOOM -> if (prop.zoomFactor > 0.0f) {
+                // 相机原生 CAM_ZOOM → 全局倍率（Xiaomi 为镜头本地倍率 × optical；iPhone 已是全局）。
+                val lens = state.activeLens
+                val raw = prop.zoomFactor
+                val global = if (lens != null) lens.cameraToGlobalZoom(raw) else raw
+                state.copy(zoomFactor = global, zoomFactorRaw = raw)
+            } else state
 
             PropId.CAM_ORIENTATION -> state.copy(
                 orientation = prop.orientation,
@@ -124,6 +136,9 @@ object CameraStateReducer {
                     isRecording = prop.isRecording,
                     isWritingToStorage = prop.isWritingToStorage,
                     isRecordingPaused = prop.isRecordingPaused,
+                    // A new take may arrive without system timecode. Never reuse the last clip's origin.
+                    recordingStartSystemSeconds = if (prop.isRecording && !wasRecording) 0L else state.recordingStartSystemSeconds,
+                    recordingStartFrameCount = if (prop.isRecording && !wasRecording) 0L else state.recordingStartFrameCount,
                 )
                 if (prop.hasSystemTimecode) {
                     s = s.copy(
@@ -184,10 +199,11 @@ object CameraStateReducer {
                     }
                     a.cameraId.compareTo(b.cameraId)
                 }
-                state.copy(
+                val next = state.copy(
                     supportsAutoLensSwitching = prop.availableCamsAutoSupported,
                     availableLenses = lenses,
                 )
+                withZoomConversion(next)
             }
 
             PropId.AUDIO_SOURCE -> state.copy(
@@ -202,7 +218,7 @@ object CameraStateReducer {
             }
 
             PropId.CAM_TINT_RANGE -> {
-                if (prop.tintMax >= prop.tintMin) {
+                if (prop.tintMax >= prop.tintMin && (prop.tintMin != 0 || prop.tintMax != 0)) {
                     state.copy(tintMin = prop.tintMin, tintMax = prop.tintMax)
                 } else state
             }
@@ -252,7 +268,7 @@ object CameraStateReducer {
 
             PropId.CAM_FOCUS_RANGE -> {
                 if (prop.focusMax >= prop.focusMin) {
-                    state.copy(focusMin = prop.focusMin, focusMax = prop.focusMax)
+                    state.copy(focusMin = prop.focusMin, focusMax = prop.focusMax, focusRangeFromCamera = true)
                 } else state
             }
 
@@ -271,8 +287,60 @@ object CameraStateReducer {
                 isRecordLut = prop.isRecordLut,
             )
 
+            // ---- P2-4 扩展相机属性 ----
+            PropId.CAM_FOCUS_MARKERS -> state.copy(
+                focusMarkerPos = prop.focusMarkerPos,
+                focusMarkerState = prop.focusMarkerState,
+            )
+
+            PropId.STATE -> state.copy(cameraStateCode = prop.stateCode)
+
+            PropId.CLOUD_STATE -> state.copy(cloudStateRawPresent = true)
+
+            PropId.CAM_APERTURE_VALUES -> state.copy(
+                availableApertures = prop.apertureValues.filter { it > 0.0f },
+                apertureLensName = prop.apertureLensName,
+            )
+
+            PropId.CAM_STABILIZATION_VALUES -> state.copy(
+                availableStabilizationLevels = prop.stabilizationValues,
+                stabilizationLensName = prop.stabilizationLensName,
+            )
+
+            PropId.AVAILABLE_SETTINGS_PRESETS -> state.copy(
+                availableSettingsPresets = prop.settingsPresets.filter { it.isNotEmpty() },
+            )
+
+            PropId.SETTINGS_PRESET -> state.copy(
+                settingsPreset = prop.settingsPreset.takeIf { it.isNotEmpty() },
+            )
+
+            PropId.CAM_ZOOM_TRANSITION -> state.copy(zoomTransition = prop.zoomTransition)
+
+            PropId.AVAILABLE_AUTO_EXPOSURE_PREFERENCES -> state.copy(
+                availableAutoExposurePreferences = prop.autoExposurePreferences,
+            )
+
+            PropId.CAM_AUTO_EXPOSURE_PREFERENCE -> state.copy(
+                autoExposurePreference = prop.autoExposurePreference,
+            )
+
+            // 43/44：相机有响应即视为支持（清除未支持标记）；具体负载字段语义未知，仅安全跳过。
+            PropId.CONTINUOUS_RECORDING -> state.copy(continuousRecordingUnsupported = false)
+
+            PropId.FLICKER_FREE_SHUTTER -> state.copy(flickerFreeShutterUnsupported = false)
+
             else -> state
         }
+    }
+
+    /** 按当前 activeLens 的换算系数，把缓存的相机原生 `CAM_ZOOM` 重新换算为全局倍率。 */
+    private fun withZoomConversion(state: CameraState): CameraState {
+        val lens = state.activeLens ?: return state
+        val raw = state.zoomFactorRaw
+        if (raw <= 0f) return state
+        val global = lens.cameraToGlobalZoom(raw)
+        return if (abs(global - state.zoomFactor) < 1e-4f) state else state.copy(zoomFactor = global)
     }
 
     /** 与 iPad `CMCameraLens` 的格式化辅助（供 UI/集成层按需复用）。 */

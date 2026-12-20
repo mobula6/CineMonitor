@@ -69,7 +69,8 @@ typedef struct {
     uint64_t srtpOk;
     uint64_t srtpFail;
     uint64_t rtpVideoRx;
-    uint64_t rtpSeqGaps;         // True missing RTP sequence numbers after reorder window
+    uint64_t rtpSeqGaps;         // Sequence holes at deadline, may include late packets
+    uint64_t rtpLate, rtpRescued;
     uint64_t rtpReordered;       // Out-of-order packets successfully recovered by reorder buffer
     uint64_t rtpDuplicates;      // Duplicate / too-late packets ignored
     uint64_t rtpSeqWraps;        // 16-bit sequence wraparound events (65535 -> 0)

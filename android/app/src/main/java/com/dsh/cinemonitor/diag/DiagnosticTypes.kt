@@ -1,5 +1,7 @@
 package com.dsh.cinemonitor.diag
 
+import com.dsh.cinemonitor.media.DecodeBackend
+
 /** 诊断日志级别（对齐 `CMDiagLogLevel`）。 */
 enum class DiagLogLevel { INFO, WARN, ERROR }
 
@@ -22,6 +24,23 @@ data class DiagnosticSnapshot(
     var cameraName: String = "",
     var cameraHost: String = "",
     var sessionStateText: String = "IDLE",
+
+    // 相机与版本 / 协议与编解码路径（P2-1 / P1-15；字段名与 iPad 同名同序）
+    var cameraModel: String = "",
+    var appVersion: String = "",
+    var videoCodec: String = "",
+    var decodeBackend: DecodeBackend = DecodeBackend.NONE,
+    var videoDecoderName: String = "",
+    var videoDecoderSoftware: Boolean = false,
+    var videoDecoderHardwareAccelerated: Boolean = false,
+    var videoProfile: String = "",
+    var audioCodecName: String = "",
+    var audioSampleRate: Int = 0,
+    var audioChannels: Int = 0,
+    var supportedVideoCodecs: List<String> = emptyList(),
+    var colorSpace: Int = 0,
+    var colorSpaceText: String = "",
+    var isOpenGate: Boolean = false,
 
     // 视频与音频流
     var videoWidth: Int = 0,
@@ -58,4 +77,18 @@ data class DiagnosticSnapshot(
     var cpuPercent: Double = 0.0,
     var rssMb: Double = 0.0,
     var uptimeSeconds: Long = 0,
+
+    // P1-15 平台自检（与 iPad 同名同序；见契约 §3.1 / §9.2）
+    var osVersion: String = "",
+    var osBuild: String = "",
+    var deviceModel: String = "",
+    var sdkInt: Int = 0,
+    var pageSizeBytes: Int = 0,
+    var is16KbPageDevice: Boolean = false,
+    var targetSdk: Int = 0,
+    var backNavigationPath: String = "",
+    var foregroundServiceMode: String = "",
+    var lifecyclePath: String = "",
+    var safeAreaActive: Boolean = false,
+    var capabilities: String = "",
 )

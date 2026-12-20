@@ -169,6 +169,11 @@ vec3 cm_false_color(float luma) {
         sb.append("uniform float uFrameMatteOpacity;\n")
         sb.append("uniform float uTargetAspectRatio;\n")
         sb.append("uniform float uViewportAspectRatio;\n")
+        // P2-2 混合/径向揭示（动效由渲染器每帧写入；关闭时先动画 mix→0 再撤销特性 flag）
+        sb.append("uniform float uPeakingMix;\n")
+        sb.append("uniform float uReveal;\n")
+        sb.append("uniform float uFalseColorMix;\n")
+        sb.append("uniform float uZebraMix;\n")
         if (lut) {
             sb.append("uniform sampler3D uLutTex;\n")
             sb.append("uniform float uLutSize;\n")
@@ -260,11 +265,21 @@ float cm_luma_at(vec2 uv) {
             )
         }
         sb.append("    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+        if (falseColor || useZebra || peaking) {
+            // 中心径向揭示掩码（P2-2）：dist 归一化到四角 = 1；uReveal=0 时全 0，uReveal=1 时全覆盖
+            sb.append(
+                """
+    float revealDist = length(vScreenUV - vec2(0.5)) / 0.70710678;
+    float revealMask = clamp((uReveal * 1.35 - revealDist) * 10.0, 0.0, 1.0);
+"""
+            )
+        }
         if (falseColor) {
             sb.append(
                 """
     if ((uFlags & FLAG_FALSE_COLOR) != 0) {
-        rgb = cm_false_color(luma);
+        vec3 fcResult = cm_false_color(luma);
+        rgb = mix(rgb, fcResult, uFalseColorMix * revealMask);
     }
 """
             )
@@ -279,7 +294,8 @@ float cm_luma_at(vec2 uv) {
             int coord = int(gl_FragCoord.x + (uViewportSize.y - gl_FragCoord.y)) + (uFrameCounter & 15);
             int stripe = coord & 15;
             if (stripe < 5) {
-                rgb = hitHigh ? mix(rgb, vec3(0.04), 0.82) : mix(rgb, vec3(0.95, 0.85, 0.2), 0.65);
+                vec3 stripeResult = hitHigh ? mix(rgb, vec3(0.04), 0.82) : mix(rgb, vec3(0.95, 0.85, 0.2), 0.65);
+                rgb = mix(rgb, stripeResult, uZebraMix * revealMask);
             }
         }
     }
@@ -303,12 +319,12 @@ float cm_luma_at(vec2 uv) {
         float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
         float gy = -tl - 2.0 * tm - tr + bl + 2.0 * bm + br;
         float edge = abs(gx) + abs(gy);
-        if ((uFlags & FLAG_PEAKING_MONO) != 0) {
-            rgb = vec3(luma * 0.42);
+        if ((uFlags & FLAG_PEAKING_MONO) != 0 && uPeakingMix > 0.01) {
+            rgb = mix(rgb, vec3(luma * 0.42), uPeakingMix);
         }
         if (edge > uPeakingThreshold) {
             float strength = clamp((edge - uPeakingThreshold) * 3.0, 0.0, 1.0);
-            rgb = mix(rgb, uPeakingColor, strength);
+            rgb = mix(rgb, uPeakingColor, strength * uPeakingMix * revealMask);
         }
     }
 """
@@ -329,12 +345,12 @@ float cm_luma_at(vec2 uv) {
         float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
         float gy = -tl - 2.0 * tm - tr + bl + 2.0 * bm + br;
         float edge = abs(gx) + abs(gy);
-        if ((uFlags & FLAG_PEAKING_MONO) != 0) {
-            rgb = vec3(luma * 0.42);
+        if ((uFlags & FLAG_PEAKING_MONO) != 0 && uPeakingMix > 0.01) {
+            rgb = mix(rgb, vec3(luma * 0.42), uPeakingMix);
         }
         if (edge > uPeakingThreshold) {
             float strength = clamp((edge - uPeakingThreshold) * 3.0, 0.0, 1.0);
-            rgb = mix(rgb, uPeakingColor, strength);
+            rgb = mix(rgb, uPeakingColor, strength * uPeakingMix * revealMask);
         }
     }
 """

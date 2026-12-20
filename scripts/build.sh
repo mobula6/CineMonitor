@@ -66,15 +66,15 @@ if [ "$MODE" != "smoke" ] && [ -d "$TP_PREFIX/lib" ]; then
   EXTRA_LIBS+=("-liconv" "-lz")
 fi
 
-echo "[2/5] Compile ARM64 iOS 10.3.3 binary"
+echo "[2/5] Compile ARM64 iOS 10.0+ binary (SDK 10.3)"
 OBJS=()
 OBJ_DIR="$OUT/obj"
 rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
 
 COMMON_FLAGS=(
-  -target arm64-apple-ios10.3
-  -miphoneos-version-min=10.3
+  -target arm64-apple-ios10.0
+  -miphoneos-version-min=10.0
   -isysroot "$SDK"
   -O2 -g0
   -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations -Wno-nullability-completeness
@@ -111,8 +111,8 @@ done
 
 LINK_CMD=(
   clang
-  -target arm64-apple-ios10.3
-  -miphoneos-version-min=10.3
+  -target arm64-apple-ios10.0
+  -miphoneos-version-min=10.0
   -isysroot "$SDK"
   -fobjc-arc
   -framework UIKit
@@ -131,6 +131,9 @@ LINK_CMD=(
   -framework SystemConfiguration
   -framework CFNetwork
   -Wl,-ld_classic
+  # Legacy SDKSettings.plist is not read by recent clang. Keep deployment at
+  # 10.0, but report the real SDK to UIKit (ProMotion timing arrived in 10.3).
+  -Wl,-platform_version,ios,10.0,"$(/usr/libexec/PlistBuddy -c 'Print :Version' "$SDK/SDKSettings.plist")"
   -Wl,-undefined,dynamic_lookup
   -Wl,-needed_framework,Foundation
   -Wl,-needed_framework,UIKit

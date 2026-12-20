@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  集成层（A4）新增文案（契约 §3.4，双端键名一致；中英文同步）。
+  不修改主 strings.xml（A2 所有）；键名不得与主 strings.xml / strings_render.xml 重复。
+-->
+<resources>
+    <!-- 连接阶段 / 取消 / 超时（P1-1；会话层与返回键使用） -->
+    <string name="conn_no_video">已连接，未收到画面。请先断开其他监看端，等相机恢复后重试。</string>
+    <string name="conn_camera_busy">相机已被其他设备控制，请先在该设备上断开连接。</string>
+    <string name="conn_timeout">相机未响应。请先断开其他监看端。若相机待机中，可回桌面再返回相机，然后重新扫描。</string>
+    <string name="conn_cancelled">已取消连接</string>
+    <string name="conn_disconnect_btn">断开</string>
+    <string name="conn_disconnect_recording_title">相机正在录制</string>
+    <string name="conn_disconnect_recording_msg">断开后将停止监看并无法继续控制相机。确定要断开吗？</string>
+    <string name="conn_disconnect_confirm_btn">确定断开</string>
+
+    <!-- 参数写失败 / 回滚 Toast（P1-14） -->
+    <string name="toast_param_write_failed_range">%1$s %2$s 写入失败（范围 %3$s–%4$s）</string>
+    <string name="toast_param_write_failed_readonly">%1$s 为相机端只读</string>
+    <string name="toast_focus_unconfirmed">相机未确认对焦，请检查连接</string>
+    <string name="toast_param_write_failed_timeout">%1$s %2$s 写入超时，已恢复相机值</string>
+    <string name="toast_zoom_failed">变焦写入失败，已恢复相机值</string>
+
+    <!-- 参数名（写失败 Toast/回滚提示） -->
+    <string name="param_iso">ISO</string>
+    <string name="param_wb">白平衡</string>
+    <string name="param_tint">色调</string>
+    <string name="param_shutter">快门</string>
+    <string name="param_focus">对焦</string>
+    <string name="param_ev">曝光补偿</string>
+    <string name="param_stabilization">防抖</string>
+    <string name="param_aperture">光圈</string>
+    <string name="param_light">补光灯</string>
+    <string name="param_ae_pref">自动曝光偏好</string>
+
+    <!-- 返回键语义（P0-1） -->
+    <string name="toast_back_recording">正在录制，请先停止录制</string>
+    <string name="toast_back_confirm_title">断开并退出？</string>
+    <string name="toast_back_confirm_msg">当前正在连接相机，退出将断开连接。</string>
+    <string name="common_cancel">取消</string>
+    <string name="common_confirm">确认</string>
+    <string name="common_disconnect_exit">断开并退出</string>
+
+    <!-- 诊断页/导出标签（P1-15） -->
+    <string name="diag_platform">系统</string>
+    <string name="diag_decode_path">解码路径</string>
+    <string name="diag_compat">兼容路径</string>
+
+    <!-- 前台服务启动失败提示（Android 专有 x_ 前缀；P1-15） -->
+    <string name="x_fgs_failed">前台服务启动失败，监看将在前台继续</string>
+    <!-- 斑马双阈值（P2-2）：中/肤色阈值开关（Android 专有 x_ 前缀） -->
+    <string name="x_zebra_mid">中/肤色阈值</string>
+    <string name="x_peaking_mix">强度</string>
+</resources>

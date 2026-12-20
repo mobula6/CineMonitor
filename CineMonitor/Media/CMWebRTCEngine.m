@@ -283,7 +283,17 @@ static int dtls_queue_pop(CMDTLSQueue *q, uint8_t *out, size_t maxLen) {
     return (int)n;
 }
 
-static int cm_usrsctp_global_refs = 0;
+static dispatch_once_t cm_sctp_once;
+// AF_CONN uses the opaque address as part of the association identity. A camera
+// restart must not reuse the previous association's address or its callbacks.
+static NSMapTable<NSNumber *, CMWebRTCEngine *> *cm_sctp_owners;
+static uintptr_t cm_next_sctp_address;
+
+static CMWebRTCEngine *CMOwnerForSCTP(void *address) {
+    @synchronized (cm_sctp_owners) {
+        return [cm_sctp_owners objectForKey:@((uintptr_t)address)];
+    }
+}
 
 #endif /* CM_HAS_WEBRTC_DEPS */
 
@@ -349,6 +359,7 @@ static int cm_usrsctp_global_refs = 0;
     uint64_t _diagMqSamples;
     double   _diagMqWaitSumMs;
     double   _diagMqWaitMaxMs;
+    uint64_t _lastVideoArrivalUs, _maxVideoGapUs;
     uint32_t _diagMaxPending;
     uint32_t _diagMaxAuBytes;
     uint64_t _diagAuBytesSum;
@@ -401,6 +412,7 @@ static int cm_usrsctp_global_refs = 0;
 
     struct socket *_sctpSock;
     BOOL _sctpRegistered;
+    void *_sctpAddress;
 #endif
 }
 @property (nonatomic, readwrite) CMWebRTCState state;
@@ -515,7 +527,7 @@ static int cm_mbedtls_export_keys_ext_cb(void *p_expkey,
 static int cm_usrsctp_send_cb(void *addr, void *buffer, size_t length, uint8_t tos, uint8_t set_df) {
     (void)tos;
     (void)set_df;
-    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)addr;
+    CMWebRTCEngine *engine = CMOwnerForSCTP(addr);
     if (!engine || !engine->_dtlsConnected) {
         return 0;
     }
@@ -545,8 +557,8 @@ static int cm_usrsctp_recv_cb(struct socket *sock,
                               void *ulp_info) {
     (void)sock;
     (void)addr;
-    CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)ulp_info;
-    if (!data || datalen == 0) {
+    CMWebRTCEngine *engine = CMOwnerForSCTP(ulp_info);
+    if (!engine || !data || datalen == 0) {
         free(data);
         return 1;
     }
@@ -603,6 +615,7 @@ static void cm_juice_state_cb(juice_agent_t *agent, juice_state_t state, void *u
     (void)agent;
     CMWebRTCEngine *engine = (__bridge CMWebRTCEngine *)user_ptr;
     dispatch_async(engine->_mediaQueue, ^{
+        if (engine->_juice != agent) return;
         if (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) {
             if (engine.state < CMWebRTCStateICEConnected) {
                 [engine notifyStateChange:CMWebRTCStateICEConnected error:nil];
@@ -638,6 +651,7 @@ static void cm_juice_recv_cb(juice_agent_t *agent, const char *data, size_t size
     uint64_t enqueueUs = cm_webrtc_now_us();
     NSData *pkt = [NSData dataWithBytes:data length:size];
     dispatch_async(engine->_mediaQueue, ^{
+        if (engine->_juice != agent) return;
         [engine handleIncomingUDPPacket:(const uint8_t *)pkt.bytes length:pkt.length enqueueUs:enqueueUs];
     });
 }
@@ -651,7 +665,8 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _mediaQueue = dispatch_queue_create("com.cinemonitor.webrtc.media", DISPATCH_QUEUE_SERIAL);
+        _mediaQueue = dispatch_queue_create("com.cinemonitor.webrtc.media",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         dispatch_queue_set_specific(_mediaQueue, kCMMediaQueueKey, kCMMediaQueueKey, NULL);
         dispatch_queue_attr_t decAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                QOS_CLASS_USER_INTERACTIVE,
@@ -708,11 +723,12 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 
         // Runtime A/B configuration via environment variables
         NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
-        uint32_t reorderSlots = 64;
+        uint32_t reorderSlots = 128;
         uint32_t reorderMs    = 40;
         if (env[@"CM_REORDER_SLOTS"].length > 0) reorderSlots = (uint32_t)env[@"CM_REORDER_SLOTS"].intValue;
         if (env[@"CM_REORDER_MS"].length > 0)    reorderMs    = (uint32_t)env[@"CM_REORDER_MS"].intValue;
         cm_h265_depack_configure(_h265Depack, reorderSlots, reorderMs);
+        cm_h265_depack_enable_repair(_h265Depack, !env[@"CM_REORDER_MS"] && !env[@"CM_REORDER_SLOTS"]);
 
         if (env[@"CM_BP_MAX_PENDING"].length > 0) {
             int v = env[@"CM_BP_MAX_PENDING"].intValue;
@@ -780,12 +796,14 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
     _localFingerprint = @"00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
 
 #if CM_HAS_WEBRTC_DEPS
-    srtp_init();
-    if (cm_usrsctp_global_refs == 0) {
+    // The libraries own process-global state. Reinitializing while a closed SCTP
+    // association is still draining can strand the next session.
+    dispatch_once(&cm_sctp_once, ^{
+        srtp_init();
+        cm_sctp_owners = [NSMapTable strongToWeakObjectsMapTable];
         usrsctp_init(0, cm_usrsctp_send_cb, NULL);
         usrsctp_sysctl_set_sctp_ecn_enable(0);
-    }
-    cm_usrsctp_global_refs++;
+    });
 
     if (![self setupSelfSignedRSACertificateWithError:error]) {
         [self diagEmitEvent:@"[DIAG_EVT] peer_prepare_cert_failed"];
@@ -868,6 +886,13 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 }
 
 - (BOOL)sendDataChannelData:(NSData *)data isBinary:(BOOL)isBinary {
+    // Keep SCTP sends on the same serial queue as receive and teardown.
+    __block BOOL sent = NO;
+    [self runOnMediaQueueSync:^{ sent = [self sendOnMediaQueue:data binary:isBinary]; }];
+    return sent;
+}
+
+- (BOOL)sendOnMediaQueue:(NSData *)data binary:(BOOL)isBinary {
 #if CM_HAS_WEBRTC_DEPS
     if (!_dataChannelOpen || !_sctpSock || data.length == 0) {
         return NO;
@@ -887,10 +912,16 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 }
 
 - (void)closeDataChannel {
+    [self runOnMediaQueueSync:^{ [self releaseDataChannel]; }];
+}
+
+- (void)releaseDataChannel {
     BOOL wasOpen = _dataChannelOpen;
     _dataChannelOpen = NO;
 #if CM_HAS_WEBRTC_DEPS
     if (_sctpSock) {
+        struct linger abortOnClose = {1, 0};
+        usrsctp_setsockopt(_sctpSock, SOL_SOCKET, SO_LINGER, &abortOnClose, sizeof(abortOnClose));
         usrsctp_close(_sctpSock);
         _sctpSock = NULL;
     }
@@ -904,6 +935,11 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 }
 
 - (void)closePeerConnection {
+    [self runOnMediaQueueSync:^{ [self releasePeerResources]; }];
+}
+
+- (void)releasePeerResources {
+    _dtlsConnected = NO;
     if (_statsTimer) {
         dispatch_source_cancel(_statsTimer);
         _statsTimer = nil;
@@ -921,7 +957,11 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
 
 #if CM_HAS_WEBRTC_DEPS
     if (_sctpRegistered) {
-        usrsctp_deregister_address((__bridge void *)self);
+        @synchronized (cm_sctp_owners) {
+            [cm_sctp_owners removeObjectForKey:@((uintptr_t)_sctpAddress)];
+        }
+        usrsctp_deregister_address(_sctpAddress);
+        _sctpAddress = NULL;
         _sctpRegistered = NO;
     }
     if (_srtpIn) {
@@ -947,12 +987,13 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         juice_destroy(_juice);
         _juice = NULL;
     }
-    if (cm_usrsctp_global_refs > 0) {
-        cm_usrsctp_global_refs--;
-        if (cm_usrsctp_global_refs == 0) {
-            usrsctp_finish();
-        }
-    }
+    memset(&_dtlsRxQueue, 0, sizeof(_dtlsRxQueue));
+    _srtpKeysExported = NO;
+    _remoteVideoSSRC = 0;
+    _videoPayloadType = _audioPayloadType = -1;
+    _activeVideoCodec = CMMediaVideoCodecUnknown;
+    _primaryAppMid = nil;
+    _sdpAnswerVersion = 0;
 #endif
 
     if (_hevcDumpFile) {
@@ -1046,7 +1087,7 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
             [self diagEmitEvent:[NSString stringWithFormat:@"[DIAG_EVT] sdp_offer_received sections=%d activeVideoIdx=%d codec=%ld", parsed.sectionCount, activeVideoIdx, (long)self->_activeVideoCodec]];
         }
         if (activeVideoIdx >= 0) {
-            CMParsedMediaSection *vsec = &parsed.sections[activeVideoIdx];
+            const CMParsedMediaSection *vsec = &parsed.sections[activeVideoIdx];
             self->_lastRenegotiationMs = nowMs;
             self->_diagDecoderResets++;
             self->_remoteVideoSSRC = 0;
@@ -1388,6 +1429,8 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         pipe.srtpFail              = strongSelf->_dbgSrtpFail;
         pipe.rtpVideoRx            = strongSelf->_dbgVideoRtpRx;
         pipe.rtpSeqGaps            = dstat.rtp_seq_gaps;
+        pipe.rtpLate = dstat.late_packets;
+        pipe.rtpRescued = dstat.rescued_runs;
         pipe.rtpReordered          = dstat.rtp_reordered;
         pipe.rtpDuplicates         = dstat.rtp_duplicates;
         pipe.rtpSeqWraps           = dstat.rtp_seq_wraps;
@@ -1498,6 +1541,8 @@ static void * const kCMMediaQueueKey = (void *)&kCMMediaQueueKey;
         snap.mediaQueueSamples = self->_diagMqSamples;
         snap.mediaQueueWaitAvgMs = (self->_diagMqSamples > 0) ? (self->_diagMqWaitSumMs / (double)self->_diagMqSamples) : 0.0;
         snap.mediaQueueWaitMaxMs = self->_diagMqWaitMaxMs;
+        snap.videoArrivalGapMaxMs = self->_maxVideoGapUs / 1000.0;
+        self->_maxVideoGapUs = 0;
         snap.lastSsrc = self->_diagLastSsrc;
         snap.lastSeq = self->_diagLastSeq;
         snap.lastVideoPt = self->_diagLastVideoPt;
@@ -1720,11 +1765,15 @@ fail:
 
 - (void)initSCTPOverDTLS {
     if (_sctpSock) return;
-    usrsctp_register_address((__bridge void *)self);
+    @synchronized (cm_sctp_owners) {
+        _sctpAddress = (void *)(++cm_next_sctp_address);
+        [cm_sctp_owners setObject:self forKey:@((uintptr_t)_sctpAddress)];
+    }
+    usrsctp_register_address(_sctpAddress);
     _sctpRegistered = YES;
 
     _sctpSock = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP,
-                               cm_usrsctp_recv_cb, NULL, 0, (__bridge void *)self);
+                               cm_usrsctp_recv_cb, NULL, 0, _sctpAddress);
     if (!_sctpSock) return;
 
     usrsctp_set_non_blocking(_sctpSock, 1);
@@ -1742,8 +1791,11 @@ fail:
     struct sockaddr_conn sconn = {0};
     sconn.sconn_family = AF_CONN;
     sconn.sconn_port   = htons(5000);
-    sconn.sconn_addr   = (__bridge void *)self;
-    usrsctp_bind(_sctpSock, (struct sockaddr *)&sconn, sizeof(sconn));
+    sconn.sconn_addr   = _sctpAddress;
+    if (usrsctp_bind(_sctpSock, (struct sockaddr *)&sconn, sizeof(sconn)) < 0) {
+        [self notifyStateChange:CMWebRTCStateFailed error:nil];
+        return;
+    }
 
     if (_isDTLSClient) {
         usrsctp_connect(_sctpSock, (struct sockaddr *)&sconn, sizeof(sconn));
@@ -1774,7 +1826,7 @@ fail:
             uint8_t plain[4096];
             int n = mbedtls_ssl_read(&_ssl, plain, sizeof(plain));
             if (n > 0 && _sctpSock) {
-                usrsctp_conninput((__bridge void *)self, plain, (size_t)n, 0);
+                usrsctp_conninput(_sctpAddress, plain, (size_t)n, 0);
             }
         }
         return;
@@ -1855,9 +1907,14 @@ fail:
                 _renegotiationNeedsPLI = NO;
                 [self onRequestPLIForSSRC:hdr.ssrc];
             }
+            // Timestamp at the UDP callback, before dispatch. Queue contention
+            // must not count against the packet reorder deadline.
+            if (_lastVideoArrivalUs && enqueueUs > _lastVideoArrivalUs)
+                _maxVideoGapUs = MAX(_maxVideoGapUs, enqueueUs - _lastVideoArrivalUs);
+            _lastVideoArrivalUs = enqueueUs;
             _videoBytesInWindow += (uint64_t)pktLen;
             if (_activeVideoCodec == CMMediaVideoCodecHEVC) {
-                cm_h265_depack_push_rtp(_h265Depack, mutableBuf, (size_t)pktLen, cm_webrtc_now_ms());
+                cm_h265_depack_push_rtp(_h265Depack, mutableBuf, (size_t)pktLen, enqueueUs ? enqueueUs / 1000 : cm_webrtc_now_ms());
             } else if (_activeVideoCodec == CMMediaVideoCodecH264) {
                 cm_h264_depack_push_rtp(_h264Depack, mutableBuf, (size_t)pktLen, cm_webrtc_now_ms());
             }

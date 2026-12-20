@@ -1,5 +1,6 @@
 package com.dsh.cinemonitor.render
 
+import android.graphics.RectF
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -229,11 +230,13 @@ class RenderMathTest {
             sMinY = minOf(sMinY, safe[i + 1]); sMaxY = maxOf(sMaxY, safe[i + 1])
             i += 2
         }
-        // inset 5%：x 50..950，y 30..570，描边居中 ±1px
+        // 契约 §1.4：视频尺寸未知（videoAspect=0）→ 可见区域 = 视口 1000×600；
+        // 默认安全框 16:9 / 90%：base 内接 16:9 = 1000×562.5，×0.9 = 900×506.25 居中
+        // x 50..950，y 46.875..553.125；描边居中 ±1px（density=2 → 线宽 2px）
         assertEquals(49f, sMinX, 1e-3f)
         assertEquals(951f, sMaxX, 1e-3f)
-        assertEquals(29f, sMinY, 1e-3f)
-        assertEquals(571f, sMaxY, 1e-3f)
+        assertEquals(45.875f, sMinY, 1e-3f)
+        assertEquals(554.125f, sMaxY, 1e-3f)
     }
 
     @Test
@@ -332,6 +335,328 @@ class RenderMathTest {
         val (cx, cy) = RenderMath.normalizedTouch(2000f, 800f, 1000f, 600f)
         assertEquals(1f, cx, 0f)
         assertEquals(1f, cy, 0f)
+    }
+
+    // ------------------------------------------------------------------
+    // P1-9 纯净模式 contain 全屏视口 / P1-11 安全框几何（契约 §1.4 / §1.5 / §8）
+    // ------------------------------------------------------------------
+
+    private fun assertGuideRect(r: GuideRect, l: Float, t: Float, rgt: Float, b: Float, tol: Float = 0.05f) {
+        assertEquals("left", l, r.left, tol)
+        assertEquals("top", t, r.top, tol)
+        assertEquals("right", rgt, r.right, tol)
+        assertEquals("bottom", b, r.bottom, tol)
+    }
+
+    @Test
+    fun cleanFeedContainFullscreenMatePadAndIpad() {
+        // 纯净模式全屏视口矩形
+        assertGuideRect(RenderMath.cleanFeedViewportRect(2000f, 1200f), 0f, 0f, 2000f, 1200f, 0f)
+        assertGuideRect(RenderMath.cleanFeedViewportRect(1112f, 834f), 0f, 0f, 1112f, 834f, 0f)
+
+        // MatePad 2000×1200px：16:9 可见 2000×1125 居中（上下各 37.5px 黑边，左右 0）
+        val m16 = RenderMath.aspectFitGuideRect(2000f, 1200f, 16f / 9f)
+        assertGuideRect(m16, 0f, 37.5f, 2000f, 1162.5f, 0.05f)
+        assertEquals(2000f, m16.width, 0.05f)
+        assertEquals(1125f, m16.height, 0.05f)
+
+        // 2000×1200 下 2.39:1 可见 2000×836.8px
+        val m239 = RenderMath.aspectFitGuideRect(2000f, 1200f, 2.39f)
+        val h239 = 2000f / 2.39f
+        assertGuideRect(m239, 0f, (1200f - h239) * 0.5f, 2000f, (1200f + h239) * 0.5f, 0.1f)
+        assertEquals(836.8f, m239.height, 0.1f)
+
+        // 2000×1200 下 9:16 竖屏 → 左右黑边：可见 675×1200
+        val m916 = RenderMath.aspectFitGuideRect(2000f, 1200f, 9f / 16f)
+        assertGuideRect(m916, 662.5f, 0f, 1337.5f, 1200f, 0.05f)
+
+        // 2000×1200 下 4:3 → 可见 1600×1200
+        val m43 = RenderMath.aspectFitGuideRect(2000f, 1200f, 4f / 3f)
+        assertGuideRect(m43, 200f, 0f, 1800f, 1200f, 0.05f)
+
+        // iPad 1112×834pt：16:9 可见 1112×625.5pt（上下各 104.25pt），左右 0
+        val i16 = RenderMath.aspectFitGuideRect(1112f, 834f, 16f / 9f)
+        assertGuideRect(i16, 0f, 104.25f, 1112f, 729.75f, 0.05f)
+        assertEquals(625.5f, i16.height, 0.05f)
+
+        // 1112×834pt 下 2.39:1 可见 1112×465.3pt
+        val i239 = RenderMath.aspectFitGuideRect(1112f, 834f, 2.39f)
+        val ih239 = 1112f / 2.39f
+        assertGuideRect(i239, 0f, (834f - ih239) * 0.5f, 1112f, (834f + ih239) * 0.5f, 0.1f)
+        assertEquals(465.3f, i239.height, 0.1f)
+
+        // 1112×834pt 下 9:16 可见 469.125×834；4:3 恰好铺满 1112×834
+        val i916 = RenderMath.aspectFitGuideRect(1112f, 834f, 9f / 16f)
+        assertGuideRect(i916, 321.4375f, 0f, 790.5625f, 834f, 0.05f)
+        val i43 = RenderMath.aspectFitGuideRect(1112f, 834f, 4f / 3f)
+        assertGuideRect(i43, 0f, 0f, 1112f, 834f, 0.02f)
+
+        // 视频尺寸未知（videoAspect <= 0 / NaN）→ 可见区域 = 整个视口
+        assertGuideRect(RenderMath.aspectFitGuideRect(2000f, 1200f, 0f), 0f, 0f, 2000f, 1200f, 0f)
+        assertGuideRect(RenderMath.aspectFitGuideRect(2000f, 1200f, Float.NaN), 0f, 0f, 2000f, 1200f, 0f)
+
+        // 旋转 90° 交换有效宽高（9:16 视频旋转后变成 16:9 可见）
+        assertEquals(9f / 16f, RenderMath.effectiveVideoAspect(1920f, 1080f, VideoRotation.ROTATION_90), 1e-5f)
+        assertEquals(16f / 9f, RenderMath.effectiveVideoAspect(1920f, 1080f, VideoRotation.ROTATION_0), 1e-5f)
+        val rotated = RenderMath.visibleVideoRect(2000f, 1200f, 1920f, 1080f, VideoRotation.ROTATION_90)
+        assertGuideRect(rotated, 662.5f, 0f, 1337.5f, 1200f, 0.05f)
+    }
+
+    @Test
+    fun cleanFeedConfigDisablesAuxAndKeepsLutAndTransform() {
+        val full = RenderConfig(
+            peakingEnabled = true,
+            peakingMix = 0.75f,
+            zebraEnabled = true,
+            zebraMidEnabled = true,
+            falseColorEnabled = true,
+            frameGuideAspect = FrameGuideAspect.RATIO_239,
+            frameMatteOpacity = 1f,
+            ruleOfThirdsEnabled = true,
+            centerCrossEnabled = true,
+            safeAreaEnabled = true,
+            safeAreaAspectNum = 4,
+            safeAreaAspectDen = 3,
+            safeAreaWidthPercent = 80f,
+            lutEnabled = true,
+            rotation = VideoRotation.ROTATION_90,
+            mirrorHorizontal = true,
+            flipVertical = true,
+            zoomScale = 2f,
+            panOffsetX = 0.1f,
+            panOffsetY = -0.2f,
+            scopeMode = ScopeMode.HISTOGRAM_RGB,
+            isRecording = true,
+            isFullRangeYuv = true,
+        )
+        val clean = RenderMath.cleanConfig(full)
+        assertFalse(clean.peakingEnabled)
+        assertFalse(clean.zebraEnabled)
+        assertFalse(clean.zebraMidEnabled)
+        assertFalse(clean.falseColorEnabled)
+        assertEquals(FrameGuideAspect.NONE, clean.frameGuideAspect)
+        assertFalse(clean.ruleOfThirdsEnabled)
+        assertFalse(clean.centerCrossEnabled)
+        assertFalse(clean.safeAreaEnabled)
+        assertEquals(ScopeMode.OFF, clean.scopeMode)
+        // 保留：LUT 与画面变换（旋转/镜像/翻转/缩放/平移）及瞬态状态
+        assertTrue(clean.lutEnabled)
+        assertEquals(VideoRotation.ROTATION_90, clean.rotation)
+        assertTrue(clean.mirrorHorizontal)
+        assertTrue(clean.flipVertical)
+        assertEquals(2f, clean.zoomScale, 0f)
+        assertEquals(0.1f, clean.panOffsetX, 0f)
+        assertEquals(-0.2f, clean.panOffsetY, 0f)
+        assertEquals(0.75f, clean.peakingMix, 0f)
+        assertEquals(4, clean.safeAreaAspectNum)
+        assertEquals(3, clean.safeAreaAspectDen)
+        assertEquals(80f, clean.safeAreaWidthPercent, 0f)
+        assertTrue(clean.isRecording)
+        assertTrue(clean.isFullRangeYuv)
+        // 原配置不被修改
+        assertTrue(full.peakingEnabled)
+        assertTrue(full.safeAreaEnabled)
+        assertEquals(FrameGuideAspect.RATIO_239, full.frameGuideAspect)
+    }
+
+    @Test
+    fun buildUvTransformForVideoSizeMatchesCleanContainAndZoomPan() {
+        val m = RenderMath.buildUvTransformForVideoSize(2000f, 1200f, 1920f, 1080f)
+        val direct = RenderMath.buildUvTransform(1920f, 1080f, 2000f, 1200f, RenderConfig.DEFAULT)
+        assertEquals(direct.size, m.size)
+        for (i in m.indices) assertEquals("m[$i]", direct[i], m[i], 1e-6f)
+
+        // 16:9 视频进全屏 2000×1200：fitY = (16/9)/(5/3) = 16/15；
+        // apply 返回 centered 输出（videoUV = out + 0.5）→ 屏幕顶部 videoUV.y = -0.5*fitY+0.5 = -1/30
+        val (topX, topY) = apply(m, 0f, -0.5f)
+        assertEquals(0f, topX, 1e-5f)
+        assertEquals(-0.5f * (16f / 15f), topY, 1e-5f)
+        assertEquals(-0.5f * (16f / 15f) + 0.5f, topY + 0.5f, 1e-5f)
+        // 与 aspectFitGuideRect 的可见矩形上边 37.5px 一致：uv=0 处屏幕像素比例 = 0.5 - 0.5/fitY
+        val visibleTopFrac = 0.5f - 0.5f / (16f / 15f)
+        assertEquals(37.5f / 1200f, visibleTopFrac, 1e-5f)
+        // 可见边界处 videoUV.y = 0：屏幕 y（centered）= -0.5/fitY → 像素比例 = 0.5 + (-0.5/fitY) = 37.5/1200
+        assertEquals(37.5f / 1200f, 0.5f + (-0.5f / (16f / 15f)), 1e-5f)
+        assertTrue("屏幕顶部 videoUV.y < 0 → 上下黑边", topY + 0.5f < 0f)
+
+        // 叠加 zoom/pan（5 参重载）：AspectFit 后缩放 2x 与平移
+        val cfg = RenderConfig.DEFAULT.copy(zoomScale = 2f, panOffsetX = 0.1f, panOffsetY = -0.2f)
+        val mz = RenderMath.buildUvTransformForVideoSize(2000f, 1200f, 1920f, 1080f, cfg)
+        val (cx, cy) = apply(mz, 0f, 0f)
+        assertEquals(0.1f, cx, 1e-5f)
+        assertEquals(-0.2f, cy, 1e-5f)
+        val (px, py) = apply(mz, 0.25f, 0.25f)
+        // fitX=1（view 更窄/等宽），zoom=2 → sx=0.5；fitY=16/15 → sy=0.53333
+        assertEquals(0.25f * 0.5f + 0.1f, px, 1e-5f)
+        assertEquals(0.25f * (16f / 15f) * 0.5f - 0.2f, py, 1e-5f)
+    }
+
+    @Test
+    fun safeAreaRectContractExamples() {
+        // 视口 1112×626，视频 16:9 → visibleRect = 1112×625.5（居中，上下各 0.25）
+        val visible16 = RenderMath.aspectFitGuideRect(1112f, 626f, 16f / 9f)
+        assertEquals(0.25f, visible16.top, 1e-4f)
+        assertEquals(625.5f, visible16.height, 0.05f)
+
+        // 默认 16:9 / 90% → 1000.8×562.95 居中（水平边距 55.6pt，垂直边距 31.525pt）
+        val safe = RenderMath.safeAreaGuideRect(visible16, 16, 9, 90f)
+        assertEquals(1000.8f, safe.width, 0.02f)
+        assertEquals(562.95f, safe.height, 0.02f)
+        assertGuideRect(safe, 55.6f, 31.525f, 1056.4f, 594.475f, 0.02f)
+        assertEquals(55.6f, safe.left, 0.02f)
+        assertEquals(1112f - safe.right, 55.6f, 0.02f)
+
+        // 视频 2.39 → visibleRect = 1112×465.3；安全框 16:9 → base 827.2×465.3 → ×0.9 = 744.5×418.8
+        val visible239 = RenderMath.aspectFitGuideRect(1112f, 626f, 2.39f)
+        assertEquals(465.3f, visible239.height, 0.1f)
+        val safe239 = RenderMath.safeAreaGuideRect(visible239, 16, 9, 90f)
+        assertEquals(744.5f, safe239.width, 0.15f)
+        assertEquals(418.8f, safe239.height, 0.15f)
+        assertEquals(1112f * 0.5f, safe239.left + safe239.width * 0.5f, 0.05f)
+        assertEquals(626f * 0.5f, safe239.top + safe239.height * 0.5f, 0.05f)
+        // 安全框不超出视频可见区域
+        assertTrue(safe239.left >= visible239.left - 0.01f)
+        assertTrue(safe239.right <= visible239.right + 0.01f)
+        assertTrue(safe239.top >= visible239.top - 0.01f)
+        assertTrue(safe239.bottom <= visible239.bottom + 0.01f)
+
+        // 跟随画面（num=0, den=1）→ 可见区域 × 0.9
+        val follow16 = RenderMath.safeAreaGuideRect(visible16, 0, 1, 90f)
+        assertEquals(1000.8f, follow16.width, 0.05f)
+        assertEquals(562.95f, follow16.height, 0.05f)
+        val follow239 = RenderMath.safeAreaGuideRect(visible239, 0, 1, 90f)
+        assertEquals(1112f * 0.9f, follow239.width, 0.15f)
+        assertEquals(465.3f * 0.9f, follow239.height, 0.15f)
+
+        // 宽度 50% / 100% 边界（16:9 视频，默认 16:9 比例）
+        val half = RenderMath.safeAreaGuideRect(visible16, 16, 9, 50f)
+        assertEquals(556f, half.width, 0.05f)
+        assertEquals(312.75f, half.height, 0.05f)
+        assertGuideRect(half, 278f, 156.625f, 834f, 469.375f, 0.05f)
+        val full = RenderMath.safeAreaGuideRect(visible16, 16, 9, 100f)
+        assertEquals(1112f, full.width, 0.05f)
+        assertEquals(625.5f, full.height, 0.05f)
+        assertEquals(0.25f, full.top, 0.05f)
+
+        // 越界宽度规整：<50 → 50；>100 → 100；NaN → 90
+        assertGuideRect(RenderMath.safeAreaGuideRect(visible16, 16, 9, 10f), half.left, half.top, half.right, half.bottom, 0.05f)
+        assertGuideRect(RenderMath.safeAreaGuideRect(visible16, 16, 9, 150f), full.left, full.top, full.right, full.bottom, 0.05f)
+        assertGuideRect(RenderMath.safeAreaGuideRect(visible16, 16, 9, Float.NaN), safe.left, safe.top, safe.right, safe.bottom, 0.05f)
+
+        // Android RectF 冻结签名与纯 Kotlin 版本一致（仅读取字段，可在 JVM mockable android.jar 运行）
+        val visibleRf = RenderMath.aspectFitRect(1112f, 626f, 16f / 9f)
+        assertEquals(0f, visibleRf.left, 1e-4f)
+        assertEquals(0.25f, visibleRf.top, 1e-4f)
+        assertEquals(1112f, visibleRf.right, 1e-4f)
+        assertEquals(625.75f, visibleRf.bottom, 1e-4f)
+        val safeRf = RenderMath.safeAreaRect(visibleRf, 16, 9, 90f)
+        assertEquals(55.6f, safeRf.left, 0.02f)
+        assertEquals(31.525f, safeRf.top, 0.02f)
+        assertEquals(1056.4f, safeRf.right, 0.02f)
+        assertEquals(594.475f, safeRf.bottom, 0.02f)
+    }
+
+    @Test
+    fun safeAreaRectPresetsAndSanitize() {
+        val visible = RenderMath.aspectFitGuideRect(1112f, 626f, 16f / 9f) // 1112×625.5
+
+        // 1:1 → base 625.5×625.5 × 0.9
+        val sq = RenderMath.safeAreaGuideRect(visible, 1, 1, 90f)
+        assertEquals(562.95f, sq.width, 0.05f)
+        assertEquals(562.95f, sq.height, 0.05f)
+
+        // 4:3 → base 834×625.5 × 0.9
+        val r43 = RenderMath.safeAreaGuideRect(visible, 4, 3, 90f)
+        assertEquals(750.6f, r43.width, 0.05f)
+        assertEquals(562.95f, r43.height, 0.05f)
+
+        // 9:16 → base 351.84×625.5 × 0.9
+        val r916 = RenderMath.safeAreaGuideRect(visible, 9, 16, 90f)
+        assertEquals(625.5f * 9f / 16f * 0.9f, r916.width, 0.05f)
+        assertEquals(562.95f, r916.height, 0.05f)
+
+        // 2.39:1 (239,100) → base 1112×465.27 × 0.9
+        val r239 = RenderMath.safeAreaGuideRect(visible, 239, 100, 90f)
+        assertEquals(1000.8f, r239.width, 0.05f)
+        assertEquals(1112f / 2.39f * 0.9f, r239.height, 0.1f)
+
+        // 2.00:1 / 1.85:1
+        val r200 = RenderMath.safeAreaGuideRect(visible, 2, 1, 90f)
+        assertEquals(1000.8f, r200.width, 0.05f)
+        assertEquals(1112f / 2f * 0.9f, r200.height, 0.1f)
+        val r185 = RenderMath.safeAreaGuideRect(visible, 185, 100, 90f)
+        assertEquals(1000.8f, r185.width, 0.05f)
+        assertEquals(1112f / 1.85f * 0.9f, r185.height, 0.1f)
+
+        // 自定义 5:4 → base 781.875×625.5 × 0.9
+        val r54 = RenderMath.safeAreaGuideRect(visible, 5, 4, 90f)
+        assertEquals(625.5f * 5f / 4f * 0.9f, r54.width, 0.05f)
+        assertEquals(562.95f, r54.height, 0.05f)
+
+        // 合法性规整：num < 0 → 0（跟随画面）；den <= 0 → 1；num > 0 && den <= 0 时 den=1
+        val negNum = RenderMath.safeAreaGuideRect(visible, -3, 0, 90f)
+        assertEquals(1000.8f, negNum.width, 0.05f)
+        assertEquals(562.95f, negNum.height, 0.05f)
+        val zeroDen = RenderMath.safeAreaGuideRect(visible, 16, 0, 90f)
+        assertEquals(1000.8f, zeroDen.width, 0.05f)
+        assertEquals(1112f / 16f * 0.9f, zeroDen.height, 0.05f)
+        val negDen = RenderMath.safeAreaGuideRect(visible, 16, -2, 90f)
+        assertEquals(zeroDen.width, negDen.width, 1e-4f)
+        assertEquals(zeroDen.height, negDen.height, 1e-4f)
+
+        // 退化可见区域（0 宽/高）→ 安全框退化为 0 尺寸，不产生 NaN/负尺寸
+        val degenerate = RenderMath.safeAreaGuideRect(GuideRect(10f, 10f, 10f, 10f), 16, 9, 90f)
+        assertEquals(0f, degenerate.width, 1e-5f)
+        assertEquals(0f, degenerate.height, 1e-5f)
+        assertFalse(degenerate.left.isNaN())
+        assertFalse(degenerate.top.isNaN())
+    }
+
+    @Test
+    fun buildGuideTrianglesSafeAreaUsesVisibleVideoRect() {
+        val cfg = RenderConfig.DEFAULT.copy(safeAreaEnabled = true) // 16:9 / 90%
+        // 1112×626 视口 + 16:9 视频 → 安全框 1000.8×562.95 居中；1px 描边向外扩 0.5（density=1）
+        val tris16 = RenderMath.buildGuideTriangles(1112f, 626f, cfg, 1f, videoAspect = 16f / 9f)
+        assertEquals(48, tris16.size)
+        val b16 = bounds(tris16)
+        assertEquals(55.1f, b16[0], 0.05f)
+        assertEquals(31.025f, b16[1], 0.05f)
+        assertEquals(1056.9f, b16[2], 0.05f)
+        assertEquals(594.975f, b16[3], 0.05f)
+
+        // 2.39:1 视频 → 安全框基于可见 1112×465.3，不超出可见区域
+        val tris239 = RenderMath.buildGuideTriangles(1112f, 626f, cfg, 1f, videoAspect = 2.39f)
+        val b239 = bounds(tris239)
+        assertEquals(1112f / 2.39f * 16f / 9f * 0.9f, b239[2] - b239[0] - 1f, 0.2f)
+        assertEquals(1112f / 2.39f * 0.9f, b239[3] - b239[1] - 1f, 0.2f)
+        assertEquals(556f, (b239[0] + b239[2]) * 0.5f, 0.05f)
+        assertEquals(313f, (b239[1] + b239[3]) * 0.5f, 0.05f)
+
+        // 未知视频尺寸（默认 videoAspect=0）→ 可见区域 = 视口
+        val trisUnknown = RenderMath.buildGuideTriangles(1112f, 626f, cfg, 1f)
+        val bUnknown = bounds(trisUnknown)
+        assertEquals(1112f * 0.9f, bUnknown[2] - bUnknown[0] - 1f, 0.1f)
+
+        // 跟随画面（0/1）+ 宽度 50%：基于可见 1112×625.5 × 0.5 = 556×312.75
+        val followCfg = cfg.copy(safeAreaAspectNum = 0, safeAreaAspectDen = 1, safeAreaWidthPercent = 50f)
+        val bFollow = bounds(RenderMath.buildGuideTriangles(1112f, 626f, followCfg, 1f, videoAspect = 16f / 9f))
+        assertEquals(556f, bFollow[2] - bFollow[0] - 1f, 0.1f)
+        assertEquals(312.75f, bFollow[3] - bFollow[1] - 1f, 0.1f)
+    }
+
+    /** 返回三角形顶点包围盒 [minX, minY, maxX, maxY]。 */
+    private fun bounds(tris: FloatArray): FloatArray {
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var i = 0
+        while (i < tris.size) {
+            minX = minOf(minX, tris[i]); maxX = maxOf(maxX, tris[i])
+            minY = minOf(minY, tris[i + 1]); maxY = maxOf(maxY, tris[i + 1])
+            i += 2
+        }
+        return floatArrayOf(minX, minY, maxX, maxY)
     }
 
     private fun assertArrayEqualsTol(expected: FloatArray, actual: FloatArray) {

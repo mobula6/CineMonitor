@@ -21,6 +21,8 @@ object MdnsPacket {
 
     const val MDNS_GROUP = "224.0.0.251"
     const val MDNS_PORT = 5353
+    private const val MAX_RECORD_COUNT = 4096
+    private const val MAX_NAME_BYTES = 4096
 
     data class Record(
         val name: String,
@@ -37,6 +39,8 @@ object MdnsPacket {
         val txtEntries: List<String> = emptyList(),
         // A
         val ipv4: String? = null,
+        /** mDNS 唯一记录（SRV/TXT/A）的 cache-flush 位。 */
+        val cacheFlush: Boolean = false,
     )
 
     data class Message(
@@ -49,7 +53,44 @@ object MdnsPacket {
 
     /** 构造 `_bmd-cam-control._tcp.local` 的 PTR 查询（QU 位置 1 请求单播响应，源端口非 5353 时也能收到应答）。 */
     fun buildPtrQuery(serviceTypeWithDot: String, transactionId: Int): ByteArray {
-        val service = serviceTypeWithDot.trimEnd('.').lowercase(Locale.ROOT)
+        val service = qualifiedServiceName(serviceTypeWithDot)
+        return buildQuestionQuery(service, TYPE_PTR, transactionId, requestUnicast = true)
+    }
+
+    /**
+     * 构造精确实例名的 SRV 查询（QM，transactionId=0），用于 NSD 系统缓存给出旧端口时
+     * 主动刷新该服务的 SRV 记录。只查询单个已知实例，不枚举其它主机。
+     */
+    fun buildSrvQuery(
+        instanceName: String,
+        serviceTypeWithDot: String,
+        transactionId: Int = 0,
+    ): ByteArray {
+        val instance = instanceName.trim().trimEnd('.')
+        require(instance.isNotEmpty()) { "Service instance name is empty" }
+        val suffix = qualifiedServiceName(serviceTypeWithDot)
+        val bareService = suffix.removeSuffix(".local")
+        val lower = instance.lowercase(Locale.ROOT)
+        val fullName = when {
+            lower.endsWith(".$suffix") -> instance
+            lower.endsWith(".$bareService") -> "$instance.local"
+            lower.endsWith(".local") -> instance
+            else -> "$instance.$suffix"
+        }
+        return buildQuestionQuery(fullName, TYPE_SRV, transactionId, requestUnicast = false)
+    }
+
+    private fun qualifiedServiceName(serviceTypeWithDot: String): String {
+        val service = serviceTypeWithDot.trim().trimEnd('.').lowercase(Locale.ROOT)
+        return if (service.endsWith(".local")) service else "$service.local"
+    }
+
+    private fun buildQuestionQuery(
+        fullName: String,
+        type: Int,
+        transactionId: Int,
+        requestUnicast: Boolean,
+    ): ByteArray {
         val out = ByteArrayOutputStream(64)
         // Header: id, flags=0, qd=1, an=0, ns=0, ar=0
         writeU16(out, transactionId and 0xFFFF)
@@ -58,9 +99,9 @@ object MdnsPacket {
         writeU16(out, 0)
         writeU16(out, 0)
         writeU16(out, 0)
-        writeName(out, "$service.local")
-        writeU16(out, TYPE_PTR)
-        writeU16(out, 0x8000 or CLASS_IN) // QU bit: unicast response requested
+        writeName(out, fullName)
+        writeU16(out, type)
+        writeU16(out, if (requestUnicast) 0x8000 or CLASS_IN else CLASS_IN)
         return out.toByteArray()
     }
 
@@ -73,17 +114,19 @@ object MdnsPacket {
         val an = reader.u16() ?: return null
         val ns = reader.u16() ?: return null
         val ar = reader.u16() ?: return null
+        if (qd > reader.remaining() / 5) return null
         // 跳过问题区
         repeat(qd) {
             reader.name() ?: return null
             reader.u16() ?: return null
             reader.u16() ?: return null
         }
-        val records = ArrayList<Record>(an + ns + ar)
-        val total = an + ns + ar
-        repeat(total) {
-            val rec = reader.record() ?: return@repeat
-            records.add(rec)
+        val total = an.toLong() + ns.toLong() + ar.toLong()
+        if (total > MAX_RECORD_COUNT) return null
+        val records = ArrayList<Record>(total.toInt())
+        repeat(total.toInt()) {
+            val record = reader.record() ?: return Message(id, flags, records)
+            records.add(record)
         }
         return Message(id, flags, records)
     }
@@ -97,7 +140,7 @@ object MdnsPacket {
         for (label in name.split('.')) {
             if (label.isEmpty()) continue
             val bytes = label.toByteArray(Charsets.UTF_8)
-            if (bytes.size > 63) return
+            require(bytes.size <= 63) { "DNS label exceeds 63 bytes" }
             out.write(bytes.size)
             out.write(bytes)
         }
@@ -106,6 +149,8 @@ object MdnsPacket {
 
     private class Reader(private val data: ByteArray) {
         private var pos = 0
+
+        fun remaining(): Int = data.size - pos
 
         fun u8(): Int? {
             if (pos >= data.size) return null
@@ -125,38 +170,48 @@ object MdnsPacket {
         }
 
         /** 读取可能带压缩指针的名称；保留原始大小写、去尾点。 */
-        fun name(): String? {
+        fun name(limit: Int = data.size): String? {
+            if (limit > data.size || pos >= limit) return null
             val sb = StringBuilder()
             var cursor = pos
             var jumped = false
-            var guard = 0
+            var nextPos = pos
+            var steps = 0
             var readBytes = 0
+            val visitedPointers = HashSet<Int>()
             while (true) {
-                if (cursor >= data.size || guard++ > 128) return null
+                if (cursor < 0 || cursor >= data.size || steps++ > 128) return null
                 val len = data[cursor].toInt() and 0xFF
                 if (len == 0) {
-                    if (!jumped) pos = cursor + 1
-                    break
+                    if (!jumped) {
+                        if (cursor + 1 > limit) return null
+                        nextPos = cursor + 1
+                    }
+                    pos = nextPos
+                    return sb.toString().trimEnd('.')
                 }
                 if ((len and 0xC0) == 0xC0) {
                     if (cursor + 1 >= data.size) return null
+                    if (!jumped && cursor + 2 > limit) return null
                     val ptr = ((len and 0x3F) shl 8) or (data[cursor + 1].toInt() and 0xFF)
+                    if (ptr >= data.size) return null
                     if (!jumped) {
-                        pos = cursor + 2
+                        nextPos = cursor + 2
                         jumped = true
                     }
+                    if (!visitedPointers.add(cursor)) return null
                     cursor = ptr
                     continue
                 }
                 if ((len and 0xC0) != 0) return null
                 if (cursor + 1 + len > data.size) return null
+                if (!jumped && cursor + 1 + len > limit) return null
                 if (sb.isNotEmpty()) sb.append('.')
                 sb.append(String(data, cursor + 1, len, Charsets.UTF_8))
                 cursor += 1 + len
-                readBytes += 1 + len
-                if (readBytes > 4096) return null
+                readBytes += len + 1
+                if (readBytes > MAX_NAME_BYTES || sb.length > MAX_NAME_BYTES) return null
             }
-            return sb.toString().trimEnd('.')
         }
 
         fun record(): Record? {
@@ -168,20 +223,26 @@ object MdnsPacket {
             if (pos + rdlen > data.size) return null
             val rdStart = pos
             val rdEnd = pos + rdlen
+            val cacheFlush = (cls and 0x8000) != 0
+            val recordClass = cls
             var rec: Record? = null
             when (type) {
                 TYPE_PTR -> {
-                    val target = name()
-                    rec = Record(name, type, cls, ttl, targetName = target)
+                    val target = name(rdEnd) ?: return null
+                    if (pos != rdEnd) return null
+                    rec = Record(name, type, recordClass, ttl, targetName = target, cacheFlush = cacheFlush)
                 }
                 TYPE_SRV -> {
+                    if (rdlen < 7) return null
                     val prio = u16() ?: return null
                     val weight = u16() ?: return null
                     val port = u16() ?: return null
-                    val target = name()
+                    val target = name(rdEnd) ?: return null
+                    if (pos != rdEnd) return null
                     rec = Record(
-                        name, type, cls, ttl,
+                        name, type, recordClass, ttl,
                         targetName = target, srvPort = port, srvPriority = prio, srvWeight = weight,
+                        cacheFlush = cacheFlush,
                     )
                 }
                 TYPE_TXT -> {
@@ -190,22 +251,19 @@ object MdnsPacket {
                     while (p < rdEnd) {
                         val l = data[p].toInt() and 0xFF
                         p++
-                        if (p + l > rdEnd) break
+                        if (p + l > rdEnd) return null
                         entries.add(String(data, p, l, Charsets.UTF_8))
                         p += l
                     }
-                    rec = Record(name, type, cls, ttl, txtEntries = entries)
+                    rec = Record(name, type, recordClass, ttl, txtEntries = entries, cacheFlush = cacheFlush)
                 }
                 TYPE_A -> {
-                    if (rdlen == 4) {
-                        val ip = "${data[rdStart].toInt() and 0xFF}.${data[rdStart + 1].toInt() and 0xFF}." +
-                            "${data[rdStart + 2].toInt() and 0xFF}.${data[rdStart + 3].toInt() and 0xFF}"
-                        rec = Record(name, type, cls, ttl, ipv4 = ip)
-                    } else {
-                        rec = Record(name, type, cls, ttl)
-                    }
+                    if (rdlen != 4) return null
+                    val ip = "${data[rdStart].toInt() and 0xFF}.${data[rdStart + 1].toInt() and 0xFF}." +
+                        "${data[rdStart + 2].toInt() and 0xFF}.${data[rdStart + 3].toInt() and 0xFF}"
+                    rec = Record(name, type, recordClass, ttl, ipv4 = ip, cacheFlush = cacheFlush)
                 }
-                else -> rec = Record(name, type, cls, ttl)
+                else -> rec = Record(name, type, recordClass, ttl, cacheFlush = cacheFlush)
             }
             pos = rdEnd
             return rec

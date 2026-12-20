@@ -2,9 +2,11 @@
 //  CMMonitorViewController.h
 //  CineMonitor
 //
-//  Main cinema monitor view controller for iPad Pro 10.5 (4:3, 1112x834pt, iOS 10.3.3).
-//  Orchestrates Metal 1.2 zero-copy viewport, 4:3 zero-occlusion HUD, gestures,
-//  and clean delegate hooks for Protocol & Media layers.
+//  Main cinema monitor view controller for iPad (iOS 10+; primary device iPad Pro 10.5
+//  1112x834pt, iOS 10.3.3). Orchestrates Metal 1.2 zero-copy viewport, 4:3 zero-occlusion HUD,
+//  unified overlay coordination (contract P0-1), inline parameter editor (P1-5/P1-6/P1-7),
+//  clean feed full-screen (P1-9), guides/safe-area (P1-10/P1-11), audio/language
+//  preferences (P1-2/P1-3/P1-4), connection phases (P1-1), telemetry (P2-1) and camera extras (P2-4).
 //
 
 #import <UIKit/UIKit.h>
@@ -12,8 +14,11 @@
 #import "../Render/CMRenderConfig.h"
 #import "../Protocol/CMCameraState.h"
 #import "../Protocol/CMProtocolBridge.h"
+#import "../Protocol/CMRemoteController.h"
 #import "CMTopBarView.h"
 #import "CMConnectionSheetView.h"
+#import "CMOverlayCoordinator.h"
+#import "CMBottomToolbarView.h"
 #import "CMDiagnosticLogger.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -30,18 +35,60 @@ NS_ASSUME_NONNULL_BEGIN
                    deviceName:(nullable NSString *)deviceName
                           pin:(nullable NSString *)pin;
 
+/// P1-1: user tapped Cancel on the connecting loading card / PIN cancelling while connecting.
+- (void)monitorViewControllerDidRequestCancelConnection:(CMMonitorViewController *)vc;
+/// User requested disconnect from the active connected or previewing camera.
+- (void)monitorViewControllerDidRequestDisconnect:(CMMonitorViewController *)vc;
+
 // Camera Controls (forwarded to Blackmagic Remote Camera DataChannel)
 - (void)monitorViewControllerDidToggleRecord:(CMMonitorViewController *)vc;
+- (void)monitorViewController:(CMMonitorViewController *)vc setRecording:(BOOL)recording;
 - (void)monitorViewController:(CMMonitorViewController *)vc
          didChangeCameraParam:(CMTopParamSlot)slot
                         value:(double)value;
 - (void)monitorViewController:(CMMonitorViewController *)vc
           didToggleAutoForParam:(CMTopParamSlot)slot
                        isAuto:(BOOL)isAuto;
+
+// P1-7 / P1-14 continuous + final named setters (value units per contract §4.3 E).
+- (void)monitorViewController:(CMMonitorViewController *)vc
+                     didSetISO:(uint32_t)iso
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+        didSetShutterSpeedDen:(uint32_t)den
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+           didSetShutterAngle:(float)angleDegrees
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+   didSetWhiteBalanceKelvin:(uint32_t)kelvin
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+                    didSetTint:(int32_t)tint
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal;
+
+// P2-4 camera extras panel writes (validated/merged by CMRemoteController).
+- (void)monitorViewController:(CMMonitorViewController *)vc
+  didRequestSetStabilizationLevel:(int32_t)level;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+         didRequestSetAperture:(float)aperture;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+   didRequestSetLightEnabled:(BOOL)enabled
+                        value:(uint32_t)value;
+- (void)monitorViewController:(CMMonitorViewController *)vc
+didRequestSetAutoExposurePreference:(int32_t)pref;
+
 // Unified v0.4.1 Bidirectional Cross-Lens & Continuous Zoom State Machine Hooks
 - (void)monitorViewControllerDidBeginZoomInteraction:(CMMonitorViewController *)vc;
 - (void)monitorViewController:(CMMonitorViewController *)vc didUpdateTargetGlobalZoom:(float)globalZoom;
 - (void)monitorViewController:(CMMonitorViewController *)vc didEndZoomInteractionWithFinalZoom:(float)globalZoom;
+/// P1-13 rule 10: idempotent finish of an in-flight zoom interaction (clean feed / background / detach).
+- (void)monitorViewControllerDidRequestFinishZoomInteraction:(CMMonitorViewController *)vc;
 - (void)monitorViewController:(CMMonitorViewController *)vc didJumpToGlobalZoom:(float)globalZoom;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectPhysicalLensCameraId:(NSString *)cameraId lockLens:(BOOL)lockLens;
 - (void)monitorViewControllerDidEnableAutoLensSwitching:(CMMonitorViewController *)vc;
@@ -50,7 +97,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Backwards-compatible legacy aliases
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectZoomFactor:(float)zoomFactor;
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectLensCameraId:(NSString *)cameraId;
-- (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue;
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue final:(BOOL)isFinal;
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAutoFocus:(BOOL)autoFocus;
 - (void)monitorViewController:(CMMonitorViewController *)vc didTapFocusAtNormalizedPoint:(CGPoint)normalizedPoint;
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeExposureComp:(float)evStops;
@@ -71,6 +118,52 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) float monitorVolume;
 @property (nonatomic, assign, readonly) BOOL audioMuted;
 @property (nonatomic, assign, readonly) CMPreviewProfile preferredPreviewProfile;
+
+/// P2-3: provider forwarded to CMBottomToolbarView's 15Hz audio meter (set by CMSessionCoordinator).
+@property (nonatomic, copy, nullable) CMAudioLevelsProvider audioLevelsProvider;
+/// P2-3: reset meter to -60 dBFS (disconnect / stream stop / source switch).
+- (void)resetAudioMeter;
+
+#pragma mark - P0-1 Unified Overlay Coordination (contract §2.3)
+
+@property (nonatomic, assign, readonly) CMOverlayKind activeOverlay;
+
+- (void)presentOverlay:(CMOverlayKind)kind
+             paramSlot:(CMTopParamSlot)slot
+                  tool:(CMMonitorToolType)tool
+              animated:(BOOL)animated;
+- (void)dismissOverlay:(CMOverlayKind)kind animated:(BOOL)animated;
+- (void)dismissAllTransientOverlaysAnimated:(BOOL)animated;
+/// Blank tap / ESC / back ordering: PIN -> ConnectionSheet -> Diagnostics -> CameraExtras ->
+/// GuideConfig -> QuickSettings -> ParamEditor -> MiniConfig. Returns YES if consumed.
+- (BOOL)dismissTopOverlayAnimated:(BOOL)animated;
+
+// ESC key handling (UIKeyCommand, iOS 7+; discoverabilityTitle guarded for iOS 13+).
+- (BOOL)canBecomeFirstResponder;
+- (void)handleEscapeKey:(UIKeyCommand *)cmd;
+
+#pragma mark - P1-1 Connection Phase / Steps (contract §4.3 E)
+
+- (void)updateConnectionPhase:(CMConnectionPhase)phase
+                         step:(CMConnectionStep)step
+                         host:(nullable NSString *)host
+                         port:(uint16_t)port
+                   deviceName:(nullable NSString *)deviceName;
+- (void)notifyConnectionCancelled;
+
+#pragma mark - P1-14 Parameter Write Failure Rollback
+
+- (void)notifyParameterWriteFailedWithInfo:(CMWriteFailureInfo *)info;
+
+#pragma mark - P1-15 / P1-13 / P2-4 Integration Hooks
+
+- (void)setLocalNetworkHintVisible:(BOOL)visible;
+- (void)setZoomTargetAuthoritative:(BOOL)authoritative;
+- (void)setZoomTargetAuthoritative:(BOOL)authoritative
+                     minGlobalZoom:(float)minZoom
+                     maxGlobalZoom:(float)maxZoom;
+- (void)updateReadOnlyProps:(NSSet<NSNumber *> *)readOnlyProps;
+#pragma mark - Existing Hooks
 
 /// Push a decoded NV12 CVPixelBufferRef from VideoToolbox (thread-safe).
 - (void)pushVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;
@@ -107,7 +200,7 @@ NS_ASSUME_NONNULL_BEGIN
                                          success:(BOOL)success
                                           reason:(nullable NSString *)reason;
 
-/// Update bottom dual-channel audio meter (dBFS: -60.0 .. 0.0).
+/// Update bottom dual-channel audio meter (dBFS: -60.0 .. 0.0). Legacy direct path.
 - (void)updateAudioLevelLeftDB:(float)leftDB
                        rightDB:(float)rightDB
                     peakLeftDB:(float)peakLeftDB

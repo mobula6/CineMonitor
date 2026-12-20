@@ -58,12 +58,14 @@ extern uint16_t const CMBonjourDefaultPort;   // 2222
 
 - (void)startDiscovery;
 - (void)stopDiscovery;
+- (void)requestFreshRecord:(nullable NSString *)instance;
 
 /// Add or remove a manual IP camera entry (merged into the discovered list).
 - (CMDiscoveredCamera *)addManualCameraWithHost:(NSString *)host port:(uint16_t)port name:(nullable NSString *)name;
 - (void)removeManualCameraWithKey:(NSString *)cameraKey;
 
 /// Strip duplicate mDNS suffix such as " (2)" for stable camera identity.
++ (BOOL)isSensitiveLabel:(nullable NSString *)label;
 + (NSString *)normalizedCameraKeyFromServiceName:(NSString *)serviceName;
 
 @end

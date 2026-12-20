@@ -7,6 +7,8 @@
 #if !defined(CM_SMOKE_ONLY)
 #import "CMSessionCoordinator.h"
 #import "../UI/CMMonitorViewController.h"
+#import "../UI/CMCompatibility.h"
+#import "../UI/CMPreferences.h"
 #endif
 
 #if defined(CM_SMOKE_ONLY)
@@ -55,7 +57,7 @@ static NSString *const kCMSmokeMetalSource =
 
 @implementation CMMetalSmokeViewController
 - (BOOL)prefersStatusBarHidden { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
@@ -126,6 +128,7 @@ static NSString *const kCMSmokeMetalSource =
 @interface AppDelegate ()
 #if !defined(CM_SMOKE_ONLY)
 @property (nonatomic, strong) CMSessionCoordinator *sessionCoordinator;
+@property (nonatomic, weak) CMMonitorViewController *monitorViewController;
 @property (nonatomic, strong) dispatch_source_t sigtermSource;
 #endif
 @end
@@ -141,17 +144,27 @@ static NSString *const kCMSmokeMetalSource =
 #if defined(CM_SMOKE_ONLY)
     self.window.rootViewController = [[CMMetalSmokeViewController alloc] init];
 #else
+    // P1-15: iOS 10-compatible lifecycle self-check + version/capability logging.
+    // Legacy AppDelegate + strong UIWindow is used on every iOS version (no UIApplicationSceneManifest);
+    // iOS 13+ dark style is applied only when the API is present at runtime.
+    CMLogVersionSelfCheck();
+    CMApplyDarkInterfaceStyleIfAvailable(self.window);
+
     CMMonitorViewController *monitorVC = [[CMMonitorViewController alloc] init];
+    self.monitorViewController = monitorVC;
     self.sessionCoordinator = [[CMSessionCoordinator alloc] initWithMonitorViewController:monitorVC];
     self.window.rootViewController = monitorVC;
 
-    // Handle SIGTERM cleanly (e.g., before dev redeploys) so DisconnectEvent is sent to iPhone 13.
+    // Handle SIGTERM cleanly (e.g., before dev redeploys) so DisconnectEvent is sent to the camera.
     signal(SIGTERM, SIG_IGN);
     self.sigtermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(self.sigtermSource, ^{
-        [weakSelf.sessionCoordinator shutdownCleanly];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [CMPreferences savePersistedPreferences];
+        [s.sessionCoordinator shutdownCleanly];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3550 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             exit(0);
         });
@@ -167,15 +180,23 @@ static NSString *const kCMSmokeMetalSource =
     return YES;
 }
 
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+#if !defined(CM_SMOKE_ONLY)
+    // P1-15: retry discovery after returning from Settings (local network permission on iOS 14+).
+    [self.sessionCoordinator handleAppDidBecomeActive];
+#endif
+}
+
 - (void)applicationWillTerminate:(UIApplication *)application {
 #if !defined(CM_SMOKE_ONLY)
+    [CMPreferences savePersistedPreferences];
     [self.sessionCoordinator shutdownCleanly];
 #endif
 }
 
 - (UIInterfaceOrientationMask)application:(UIApplication *)application
   supportedInterfaceOrientationsForWindow:(UIWindow *)window {
-    return UIInterfaceOrientationMaskLandscape;
+    return UIInterfaceOrientationMaskAll;
 }
 
 @end

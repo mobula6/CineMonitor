@@ -3,7 +3,6 @@ package com.dsh.cinemonitor.ui
 import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.MotionEvent
@@ -59,6 +58,7 @@ class StubMonitorUi(
         showToast("$reason ($host:$port)", isError = true)
     }
 
+
     override fun notifyParameterWriteFailed(reason: String) {
         showToast(reason, isError = true)
     }
@@ -86,16 +86,13 @@ private class ScaffoldHomeView(
     }
     private var state = MonitorUiState()
 
-    private val cBg = Color.parseColor("#0D0E10")
-    private val cCanvas = Color.parseColor("#000000")
-    private val cSurface = Color.parseColor("#16181C")
-    private val cHairline = Color.parseColor("#262930")
-    private val cText = Color.parseColor("#F2F4F7")
-    private val cSecondary = Color.parseColor("#8A909E")
-    private val cDisabled = Color.parseColor("#4A4F59")
-    private val cRed = Color.parseColor("#E52521")
-    private val cAmber = Color.parseColor("#F5B800")
-    private val cCyan = Color.parseColor("#29C7FF")
+    private val cBg = CmTheme.CHROME_BG
+    private val cCanvas = CmTheme.CANVAS_BLACK
+    private val cSurface = CmTheme.SURFACE
+    private val cHairline = CmTheme.HAIRLINE
+    private val cText = CmTheme.TEXT_PRIMARY
+    private val cSecondary = CmTheme.TEXT_SECONDARY
+    private val cDisabled = CmTheme.TEXT_DISABLED
 
     fun render(s: MonitorUiState) {
         state = s
@@ -133,7 +130,7 @@ private class ScaffoldHomeView(
         paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         paint.textAlign = Paint.Align.LEFT
         canvas.drawText("CINEMONITOR", 14f * density, 19f * density, paint)
-        paint.color = cAmber
+        paint.color = cSecondary
         paint.textAlign = Paint.Align.RIGHT
         paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
         canvas.drawText("ANDROID v${s.appVersionName.ifBlank { "0.1.0" }} · SCAFFOLD", w - 14f * density, 19f * density, paint)
@@ -154,7 +151,7 @@ private class ScaffoldHomeView(
         // REC 红点 + 标题
         val cx = w / 2f
         var y = top + 54f * density
-        paint.color = cRed
+        paint.color = cSecondary
         canvas.drawCircle(cx - 132f * density, y - 18f * density, 6f * density, paint)
         paint.color = cText
         paint.textAlign = Paint.Align.CENTER
@@ -162,9 +159,9 @@ private class ScaffoldHomeView(
         paint.textSize = 40f * density
         canvas.drawText("CineMonitor", cx, y, paint)
 
-        // 琥珀分隔线
+        // 分隔线
         y += 16f * density
-        paint.color = cAmber
+        paint.color = cSecondary
         canvas.drawRect(cx - 28f * density, y, cx + 28f * density, y + 3f * density, paint)
 
         // 主文案
@@ -200,10 +197,10 @@ private class ScaffoldHomeView(
             canvas.drawRoundRect(x, y, x + chipW, y + chipH, 4f * density, 4f * density, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 1f * density
-            paint.color = cCyan
+            paint.color = cText
             canvas.drawRoundRect(x, y, x + chipW, y + chipH, 4f * density, 4f * density, paint)
             paint.style = Paint.Style.FILL
-            paint.color = cCyan
+            paint.color = cText
             paint.textAlign = Paint.Align.CENTER
             canvas.drawText(chip, x + chipW / 2f, y + 16f * density, paint)
             x += chipW + gap
@@ -222,7 +219,7 @@ private class ScaffoldHomeView(
         // 提示行
         y += 32f * density
         paint.textSize = 13f * density
-        paint.color = cAmber
+        paint.color = cSecondary
         canvas.drawText(
             if (zh) "点按屏幕切换语言  ·  Tap to switch language"
             else "Tap anywhere to switch language  ·  点按屏幕切换语言",

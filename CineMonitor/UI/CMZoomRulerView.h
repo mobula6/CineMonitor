@@ -2,7 +2,7 @@
 //  CMZoomRulerView.h
 //  CineMonitor
 //
-//  Native 120Hz ProMotion continuous logarithmic zoom ruler (Horizontal & Vertical).
+//  Direct manipulation of a logarithmic zoom ruler (Horizontal & Vertical).
 //  Uses UIScrollView + pre-built CAShapeLayer ticks: 0 drawRect, 0 relayout during drag.
 //  Strictly ignores remote readback updates while user is dragging to prevent jump-back.
 //
@@ -16,7 +16,7 @@ typedef NS_ENUM(NSInteger, CMZoomRulerOrientation) {
     CMZoomRulerOrientationVertical   = 1
 };
 
-@interface CMZoomRulerView : UIView
+@interface CMZoomRulerView : UIControl
 
 @property (nonatomic, assign, readonly) CMZoomRulerOrientation orientation;
 @property (nonatomic, assign, readonly) float minZoom;
@@ -27,12 +27,14 @@ typedef NS_ENUM(NSInteger, CMZoomRulerOrientation) {
 /// Fired when user begins dragging the ruler.
 @property (nonatomic, copy, nullable) void (^onBeginInteraction)(void);
 
-/// Fired smoothly at up to 120Hz while user drags (for local readout + throttled state machine).
+/// Fired on touch updates and short settle frames (for local readout + throttled state machine).
 @property (nonatomic, copy, nullable) void (^onZoomChanged)(float targetGlobalZoom);
 
 /// Fired when drag + deceleration settles, guaranteeing final target zoom submission.
 @property (nonatomic, copy, nullable) void (^onEndInteraction)(float finalGlobalZoom);
 
+/// Switch the same rail between side column and bottom tray.
+- (void)setRailHorizontal:(BOOL)horizontal;
 - (instancetype)initWithOrientation:(CMZoomRulerOrientation)orientation;
 
 /// Reconfigure real zoom bounds and physical optical stops (e.g. @[0.5, 1.0]).
@@ -46,6 +48,10 @@ typedef NS_ENUM(NSInteger, CMZoomRulerOrientation) {
 
 /// Immediately jump ruler to a user-selected preset (e.g. tapping 0.5x / 1x quick stop).
 - (void)setZoomFromUserAction:(float)zoom animated:(BOOL)animated;
+
+/// P1-13: idempotently finish any in-flight drag/deceleration and emit the final zoom once.
+/// Call on clean-mode entry / app background / view controller stop.
+- (void)endInteractionIfNeeded;
 
 @end
 

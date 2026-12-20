@@ -5,10 +5,12 @@
 
 #import "CMDiagnosticLogger.h"
 #import "CMLocalization.h"
+#import "CMCompatibility.h"
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 #import <mach/mach.h>
 #import <sys/utsname.h>
+#import <unistd.h>
 
 static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
 
@@ -20,19 +22,69 @@ static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
         _protocolPath = @"Blackmagic Remote WS + WebRTC";
         _codecPath = @"HEVC (FFmpeg NEON) + Opus";
         _cameraName = @"--";
+        _cameraModel = @"--";
         _cameraHost = @"--";
+        _appVersion = CMAppVersionString();
         _sessionStateText = @"Idle";
+
+        _videoCodec = @"--";
+        _decodeBackend = CMDecodeBackendNone;
+        _videoDecoderName = @"";
+        _videoDecoderSoftware = NO;
+        _videoDecoderHardwareAccelerated = NO;
+        _videoProfile = @"";
+        _audioCodecName = @"Opus";
+        _audioSampleRate = 48000;
+        _audioChannels = 2;
+        _supportedVideoCodecs = @[];
+        _colorSpace = 0;
+        _colorSpaceText = @"Rec.709";
+        _isOpenGate = NO;
+
+        long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize <= 0) pageSize = 4096;
+        _osVersion = CMOSVersionString();
+        _osBuild = CMOSBuildString();
+        _deviceModel = CMDeviceModelString();
+        _sdkInt = CMMajorSystemVersion();
+        _pageSizeBytes = (NSInteger)pageSize;
+        _is16KbPageDevice = (pageSize >= 16384);
+        _targetSdk = 0;
+        _backNavigationPath = @"UIKeyCommand Escape / 单窗生命周期";
+        _foregroundServiceMode = @"audio background mode";
+        _lifecyclePath = @"Legacy AppDelegate UIWindow";
+        _safeAreaActive = NO;
+        _capabilities = CMCapabilitiesString();
+        _localNetworkHintShown = NO;
     }
     return self;
 }
 
 - (id)copyWithZone:(NSZone *)zone {
     CMDiagnosticSnapshot *c = [[CMDiagnosticSnapshot allocWithZone:zone] init];
+    // Protocol / codec identity
     c.protocolPath = self.protocolPath;
     c.codecPath = self.codecPath;
     c.cameraName = self.cameraName;
+    c.cameraModel = self.cameraModel;
     c.cameraHost = self.cameraHost;
+    c.appVersion = self.appVersion;
     c.sessionStateText = self.sessionStateText;
+    // P2-1 decode telemetry
+    c.videoCodec = self.videoCodec;
+    c.decodeBackend = self.decodeBackend;
+    c.videoDecoderName = self.videoDecoderName;
+    c.videoDecoderSoftware = self.videoDecoderSoftware;
+    c.videoDecoderHardwareAccelerated = self.videoDecoderHardwareAccelerated;
+    c.videoProfile = self.videoProfile;
+    c.audioCodecName = self.audioCodecName;
+    c.audioSampleRate = self.audioSampleRate;
+    c.audioChannels = self.audioChannels;
+    c.supportedVideoCodecs = self.supportedVideoCodecs;
+    c.colorSpace = self.colorSpace;
+    c.colorSpaceText = self.colorSpaceText;
+    c.isOpenGate = self.isOpenGate;
+    // Stream / pipeline
     c.videoWidth = self.videoWidth;
     c.videoHeight = self.videoHeight;
     c.effectiveFPS = self.effectiveFPS;
@@ -60,6 +112,20 @@ static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
     c.audioFramesRx = self.audioFramesRx;
     c.audioUnderruns = self.audioUnderruns;
     c.audioOverruns = self.audioOverruns;
+    // P1-15 platform self-check
+    c.osVersion = self.osVersion;
+    c.osBuild = self.osBuild;
+    c.deviceModel = self.deviceModel;
+    c.sdkInt = self.sdkInt;
+    c.pageSizeBytes = self.pageSizeBytes;
+    c.is16KbPageDevice = self.is16KbPageDevice;
+    c.targetSdk = self.targetSdk;
+    c.backNavigationPath = self.backNavigationPath;
+    c.foregroundServiceMode = self.foregroundServiceMode;
+    c.lifecyclePath = self.lifecyclePath;
+    c.safeAreaActive = self.safeAreaActive;
+    c.capabilities = self.capabilities;
+    c.localNetworkHintShown = self.localNetworkHintShown;
     return c;
 }
 
@@ -202,15 +268,21 @@ static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
     NSArray<NSString *> *logs = [self allLogLines];
 
     NSDictionary *info = [NSBundle mainBundle].infoDictionary;
-    NSString *ver = info[@"CFBundleShortVersionString"] ?: @"0.3.0";
-    NSString *build = info[@"CFBundleVersion"] ?: @"1";
+    NSString *ver = info[@"CFBundleShortVersionString"] ?: @"0.4.5";
+    NSString *build = info[@"CFBundleVersion"] ?: @"9";
     NSString *hw = [CMDiagnosticLogger hardwareModelIdentifier];
     NSString *sysVer = [UIDevice currentDevice].systemVersion ?: @"10.3.3";
     double rssMB = [CMDiagnosticLogger currentMemoryRSSMB];
     double cpuPct = [CMDiagnosticLogger currentProcessCPUPercent];
+    NSString *supportedCodecs = (s.supportedVideoCodecs.count > 0)
+        ? [s.supportedVideoCodecs componentsJoinedByString:@","] : @"--";
 
     BOOL isZH = ([CMLocalization currentLanguage] == CMAppLanguageSimplifiedChinese);
-    NSMutableString *out = [NSMutableString stringWithCapacity:4096];
+    NSMutableString *out = [NSMutableString stringWithCapacity:6144];
+
+    // Contract §9.1: [DIAG] header line first in the report.
+    [out appendFormat:@"[DIAG] app=%@ build=%@ ios=%@ lifecycle=Legacy decode=%@ backend=%@\n",
+     ver, build, sysVer, s.videoCodec ?: @"--", CMDecodeBackendString(s.decodeBackend)];
 
     if (isZH) {
         [out appendString:@"=== CineMonitor 专业监看诊断报告 ===\n"];
@@ -218,8 +290,38 @@ static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
         [out appendFormat:@"设备信息：%@ · iOS %@\n", hw, sysVer];
         [out appendFormat:@"系统资源：RSS 内存 %.1f MB · 进程 CPU %.1f%%\n", rssMB, cpuPct];
         [out appendFormat:@"连接状态：%@ · 相机：%@ (%@)\n", s.sessionStateText, s.cameraName, s.cameraHost];
+        [out appendFormat:@"相机型号：%@\n", s.cameraModel ?: @"--"];
         [out appendFormat:@"协议与编解码：%@ | %@\n", s.protocolPath, s.codecPath];
-        [out appendFormat:@"视频流：%dx%d · 有效帧率 %.1f fps · 码率 %.2f Mbps · RTT %ld ms\n",
+        [out appendString:@"\n--- 解码路径 ---\n"];
+        [out appendFormat:@"videoCodec=%@\n", s.videoCodec ?: @"--"];
+        [out appendFormat:@"decodeBackend=%@\n", CMDecodeBackendString(s.decodeBackend)];
+        [out appendFormat:@"videoDecoderName=%@\n", s.videoDecoderName.length ? s.videoDecoderName : @"--"];
+        [out appendFormat:@"videoDecoderSoftware=%@\n", s.videoDecoderSoftware ? @"YES" : @"NO"];
+        [out appendFormat:@"videoDecoderHardwareAccelerated=%@\n", s.videoDecoderHardwareAccelerated ? @"YES" : @"NO"];
+        [out appendFormat:@"videoProfile=%@\n", s.videoProfile.length ? s.videoProfile : @"--"];
+        [out appendFormat:@"supportedVideoCodecs=%@\n", supportedCodecs];
+        [out appendFormat:@"audioCodecName=%@\n", s.audioCodecName ?: @"--"];
+        [out appendFormat:@"audioSampleRate=%ld\n", (long)s.audioSampleRate];
+        [out appendFormat:@"audioChannels=%ld\n", (long)s.audioChannels];
+        [out appendFormat:@"colorSpace=%ld\n", (long)s.colorSpace];
+        [out appendFormat:@"colorSpaceText=%@\n", s.colorSpaceText ?: @"--"];
+        [out appendFormat:@"isOpenGate=%@\n", s.isOpenGate ? @"YES" : @"NO"];
+        [out appendString:@"\n--- 平台与兼容 ---\n"];
+        [out appendFormat:@"osVersion=%@\n", s.osVersion ?: @"--"];
+        [out appendFormat:@"osBuild=%@\n", s.osBuild ?: @"--"];
+        [out appendFormat:@"deviceModel=%@\n", s.deviceModel ?: @"--"];
+        [out appendFormat:@"appVersion=%@\n", s.appVersion ?: @"--"];
+        [out appendFormat:@"sdkInt=%ld\n", (long)s.sdkInt];
+        [out appendFormat:@"pageSizeBytes=%ld\n", (long)s.pageSizeBytes];
+        [out appendFormat:@"is16KbPageDevice=%@\n", s.is16KbPageDevice ? @"YES" : @"NO"];
+        [out appendFormat:@"targetSdk=%ld\n", (long)s.targetSdk];
+        [out appendFormat:@"backNavigationPath=%@\n", s.backNavigationPath ?: @"--"];
+        [out appendFormat:@"foregroundServiceMode=%@\n", s.foregroundServiceMode ?: @"--"];
+        [out appendFormat:@"lifecyclePath=%@\n", s.lifecyclePath ?: @"--"];
+        [out appendFormat:@"safeAreaActive=%@\n", s.safeAreaActive ? @"YES" : @"NO"];
+        [out appendFormat:@"capabilities=%@\n", s.capabilities ?: @"--"];
+        [out appendFormat:@"localNetworkHintShown=%@\n", s.localNetworkHintShown ? @"YES" : @"NO"];
+        [out appendFormat:@"\n视频流：%dx%d · 有效帧率 %.1f fps · 码率 %.2f Mbps · RTT %ld ms\n",
          s.videoWidth, s.videoHeight, s.effectiveFPS, s.bitrateMbps, (long)s.rttMs];
         [out appendString:@"\n--- 全链路分桶统计 ---\n"];
         [out appendFormat:@"网络/SRTP：UDP收包=%llu | SRTP成功=%llu 失败=%llu | 视频RTP=%llu\n",
@@ -239,8 +341,38 @@ static const NSUInteger kCMMaxDiagnosticLogEntries = 500;
         [out appendFormat:@"App: v%@ (Build %@) | Device: %@ iOS %@\n", ver, build, hw, sysVer];
         [out appendFormat:@"System: RSS %.1f MB | CPU %.1f%%\n", rssMB, cpuPct];
         [out appendFormat:@"Session: %@ | Camera: %@ (%@)\n", s.sessionStateText, s.cameraName, s.cameraHost];
+        [out appendFormat:@"Camera model: %@\n", s.cameraModel ?: @"--"];
         [out appendFormat:@"Pipeline: %@ | %@\n", s.protocolPath, s.codecPath];
-        [out appendFormat:@"Video: %dx%d | %.1f fps | %.2f Mbps | RTT %ld ms\n",
+        [out appendString:@"\n--- Decode Path ---\n"];
+        [out appendFormat:@"videoCodec=%@\n", s.videoCodec ?: @"--"];
+        [out appendFormat:@"decodeBackend=%@\n", CMDecodeBackendString(s.decodeBackend)];
+        [out appendFormat:@"videoDecoderName=%@\n", s.videoDecoderName.length ? s.videoDecoderName : @"--"];
+        [out appendFormat:@"videoDecoderSoftware=%@\n", s.videoDecoderSoftware ? @"YES" : @"NO"];
+        [out appendFormat:@"videoDecoderHardwareAccelerated=%@\n", s.videoDecoderHardwareAccelerated ? @"YES" : @"NO"];
+        [out appendFormat:@"videoProfile=%@\n", s.videoProfile.length ? s.videoProfile : @"--"];
+        [out appendFormat:@"supportedVideoCodecs=%@\n", supportedCodecs];
+        [out appendFormat:@"audioCodecName=%@\n", s.audioCodecName ?: @"--"];
+        [out appendFormat:@"audioSampleRate=%ld\n", (long)s.audioSampleRate];
+        [out appendFormat:@"audioChannels=%ld\n", (long)s.audioChannels];
+        [out appendFormat:@"colorSpace=%ld\n", (long)s.colorSpace];
+        [out appendFormat:@"colorSpaceText=%@\n", s.colorSpaceText ?: @"--"];
+        [out appendFormat:@"isOpenGate=%@\n", s.isOpenGate ? @"YES" : @"NO"];
+        [out appendString:@"\n--- Platform & Compatibility ---\n"];
+        [out appendFormat:@"osVersion=%@\n", s.osVersion ?: @"--"];
+        [out appendFormat:@"osBuild=%@\n", s.osBuild ?: @"--"];
+        [out appendFormat:@"deviceModel=%@\n", s.deviceModel ?: @"--"];
+        [out appendFormat:@"appVersion=%@\n", s.appVersion ?: @"--"];
+        [out appendFormat:@"sdkInt=%ld\n", (long)s.sdkInt];
+        [out appendFormat:@"pageSizeBytes=%ld\n", (long)s.pageSizeBytes];
+        [out appendFormat:@"is16KbPageDevice=%@\n", s.is16KbPageDevice ? @"YES" : @"NO"];
+        [out appendFormat:@"targetSdk=%ld\n", (long)s.targetSdk];
+        [out appendFormat:@"backNavigationPath=%@\n", s.backNavigationPath ?: @"--"];
+        [out appendFormat:@"foregroundServiceMode=%@\n", s.foregroundServiceMode ?: @"--"];
+        [out appendFormat:@"lifecyclePath=%@\n", s.lifecyclePath ?: @"--"];
+        [out appendFormat:@"safeAreaActive=%@\n", s.safeAreaActive ? @"YES" : @"NO"];
+        [out appendFormat:@"capabilities=%@\n", s.capabilities ?: @"--"];
+        [out appendFormat:@"localNetworkHintShown=%@\n", s.localNetworkHintShown ? @"YES" : @"NO"];
+        [out appendFormat:@"\nVideo: %dx%d | %.1f fps | %.2f Mbps | RTT %ld ms\n",
          s.videoWidth, s.videoHeight, s.effectiveFPS, s.bitrateMbps, (long)s.rttMs];
         [out appendFormat:@"Network: udp=%llu srtpOk=%llu srtpFail=%llu rtpV=%llu gaps=%llu reord=%llu dup=%llu pli=%llu\n",
          s.udpPacketsRx, s.srtpOk, s.srtpFail, s.rtpVideoRx, s.rtpSeqGaps, s.rtpReordered, s.rtpDuplicates, s.pliSentCount];

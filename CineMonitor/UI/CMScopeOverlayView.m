@@ -6,6 +6,7 @@
 #import "CMScopeOverlayView.h"
 #import "CMTheme.h"
 #import "CMLocalization.h"
+#import "../Render/CMGuideMath.h"
 #import <math.h>
 
 #pragma mark - Draggable Floating Scope Canvas (Histogram / Luma Waveform)
@@ -137,7 +138,7 @@
     if (plot.size.width <= 10 || plot.size.height <= 10) return;
 
     // Graticule lines (0, 25, 50, 75, 100 IRE)
-    [[[CMTheme hairlineColor] colorWithAlphaComponent:0.8] setStroke];
+    [[UIColor colorWithRed:93/255. green:118/255. blue:132/255. alpha:0.8] setStroke];
     CGContextSetLineWidth(ctx, 0.5);
     for (int i = 0; i <= 4; i++) {
         CGFloat y = plot.origin.y + plot.size.height * (i / 4.0);
@@ -154,7 +155,7 @@
         [self drawHistogramChannel:ctx plot:plot bins:&_histBins[256] color:[UIColor colorWithRed:0.18 green:0.85 blue:0.38 alpha:0.65]];
         [self drawHistogramChannel:ctx plot:plot bins:&_histBins[512] color:[UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.65]];
     } else {
-        [self drawHistogramChannel:ctx plot:plot bins:&_histBins[768] color:[[CMTheme textPrimaryColor] colorWithAlphaComponent:0.82]];
+        [self drawHistogramChannel:ctx plot:plot bins:&_histBins[768] color:[[UIColor colorWithRed:247/255. green:251/255. blue:253/255. alpha:1] colorWithAlphaComponent:0.82]];
     }
 }
 
@@ -224,7 +225,7 @@
 @interface CMScopeOverlayView ()
 @property (nonatomic, assign) CMRenderConfig config;
 @property (nonatomic, strong) CAShapeLayer *guidesLayer;
-@property (nonatomic, strong) CAShapeLayer *tallyBorderLayer;
+@property (nonatomic, strong) CAShapeLayer *primaryGuideLayer;   // frame-guide + safe-area outline (1pt, #F2F4F7 @ 0.90)
 @property (nonatomic, strong) CMFalseColorLegendView *falseColorLegend;
 @property (nonatomic, strong) CMFloatingScopeWindow *scopeWindow;
 @property (nonatomic, strong) UIView *zoomPiPContainer;
@@ -239,6 +240,8 @@
 
 @implementation CMScopeOverlayView
 
+@synthesize videoSize = _videoSize;
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
@@ -249,15 +252,15 @@
     _guidesLayer = [CAShapeLayer layer];
     _guidesLayer.fillColor = [UIColor clearColor].CGColor;
     _guidesLayer.strokeColor = [[CMTheme textPrimaryColor] colorWithAlphaComponent:0.55].CGColor;
-    _guidesLayer.lineWidth = 1.0;
+    _guidesLayer.lineWidth = kCMHairlineWidth; // 1 physical px @2x
     [self.layer addSublayer:_guidesLayer];
 
-    _tallyBorderLayer = [CAShapeLayer layer];
-    _tallyBorderLayer.fillColor = [UIColor clearColor].CGColor;
-    _tallyBorderLayer.strokeColor = [CMTheme recordRedColor].CGColor;
-    _tallyBorderLayer.lineWidth = 2.0;
-    _tallyBorderLayer.hidden = YES;
-    [self.layer addSublayer:_tallyBorderLayer];
+    // 1pt solid #F2F4F7 alpha 0.90: frame guide rect + safe area rect (contract §1.4)
+    _primaryGuideLayer = [CAShapeLayer layer];
+    _primaryGuideLayer.fillColor = [UIColor clearColor].CGColor;
+    _primaryGuideLayer.strokeColor = [[CMTheme textPrimaryColor] colorWithAlphaComponent:0.90].CGColor;
+    _primaryGuideLayer.lineWidth = 1.0;
+    [self.layer addSublayer:_primaryGuideLayer];
 
     _falseColorLegend = [[CMFalseColorLegendView alloc] init];
     _falseColorLegend.hidden = YES;
@@ -279,15 +282,15 @@
     [self addSubview:_zoomPiPContainer];
 
     _zoomPiPViewportBox = [[UIView alloc] init];
-    _zoomPiPViewportBox.layer.borderColor = [CMTheme paramAmberColor].CGColor;
+    _zoomPiPViewportBox.layer.borderColor = [CMTheme textPrimaryColor].CGColor;
     _zoomPiPViewportBox.layer.borderWidth = 1.5;
-    _zoomPiPViewportBox.backgroundColor = [[CMTheme paramAmberColor] colorWithAlphaComponent:0.15];
+    _zoomPiPViewportBox.backgroundColor = [[CMTheme textPrimaryColor] colorWithAlphaComponent:0.15];
     [_zoomPiPContainer addSubview:_zoomPiPViewportBox];
 
     _zoomBadgeLabel = [[UILabel alloc] init];
     _zoomBadgeLabel.font = [CMTheme telemetryFont];
     _zoomBadgeLabel.textColor = [CMTheme canvasBlackColor];
-    _zoomBadgeLabel.backgroundColor = [CMTheme paramAmberColor];
+    _zoomBadgeLabel.backgroundColor = [CMTheme textPrimaryColor];
     _zoomBadgeLabel.textAlignment = NSTextAlignmentCenter;
     _zoomBadgeLabel.layer.cornerRadius = 2.0;
     _zoomBadgeLabel.clipsToBounds = YES;
@@ -312,7 +315,7 @@
     _switchingFPSBannerLabel.backgroundColor = [CMTheme overlayBgColor];
     _switchingFPSBannerLabel.textAlignment = NSTextAlignmentCenter;
     _switchingFPSBannerLabel.layer.cornerRadius = 3.0;
-    _switchingFPSBannerLabel.layer.borderColor = [CMTheme assistCyanColor].CGColor;
+    _switchingFPSBannerLabel.layer.borderColor = [CMTheme selectedInkColor].CGColor;
     _switchingFPSBannerLabel.layer.borderWidth = 1.0;
     _switchingFPSBannerLabel.clipsToBounds = YES;
     _switchingFPSBannerLabel.text = CML(@"viewport.switching_fps_banner");
@@ -324,7 +327,14 @@
 }
 
 // Pass touches through everywhere except the draggable floating scope window
+- (void)setScopeGutter:(CGFloat)gutter {
+    if (_scopeGutter == gutter) return;
+    _scopeGutter = gutter;
+    [self setNeedsLayout];
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < .01 || !self.userInteractionEnabled) return nil;
     if (!_scopeWindow.hidden) {
         CGPoint p = [self convertPoint:point toView:_scopeWindow];
         if ([_scopeWindow pointInside:p withEvent:event]) {
@@ -338,24 +348,26 @@
     [super layoutSubviews];
     CGRect b = self.bounds;
     _guidesLayer.frame = b;
-    _tallyBorderLayer.frame = b;
+    _primaryGuideLayer.frame = b;
 
-    // 2pt Tally border inset by 1pt so it renders cleanly inside viewport
-    _tallyBorderLayer.path = [UIBezierPath bezierPathWithRect:CGRectInset(b, 1.0, 1.0)].CGPath;
+    // Thirds / center cross: 1 physical px; safe area & frame guide: 1pt solid.
+    CGFloat px = 1.0 / MAX(1.0, self.contentScaleFactor);
+    _guidesLayer.lineWidth = px;
+    _primaryGuideLayer.lineWidth = 1.0;
 
     // Left 18pt False Color IRE legend
     CGFloat legH = MIN(260.0, b.size.height - 40.0);
     _falseColorLegend.frame = CGRectMake(8.0, (b.size.height - legH) * 0.5, 18.0, legH);
 
-    // Floating scope default position: bottom-left inside viewport
-    if (!_scopeManuallyPositioned) {
-        _scopeWindow.frame = CGRectMake(14.0, b.size.height - 124.0 - 12.0, 240.0, 124.0);
-    } else {
-        CGRect f = _scopeWindow.frame;
-        f.origin.x = MAX(8.0, MIN(b.size.width - f.size.width - 8.0, _scopeCustomOrigin.x));
-        f.origin.y = MAX(8.0, MIN(b.size.height - f.size.height - 8.0, _scopeCustomOrigin.y));
-        _scopeWindow.frame = f;
+    CGFloat areaH = b.size.height + _scopeGutter;
+    CGFloat scopeW = MIN(_scopeGutter > 0 ? 354 : 240, MAX(0,b.size.width-28));
+    CGFloat scopeH = MIN(_scopeGutter >= 178 ? 156 : 124, MAX(0,areaH-24));
+    CGRect f = CGRectMake(14, areaH-scopeH-12, scopeW, scopeH);
+    if (_scopeManuallyPositioned) {
+        f.origin.x = MAX(8, MIN(b.size.width-scopeW-8, _scopeCustomOrigin.x));
+        f.origin.y = MAX(8, MIN(areaH-scopeH-8, _scopeCustomOrigin.y));
     }
+    _scopeWindow.frame = f;
 
     // Focus Zoom PiP top-right (widened for "监看放大 2.0x")
     CGFloat pipW = 96.0, pipH = 54.0;
@@ -370,7 +382,6 @@
 
 - (void)applyRenderConfig:(CMRenderConfig)config {
     _config = config;
-    _tallyBorderLayer.hidden = !config.isRecording;
     _falseColorLegend.hidden = !config.falseColorEnabled;
 
     BOOL showScope = (config.scopeMode != CMScopeModeOff);
@@ -379,13 +390,7 @@
         _scopeWindow.scopeMode = config.scopeMode;
     }
 
-    BOOL zoomed = (config.zoomScale > 1.05f);
-    _zoomPiPContainer.hidden = !zoomed;
-    _zoomBadgeLabel.hidden = !zoomed;
-    if (zoomed) {
-        _zoomBadgeLabel.text = [NSString stringWithFormat:CML(@"viewport.monitor_zoom_badge"), config.zoomScale];
-        [self updateZoomPiPBox];
-    }
+    [self updateViewport:config];
 
     _frozenBannerLabel.hidden = (_switchingPreviewFPSActive || !config.isSignalLost);
     _frozenBannerLabel.text = CML(@"viewport.frozen_banner");
@@ -406,6 +411,22 @@
     [self applyRenderConfig:_config];
 }
 
+// The frame guides are screen-space references and do not change while
+// panning. Keep continuous input away from path construction and tool layout.
+- (void)updateViewport:(CMRenderConfig)config {
+    _config.zoomScale = config.zoomScale;
+    _config.panOffset = config.panOffset;
+    BOOL zoomed = config.zoomScale > 1.05f;
+    _zoomPiPContainer.hidden = !zoomed;
+    _zoomBadgeLabel.hidden = !zoomed;
+    if (!zoomed) return;
+    CGFloat alpha = MIN(1, (config.zoomScale-1.05)*10);
+    _zoomPiPContainer.alpha = _zoomBadgeLabel.alpha = alpha;
+    NSString *text = [NSString stringWithFormat:CML(@"viewport.monitor_zoom_badge"), config.zoomScale];
+    if (![_zoomBadgeLabel.text isEqualToString:text]) _zoomBadgeLabel.text = text;
+    [self updateZoomPiPBox];
+}
+
 - (void)updateZoomPiPBox {
     CGFloat z = MAX(1.0f, _config.zoomScale);
     CGFloat pipW = _zoomPiPContainer.bounds.size.width;
@@ -420,13 +441,27 @@
     _zoomPiPViewportBox.frame = r;
 }
 
+- (CGSize)videoSize {
+    return _videoSize;
+}
+
+- (void)setVideoSize:(CGSize)videoSize {
+    if (CGSizeEqualToSize(_videoSize, videoSize)) return;
+    _videoSize = videoSize;
+    [self rebuildGuidesPath];
+}
+
 - (void)rebuildGuidesPath {
     CGRect b = self.bounds;
-    if (b.size.width <= 1 || b.size.height <= 1) return;
+    UIBezierPath *guidesPath = [UIBezierPath bezierPath];
+    UIBezierPath *primaryPath = [UIBezierPath bezierPath];
+    if (b.size.width <= 1 || b.size.height <= 1) {
+        _guidesLayer.path = guidesPath.CGPath;
+        _primaryGuideLayer.path = primaryPath.CGPath;
+        return;
+    }
 
-    UIBezierPath *path = [UIBezierPath bezierPath];
-
-    // Aspect ratio frame guide lines
+    // Aspect ratio frame guide lines (1pt solid #F2F4F7 @ 0.90)
     float targetRatio = CMFrameGuideTargetRatio(_config.frameGuideAspect);
     if (targetRatio > 0.01f) {
         float viewRatio = (float)(b.size.width / b.size.height);
@@ -438,39 +473,47 @@
             CGFloat w = b.size.height * targetRatio;
             cropRect = CGRectMake((b.size.width - w) * 0.5, 0, w, b.size.height);
         }
-        [path appendPath:[UIBezierPath bezierPathWithRect:cropRect]];
+        [primaryPath appendPath:[UIBezierPath bezierPathWithRect:cropRect]];
     }
 
-    // Rule of thirds
+    // Rule of thirds (1 physical px, alpha 0.55)
     if (_config.ruleOfThirdsEnabled) {
         for (int i = 1; i <= 2; i++) {
             CGFloat x = b.size.width * i / 3.0;
             CGFloat y = b.size.height * i / 3.0;
-            [path moveToPoint:CGPointMake(x, 0)];
-            [path addLineToPoint:CGPointMake(x, b.size.height)];
-            [path moveToPoint:CGPointMake(0, y)];
-            [path addLineToPoint:CGPointMake(b.size.width, y)];
+            [guidesPath moveToPoint:CGPointMake(x, 0)];
+            [guidesPath addLineToPoint:CGPointMake(x, b.size.height)];
+            [guidesPath moveToPoint:CGPointMake(0, y)];
+            [guidesPath addLineToPoint:CGPointMake(b.size.width, y)];
         }
     }
 
-    // Center crosshair
+    // Center crosshair (shared 14pt arm constant, 1 physical px, alpha 0.55)
     if (_config.centerCrossEnabled) {
         CGFloat cx = b.size.width * 0.5;
         CGFloat cy = b.size.height * 0.5;
-        CGFloat arm = 14.0;
-        [path moveToPoint:CGPointMake(cx - arm, cy)];
-        [path addLineToPoint:CGPointMake(cx + arm, cy)];
-        [path moveToPoint:CGPointMake(cx, cy - arm)];
-        [path addLineToPoint:CGPointMake(cx, cy + arm)];
+        CGFloat arm = kCMGuideCenterCrossArm;
+        [guidesPath moveToPoint:CGPointMake(cx - arm, cy)];
+        [guidesPath addLineToPoint:CGPointMake(cx + arm, cy)];
+        [guidesPath moveToPoint:CGPointMake(cx, cy - arm)];
+        [guidesPath addLineToPoint:CGPointMake(cx, cy + arm)];
     }
 
-    // 90% Action Safe area
+    // Safe area (P1-11): shared CMSafeAreaRect geometry based on AspectFit visible video rect.
+    //   1pt solid #F2F4F7 alpha 0.90; aspectNum==0 follows picture; widthPercent clamped 50..100.
     if (_config.safeAreaEnabled) {
-        CGRect safeRect = CGRectInset(b, b.size.width * 0.05, b.size.height * 0.05);
-        [path appendPath:[UIBezierPath bezierPathWithRect:safeRect]];
+        CGRect safeRect = CMSafeAreaRect(b,
+                                         _videoSize,
+                                         _config.safeAreaAspectNum,
+                                         _config.safeAreaAspectDen,
+                                         _config.safeAreaWidthPercent);
+        if (!CGRectIsEmpty(safeRect) && safeRect.size.width > 1.0 && safeRect.size.height > 1.0) {
+            [primaryPath appendPath:[UIBezierPath bezierPathWithRect:safeRect]];
+        }
     }
 
-    _guidesLayer.path = path.CGPath;
+    _guidesLayer.path = guidesPath.CGPath;
+    _primaryGuideLayer.path = primaryPath.CGPath;
 }
 
 - (void)updateHistogramBins:(const uint32_t *)bins rgbMode:(BOOL)rgbMode {
@@ -491,7 +534,7 @@
     f.origin.x += tr.x;
     f.origin.y += tr.y;
     f.origin.x = MAX(8.0, MIN(self.bounds.size.width - f.size.width - 8.0, f.origin.x));
-    f.origin.y = MAX(8.0, MIN(self.bounds.size.height - f.size.height - 8.0, f.origin.y));
+    f.origin.y = MAX(8.0, MIN(self.bounds.size.height + _scopeGutter - f.size.height - 8.0, f.origin.y));
     _scopeWindow.frame = f;
     _scopeCustomOrigin = f.origin;
     _scopeManuallyPositioned = YES;
@@ -499,9 +542,9 @@
     if (gr.state == UIGestureRecognizerStateEnded) {
         // Snap gently to nearest corner
         CGFloat midX = self.bounds.size.width * 0.5;
-        CGFloat midY = self.bounds.size.height * 0.5;
+        CGFloat midY = (self.bounds.size.height + _scopeGutter) * 0.5;
         CGFloat targetX = (CGRectGetMidX(f) < midX) ? 14.0 : (self.bounds.size.width - f.size.width - 14.0);
-        CGFloat targetY = (CGRectGetMidY(f) < midY) ? 14.0 : (self.bounds.size.height - f.size.height - 12.0);
+        CGFloat targetY = (CGRectGetMidY(f) < midY) ? 14.0 : (self.bounds.size.height + _scopeGutter - f.size.height - 12.0);
         _scopeCustomOrigin = CGPointMake(targetX, targetY);
         [UIView animateWithDuration:0.20 animations:^{
             CGRect sf = self->_scopeWindow.frame;

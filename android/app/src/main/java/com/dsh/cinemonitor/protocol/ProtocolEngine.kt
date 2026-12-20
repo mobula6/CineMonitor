@@ -41,8 +41,14 @@ interface ProtocolEngine {
 
         fun onError(errorCode: Int, message: String)
 
-        /** 参数写失败（已自动回读/回滚）；reason 为中文原因。 */
+        /** 参数写失败（已自动回读/回滚）；reason 为中文原因。保留兼容旧调用方/日志。 */
         fun onWritePropertyFailed(propertyId: Int, statusCode: Int, reason: String)
+
+        /** P1-1：连接步骤（WS→HELLO→PIN→SDP→ICE→DTLS→DATA_CHANNEL→PROTO_HELLO→PREVIEW）。 */
+        fun onConnectionStep(step: ConnectionStep) {}
+
+        /** P1-14：结构化参数写失败信息（含 paramKey/target/range/errorCode/statusCode）。 */
+        fun onParameterWriteFailed(info: WriteFailureInfo) {}
 
         /** 开始/停止/暂停录制命令失败；reason 为中文原因。 */
         fun onRecordingCommandFailed(isStart: Boolean, statusCode: Int, reason: String)
@@ -71,6 +77,8 @@ interface ProtocolEngine {
     val zoomState: ZoomState
     val sessionState: SessionState
     val isSwitchingPreviewProfile: Boolean
+    /** P1-14 / P2-4：相机端只读属性集合（写响应 status==3 时记录），供扩展面板/参数编辑器置灰。 */
+    val readOnlyProps: Set<Int> get() = emptySet()
 
     var autoReconnect: Boolean
 
@@ -82,6 +90,8 @@ interface ProtocolEngine {
 
     /** clean=true 走优雅断连（DisconnectEvent→150ms→关 DC→100ms→关 PC）；false 立即关闭。 */
     fun disconnect(clean: Boolean = true)
+    /** Attempt one full media re-negotiation after first-frame retries fail. */
+    fun retryMissingStream(): Boolean = false
 
     // ---- 预览 ----
     /** fps=0 时按 [previewProfile] 解析；优先 H.264（若相机宣告）否则 H265_MAIN；audioChannels=2。 */
@@ -100,16 +110,22 @@ interface ProtocolEngine {
     fun pauseRecording()
     fun identifyCamera()
 
-    // ---- 曝光 / 色彩 / 对焦 ----
-    fun setIso(iso: Int, isAuto: Boolean)
+    // ---- 曝光 / 色彩 / 对焦（P1-7/P1-14：final=false 为拖动中，final=true 为松手/提交；默认 true 保持旧语义） ----
+    fun setIso(iso: Int, isAuto: Boolean, final: Boolean = true)
     fun setShutterDisplayMode(mode: ShutterDisplayMode)
-    fun setShutterSpeedDenominator(den: Int, isAuto: Boolean)
-    fun setShutterAngle(angleDegrees: Float, isAuto: Boolean)
-    fun setWhiteBalanceKelvin(kelvin: Int, isAuto: Boolean)
-    fun setTint(tint: Int, isAuto: Boolean)
-    fun setExposureCompensation(stops: Float)
-    fun setFocusValue(value: Float, isAuto: Boolean)
+    fun setShutterSpeedDenominator(den: Int, isAuto: Boolean, final: Boolean = true)
+    fun setShutterAngle(angleDegrees: Float, isAuto: Boolean, final: Boolean = true)
+    fun setWhiteBalanceKelvin(kelvin: Int, isAuto: Boolean, final: Boolean = true)
+    fun setTint(tint: Int, isAuto: Boolean, final: Boolean = true)
+    fun setExposureCompensation(stops: Float, final: Boolean = true)
+    fun setFocusValue(value: Float, isAuto: Boolean, final: Boolean = true)
     fun setFocusLocked(locked: Boolean)
+
+    /** P2-4：光圈写（CAM_APERTURE 33，field1 float32；值须在 availableApertures 内）。 */
+    fun setAperture(aperture: Float)
+
+    /** P2-4：AE 偏好写（CAM_AUTO_EXPOSURE_PREFERENCE 39，field1 varint）。 */
+    fun setAutoExposurePreference(pref: Int)
 
     /** 视口点按对焦：POI SINGLE_SHOT_AF，归一化坐标 [0,1]。 */
     fun tapFocus(x: Float, y: Float)

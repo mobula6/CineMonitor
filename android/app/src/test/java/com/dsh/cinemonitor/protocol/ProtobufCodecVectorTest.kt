@@ -1,6 +1,7 @@
 package com.dsh.cinemonitor.protocol
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -125,6 +126,139 @@ class ProtobufCodecVectorTest {
             val actual = msgs.joinToString("#") { canonical(it) }
             assertEquals("decoder mismatch for ${v.name}", v.canonical, actual)
         }
+    }
+
+    // ---- P1-14 / P2-4 新增编解码向量（对照 iPad cm_pb_* 与设备实测属性矩阵）----
+
+    private fun decodeProp(propId: Int, valueHex: String): PbProperty {
+        val value = ProtobufCodec.fromHex(valueHex)
+        val msg = ProtobufCodec.decodeSubordinateMessages(ServerPb.readPropResp(1, propId, value)).single()
+        val prop = msg.property
+        assertNotNull("property missing for $propId", prop)
+        assertEquals(propId, prop!!.id)
+        assertTrue(prop.hasValue)
+        return prop
+    }
+
+    @Test
+    fun extendedPropertyDecodeGoldenVectors() {
+        // 16 CAM_STABILIZATION 读 0801 → level=1
+        assertEquals(1, decodeProp(PropId.CAM_STABILIZATION, "0801").stabilizationLevel)
+
+        // 32 CAM_STABILIZATION_VALUES 0a084c656e7332356d6d12020102 → ["Lens25mm"], [1,2]
+        val stabVals = decodeProp(PropId.CAM_STABILIZATION_VALUES, "0a084c656e7332356d6d12020102")
+        assertEquals("Lens25mm", stabVals.stabilizationLensName)
+        assertEquals(listOf(1, 2), stabVals.stabilizationValues)
+        // 非 packed 重复 varint 也兼容
+        assertEquals(listOf(1, 2), decodeProp(PropId.CAM_STABILIZATION_VALUES, "10011002").stabilizationValues)
+
+        // 31 CAM_APERTURE_VALUES 0a084c656e7332356d6d1204b81ee53f → "Lens25mm", [1.79]
+        val apVals = decodeProp(PropId.CAM_APERTURE_VALUES, "0a084c656e7332356d6d1204b81ee53f")
+        assertEquals("Lens25mm", apVals.apertureLensName)
+        assertEquals(listOf(1.79f), apVals.apertureValues)
+        // 非 packed float32
+        assertEquals(listOf(1.79f), decodeProp(PropId.CAM_APERTURE_VALUES, "15b81ee53f").apertureValues)
+
+        // 40 CAM_LIGHT 读 1832 → enabled=false, value=50
+        val light = decodeProp(PropId.CAM_LIGHT, "1832")
+        assertFalse(light.lightEnabled)
+        assertEquals(50, light.lightValue)
+        // 写 enabled=true,value=50 → 08011832（字段升序）；enabled=false,value=50 → 1832
+        assertEquals("0a0f083c320b0a090828c2020408011832", ProtobufCodec.toHex(ProtobufCodec.encodeWriteLight(60, true, 50)))
+        assertEquals("0a0d083d32090a070828c202021832", ProtobufCodec.toHex(ProtobufCodec.encodeWriteLight(61, false, 50)))
+
+        // 37 CAM_ZOOM_TRANSITION 0d0000803f → 1.0f
+        assertEquals(1.0f, decodeProp(PropId.CAM_ZOOM_TRANSITION, "0d0000803f").zoomTransition)
+
+        // 38 AVAILABLE_AUTO_EXPOSURE_PREFERENCES 0a0103 → [3]
+        assertEquals(listOf(3), decodeProp(PropId.AVAILABLE_AUTO_EXPOSURE_PREFERENCES, "0a0103").autoExposurePreferences)
+        // 39 CAM_AUTO_EXPOSURE_PREFERENCE 0803 → 3
+        assertEquals(3, decodeProp(PropId.CAM_AUTO_EXPOSURE_PREFERENCE, "0803").autoExposurePreference)
+
+        // 19 RECORDING_FORMAT 08801e10f0101801 → 3840,2160,colorSpace=1,openGate=false
+        val fmt = decodeProp(PropId.RECORDING_FORMAT, "08801e10f0101801")
+        assertEquals(3840, fmt.width)
+        assertEquals(2160, fmt.height)
+        assertEquals(1, fmt.colorSpace)
+        assertFalse(fmt.isOpenGate)
+
+        // 24 AUDIO_SOURCE 0a0744656661756c741002 → Default, 2
+        val audio = decodeProp(PropId.AUDIO_SOURCE, "0a0744656661756c741002")
+        assertEquals("Default", audio.audioSourceName)
+        assertEquals(2, audio.audioNumChannels)
+
+        // 17 CAM_FOCUS_MARKERS 0d0000003f2802 → 0.5, 2
+        val fm = decodeProp(PropId.CAM_FOCUS_MARKERS, "0d0000003f2802")
+        assertEquals(0.5f, fm.focusMarkerPos)
+        assertEquals(2, fm.focusMarkerState)
+
+        // 20 STATE 0802 → 2
+        assertEquals(2, decodeProp(PropId.STATE, "0802").stateCode)
+
+        // 35/36/43/44 空值（实测空）→ 安全解析，hasValue=true，无字段
+        val presets = decodeProp(PropId.AVAILABLE_SETTINGS_PRESETS, "")
+        assertTrue(presets.settingsPresets.isEmpty())
+        val preset = decodeProp(PropId.SETTINGS_PRESET, "")
+        assertEquals("", preset.settingsPreset)
+        assertTrue(decodeProp(PropId.CONTINUOUS_RECORDING, "").hasValue)
+        assertTrue(decodeProp(PropId.FLICKER_FREE_SHUTTER, "").hasValue)
+
+        // 29 CAM_SHUTTER_RANGE 实测 `0a084c656e7332356d6d1204080110181a05080110c03e` → 1/24 .. 1/8000
+        val shRange = decodeProp(PropId.CAM_SHUTTER_RANGE, "0a084c656e7332356d6d1204080110181a05080110c03e")
+        assertEquals(24, shRange.shutterMin.den)
+        assertEquals(8000, shRange.shutterMax.den)
+
+        // 28 CAM_FRAME_RATE_RANGE 实测含 lens 名 f1 与 packed f4 列表
+        val fpsRange = decodeProp(
+            PropId.CAM_FRAME_RATE_RANGE,
+            "0a084c656e7332356d6d1204080c10011a04083c10012204080c10012204080d1001",
+        )
+        assertEquals(12, fpsRange.fpsMin.num)
+        assertEquals(1, fpsRange.fpsMin.den)
+        assertEquals(60, fpsRange.fpsMax.num)
+        assertEquals(listOf(PbRational(12, 1), PbRational(13, 1)), fpsRange.fpsValues)
+    }
+
+    @Test
+    fun newWriteEncodersMatchGoldenWireVectors() {
+        // P2-4 CAM_APERTURE(33) field1 float32 1.79
+        assertEquals(
+            "0a10083c320c0a0a08218a02050db81ee53f",
+            ProtobufCodec.toHex(ProtobufCodec.encodeWriteAperture(60, 1.79f)),
+        )
+        assertEquals(
+            "0a10083d320c0a0a08218a02050d33333340",
+            ProtobufCodec.toHex(ProtobufCodec.encodeWriteAperture(61, 2.8f)),
+        )
+        // P2-4 CAM_AUTO_EXPOSURE_PREFERENCE(39) field1 varint 3
+        assertEquals(
+            "0a0d083d32090a070827ba02020803",
+            ProtobufCodec.toHex(ProtobufCodec.encodeWriteAutoExposurePreference(61, 3)),
+        )
+    }
+
+    @Test
+    fun encodeWriteIsoMatchesIPadCByteForByte() {
+        // 与 iPad cm_pb_encode_write_iso 生成的现有向量（ENC write_iso_auto / write_iso_manual）一致
+        assertEquals("0a0c081432080a06080842020801", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(20, true, 0)))
+        assertEquals("0a0f0815320b0a0908084205080210a006", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(21, false, 800)))
+        // 边界值：编码器只按传入值编码（不 clamp）
+        assertEquals("0a0e083c320a0a080808420408021032", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(60, false, 50)))
+        assertEquals("0a0f083d320b0a09080842050802108019", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(61, false, 3200)))
+        assertEquals("0a0f083e320b0a09080842050802108c19", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(62, false, 3212)))
+        assertEquals("0a0f083f320b0a09080842050802108064", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(63, false, 12800)))
+        // AUTO 只写 metering，忽略 iso 值
+        assertEquals("0a0c081432080a06080842020801", ProtobufCodec.toHex(ProtobufCodec.encodeWriteIso(20, true, 3212)))
+    }
+
+    @Test
+    fun clampIsoToRangePureFunction() {
+        assertEquals(50, ProtobufCodec.clampIsoToRange(10, 50, 3200))
+        assertEquals(3200, ProtobufCodec.clampIsoToRange(6400, 50, 3200))
+        assertEquals(800, ProtobufCodec.clampIsoToRange(800, 50, 3200))
+        // 范围无效（未收到 27）不钳制，由引擎按范围未就绪拒绝
+        assertEquals(800, ProtobufCodec.clampIsoToRange(800, 0, 0))
+        assertEquals(800, ProtobufCodec.clampIsoToRange(800, 3200, 50))
     }
 
     @Test

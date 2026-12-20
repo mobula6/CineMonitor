@@ -22,12 +22,16 @@ class CameraStateReducerTest {
         assertEquals(60, initial.fpsMaxNum)
         assertEquals(24, initial.shutterMinDen)
         assertEquals(8000, initial.shutterMaxDen)
-        assertEquals(32, initial.isoMin)
-        assertEquals(6400, initial.isoMax)
-        assertEquals(2500, initial.wbMin)
-        assertEquals(10000, initial.wbMax)
-        assertEquals(-50, initial.tintMin)
-        assertEquals(50, initial.tintMax)
+        // P1-14：未收到 27/25/26 前范围显式不可用（0/0，禁止 32–6400 / 2500–10000 / -50..50 回退）
+        assertEquals(0, initial.isoMin)
+        assertEquals(0, initial.isoMax)
+        assertEquals(0, initial.wbMin)
+        assertEquals(0, initial.wbMax)
+        assertEquals(0, initial.tintMin)
+        assertEquals(0, initial.tintMax)
+        assertFalse(initial.isIsoRangeAvailable)
+        assertFalse(initial.isWbRangeAvailable)
+        assertFalse(initial.isTintRangeAvailable)
         assertEquals(-2.0f, initial.evMin)
         assertEquals(2.0f, initial.evMax)
         assertEquals(0.0f, initial.focusMin)
@@ -325,14 +329,28 @@ class CameraStateReducerTest {
         assertEquals("Built-in Mic", s.audioSourceName)
         assertEquals(4, s.audioChannels)
 
+        // 未收到范围前为不可用；收到 0/0 非法范围也应保持不可用
+        s = apply(s, PbProperty(id = PropId.CAM_WHITE_BALANCE_RANGE, hasValue = true, wbMin = 0, wbMax = 0))
+        assertEquals(0, s.wbMin)
+        assertEquals(0, s.wbMax)
+        assertFalse(s.isWbRangeAvailable)
         s = apply(s, PbProperty(id = PropId.CAM_WHITE_BALANCE_RANGE, hasValue = true, wbMin = 2500, wbMax = 10000))
+        assertTrue(s.isWbRangeAvailable)
         assertEquals(2500, s.wbMin)
         assertEquals(10000, s.wbMax)
-        s = apply(s, PbProperty(id = PropId.CAM_WHITE_BALANCE_RANGE, hasValue = true, wbMin = 0, wbMax = 0))
-        assertEquals(2500, s.wbMin)
+        // Tint 0/0 视为未收到 → 保持不可用
+        s = apply(s, PbProperty(id = PropId.CAM_TINT_RANGE, hasValue = true, tintMin = 0, tintMax = 0))
+        assertFalse(s.isTintRangeAvailable)
         s = apply(s, PbProperty(id = PropId.CAM_TINT_RANGE, hasValue = true, tintMin = -50, tintMax = 50))
+        assertTrue(s.isTintRangeAvailable)
         assertEquals(-50, s.tintMin)
+        assertEquals(50, s.tintMax)
+        // ISO 范围非法（max<min）被忽略
+        s = apply(s, PbProperty(id = PropId.CAM_SENSIBILITY_RANGE, hasValue = true, isoMin = 0, isoMax = 0))
+        assertFalse(s.isIsoRangeAvailable)
+        assertEquals(0, s.isoMin)
         s = apply(s, PbProperty(id = PropId.CAM_SENSIBILITY_RANGE, hasValue = true, isoMin = 100, isoMax = 12800))
+        assertTrue(s.isIsoRangeAvailable)
         assertEquals(100, s.isoMin)
         assertEquals(12800, s.isoMax)
         s = apply(s, PbProperty(id = PropId.CAM_EXPOSURE_COMP_RANGE, hasValue = true, evMin = -3.0f, evMax = 3.0f))
@@ -374,6 +392,133 @@ class CameraStateReducerTest {
 
         val s = apply(initial, PbProperty(id = PropId.AVAILABLE_LUTS, hasValue = true, availableLuts = listOf("Film.cube", "")))
         assertEquals(listOf("Film.cube"), s.availableLuts)
+    }
+
+    @Test
+    fun extendedPropertiesParseApplyAndUnsupportedFlags() {
+        // 31 CAM_APERTURE_VALUES
+        var s = apply(
+            initial,
+            PbProperty(
+                id = PropId.CAM_APERTURE_VALUES, hasValue = true,
+                apertureLensName = "Lens25mm", apertureValues = listOf(1.79f, 2.8f),
+            ),
+        )
+        assertEquals(listOf(1.79f, 2.8f), s.availableApertures)
+        assertEquals("Lens25mm", s.apertureLensName)
+        // 0 或负值过滤；空列表清空（换镜头无可用列表时不残留旧镜头）
+        s = apply(s, PbProperty(id = PropId.CAM_APERTURE_VALUES, hasValue = true, apertureValues = listOf(0f, -1f)))
+        assertEquals(emptyList<Float>(), s.availableApertures)
+
+        // 32 CAM_STABILIZATION_VALUES
+        s = apply(
+            s,
+            PbProperty(
+                id = PropId.CAM_STABILIZATION_VALUES, hasValue = true,
+                stabilizationLensName = "Lens25mm", stabilizationValues = listOf(1, 2),
+            ),
+        )
+        assertEquals(listOf(1, 2), s.availableStabilizationLevels)
+        assertEquals("Lens25mm", s.stabilizationLensName)
+
+        // 35/36 场景预设
+        s = apply(s, PbProperty(id = PropId.AVAILABLE_SETTINGS_PRESETS, hasValue = true, settingsPresets = listOf("A", "", "B")))
+        assertEquals(listOf("A", "B"), s.availableSettingsPresets)
+        s = apply(s, PbProperty(id = PropId.SETTINGS_PRESET, hasValue = true, settingsPreset = "A"))
+        assertEquals("A", s.settingsPreset)
+        s = apply(s, PbProperty(id = PropId.SETTINGS_PRESET, hasValue = true, settingsPreset = ""))
+        assertNull(s.settingsPreset)
+
+        // 37 CAM_ZOOM_TRANSITION
+        s = apply(s, PbProperty(id = PropId.CAM_ZOOM_TRANSITION, hasValue = true, zoomTransition = 1.0f))
+        assertEquals(1.0f, s.zoomTransition)
+
+        // 38/39 AE 偏好
+        s = apply(s, PbProperty(id = PropId.AVAILABLE_AUTO_EXPOSURE_PREFERENCES, hasValue = true, autoExposurePreferences = listOf(3)))
+        assertEquals(listOf(3), s.availableAutoExposurePreferences)
+        s = apply(s, PbProperty(id = PropId.CAM_AUTO_EXPOSURE_PREFERENCE, hasValue = true, autoExposurePreference = 3))
+        assertEquals(3, s.autoExposurePreference)
+
+        // 17 FOCUS_MARKERS
+        s = apply(s, PbProperty(id = PropId.CAM_FOCUS_MARKERS, hasValue = true, focusMarkerPos = 0.5f, focusMarkerState = 2))
+        assertEquals(0.5f, s.focusMarkerPos)
+        assertEquals(2, s.focusMarkerState)
+
+        // 20 STATE / 21 CLOUD_STATE
+        s = apply(s, PbProperty(id = PropId.STATE, hasValue = true, stateCode = 2))
+        assertEquals(2, s.cameraStateCode)
+        assertFalse(s.cloudStateRawPresent)
+        s = apply(s, PbProperty(id = PropId.CLOUD_STATE, hasValue = true))
+        assertTrue(s.cloudStateRawPresent)
+
+        // 43/44 收到响应 → 清除 unsupported；未支持标记由读取超时设置
+        var unsupported = s.copy(continuousRecordingUnsupported = true, flickerFreeShutterUnsupported = true)
+        unsupported = apply(unsupported, PbProperty(id = PropId.CONTINUOUS_RECORDING, hasValue = true))
+        assertFalse(unsupported.continuousRecordingUnsupported)
+        assertTrue(unsupported.flickerFreeShutterUnsupported)
+        unsupported = apply(unsupported, PbProperty(id = PropId.FLICKER_FREE_SHUTTER, hasValue = true))
+        assertFalse(unsupported.flickerFreeShutterUnsupported)
+
+        // 34 FOCUS_RANGE 上报后标记 focusRangeFromCamera
+        assertFalse(initial.focusRangeFromCamera)
+        val focused = apply(initial, PbProperty(id = PropId.CAM_FOCUS_RANGE, hasValue = true, focusMin = 0f, focusMax = 10f))
+        assertTrue(focused.focusRangeFromCamera)
+        assertEquals(10f, focused.focusMax)
+    }
+
+    @Test
+    fun xiaomiLocalCameraZoomConvertsToGlobalUsingActiveLens() {
+        val l15 = CameraLens("Lens15mm", lensType = 1, focalLengthMm = 15, opticalZoomFactor = 0.6f, zoomMin = 1f, zoomMax = 10f)
+        val l25 = CameraLens("Lens25mm", lensType = 5, focalLengthMm = 25, opticalZoomFactor = 1f, zoomMin = 1f, zoomMax = 10f)
+        val l49 = CameraLens("Lens49mm", lensType = 3, focalLengthMm = 49, opticalZoomFactor = 2f, zoomMin = 1f, zoomMax = 10f)
+        val auto = CameraLens("LensAuto", lensType = 2, focalLengthMm = 25, opticalZoomFactor = 1f, zoomMin = 0.6f, zoomMax = 10f)
+        var s = CameraState(
+            availableLenses = listOf(l15, l25, l49, auto),
+            activeCameraId = "Lens25mm",
+        )
+        assertEquals(0.6f, s.currentZoomMin, 1e-4f)
+        assertEquals(20.0f, s.currentZoomMax, 1e-4f)
+        assertEquals(listOf(0.6f, 1.0f, 2.0f), s.rearOpticalZoomStops)
+
+        // Lens25mm 本地 2.0 = 全局 2.0
+        s = apply(s, PbProperty(id = PropId.CAM_ZOOM, hasValue = true, zoomFactor = 2f))
+        assertEquals(2.0f, s.zoomFactor, 1e-4f)
+        assertEquals(2.0f, s.zoomFactorRaw, 1e-4f)
+
+        // 切到 Lens15mm（optical 0.6）：缓存 raw 重新换算为全局；相机推 1.0（本地）→ 全局 0.6
+        s = apply(s, PbProperty(id = PropId.ACTIVE_CAM, hasValue = true, activeCamId = "Lens15mm"))
+        assertEquals(1.2f, s.zoomFactor, 1e-4f)
+        s = apply(s, PbProperty(id = PropId.CAM_ZOOM, hasValue = true, zoomFactor = 1f))
+        assertEquals(0.6f, s.zoomFactor, 1e-4f)
+        assertEquals(1.0f, s.zoomFactorRaw, 1e-4f)
+
+        // 切到 Lens49mm（optical 2.0）：本地 1.0 → 全局 2.0；本地 2.5 → 全局 5.0
+        s = apply(s, PbProperty(id = PropId.ACTIVE_CAM, hasValue = true, activeCamId = "Lens49mm"))
+        assertEquals(2.0f, s.zoomFactor, 1e-4f)
+        s = apply(s, PbProperty(id = PropId.CAM_ZOOM, hasValue = true, zoomFactor = 2.5f))
+        assertEquals(5.0f, s.zoomFactor, 1e-4f)
+        assertEquals(2.5f, s.zoomFactorRaw, 1e-4f)
+    }
+
+    @Test
+    fun frameRateRangeDecodesAllOptionsBeyond16() {
+        fun rat(n: Int, d: Int): ByteArray {
+            val r = ServerPb.Writer(); r.u(1, n.toLong()); r.u(2, d.toLong()); return r.bytes()
+        }
+        val w = ServerPb.Writer()
+        w.len(2, rat(12, 1))
+        w.len(3, rat(60, 1))
+        for (n in 12..60) w.len(4, rat(n, 1))
+        val msg = ProtobufCodec.decodeSubordinateMessages(
+            ServerPb.propChanged(1, PropId.CAM_FRAME_RATE_RANGE, w.bytes())
+        ).single()
+        val s = apply(prop = msg.property!!)
+        // 实测 Xiaomi 3.3.2：f4 含 12..60 共 49 档；不能被 16 项上限截断导致选不到 30/50/60。
+        assertEquals(49, s.protocolFrameRates.size)
+        assertEquals(12, s.protocolFrameRates.first().num)
+        assertEquals(60, s.protocolFrameRates.last().num)
+        assertTrue(s.availableShootingFrameRates.any { it.num == 30 && it.den == 1 })
+        assertEquals(60, s.availableShootingFrameRates.last().num)
     }
 
     @Test

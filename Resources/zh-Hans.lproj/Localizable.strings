@@ -13,7 +13,7 @@
 "hud.status.stby" = "待机";
 "hud.status.rec" = "录制中";
 "hud.status.waiting_camera" = "等待连接相机";
-"hud.status.waiting_hint" = "点击右上角「连接」或在 iPhone 开启远程摄影机";
+"hud.status.waiting_hint" = "点右上角「连接」选择相机";
 "hud.status.reconnecting_banner" = "画面已冻结 · 正在重新连接 (%ld)";
 "hud.status.connecting" = "正在连接相机...";
 
@@ -25,7 +25,7 @@
 "tool.waveform" = "波形";
 "tool.frame" = "辅助线";
 "tool.lut" = "LUT";
-"tool.transform" = "变换";
+"tool.transform" = "镜像";
 "tool.clean" = "纯净";
 "tool.rail" = "控制轨";
 
@@ -42,7 +42,7 @@
 "tool.cfg.hist_rgb" = "RGB";
 "tool.cfg.frame_title" = "画幅辅助线";
 "tool.cfg.off" = "关闭";
-"tool.cfg.transform_title" = "画面变换";
+"tool.cfg.transform_title" = "画面镜像";
 "tool.cfg.mirror" = "水平镜像";
 "tool.cfg.flip" = "垂直翻转";
 "tool.cfg.rot180" = "旋转 180°";
@@ -72,14 +72,18 @@
 "viewport.monitor_zoom_badge" = "监看放大 %.1fx";
 "viewport.frozen_banner" = "画面已冻结 · 正在重新连接";
 "viewport.waiting_title" = "等待相机信号";
-"viewport.waiting_subtitle" = "请确认 iPhone Blackmagic Camera 已开启「远程摄影机」并处于同一局域网";
+"viewport.waiting_subtitle" = "请在同一局域网内打开 Blackmagic Camera，开启「远程摄影机」";
 
 /* 连接与设备发现页 */
 "conn.title" = "相机连接 · BLACKMAGIC 远程摄影机";
 "conn.scan" = "扫描局域网";
 "conn.close" = "关闭";
+"conn.disconnect_btn" = "断开";
+"conn.disconnect_recording_title" = "录制中 · 确认断开？";
+"conn.disconnect_recording_msg" = "断开后，这台设备将停止监看和遥控相机。确定断开吗？";
+"conn.disconnect_confirm_btn" = "断开";
 "conn.discovered_header" = "已发现的局域网相机 (_bmd-cam-control._tcp)";
-"conn.scanning_empty" = "正在扫描局域网...\n请确保 iPhone 已打开 Blackmagic Camera 并开启「远程摄影机」。";
+"conn.scanning_empty" = "正在搜索局域网内的相机…\n请在拍摄设备上打开 Blackmagic Camera，\n开启「远程摄影机」并连接同一网络。";
 "conn.manual_header" = "手动 IP 连接";
 "conn.host_placeholder" = "相机 IP（例如 192.168.1.10）";
 "conn.port_placeholder" = "端口（默认 2222）";
@@ -104,7 +108,6 @@
 "settings.profile_30" = "标准 30P";
 "settings.profile_60" = "流畅 60P";
 "settings.monitor_volume" = "监听音量";
-"settings.screen_brightness" = "屏幕亮度";
 "settings.mute" = "静音";
 "settings.unmute" = "取消静音";
 "settings.rec_safety_lock" = "录制防误触锁（长按 0.35 秒停录）";
@@ -161,3 +164,102 @@
 "diag.close" = "关闭";
 "diag.section.summary" = "实时运行摘要";
 "diag.section.logs" = "有界运行日志（已自动脱敏，最多 500 条）";
+
+/* v0.4.5 遥测 / 顶栏硬软解徽标 (P2-1) */
+"hud.decode.hw" = "硬解";
+"hud.decode.sw" = "软解";
+
+/* v0.4.5 辅助线与安全框面板 (P1-10 / P1-11) */
+"tool.guide.title" = "辅助线与安全框";
+"tool.guide.done" = "完成";
+"tool.guide.section.aspect" = "画幅参考";
+"tool.guide.section.overlay" = "叠加";
+"tool.guide.section.matte" = "遮罩浓度";
+"tool.guide.section.safe_area" = "安全框设置";
+"guide.thirds" = "三分线";
+"guide.center_cross" = "中心十字";
+"guide.safe_area" = "安全框";
+"guide.matte.light" = "浅";
+"guide.matte.medium" = "中";
+"guide.matte.deep" = "深";
+"guide.matte.hint" = "画幅外的压暗程度";
+"guide.safe.follow" = "跟随画面";
+"guide.safe.custom" = "自定义";
+"guide.safe.width" = "宽度";
+"guide.safe.ratio_wh" = "比例";
+
+/* v0.4.5 快捷设置 / 相机扩展面板 (P1-2 / P2-4) */
+"settings.camera_ext" = "相机扩展参数";
+"cam.ext.readonly" = "相机端只读";
+"cam.ext.unsupported" = "相机未提供";
+"cam.ext.stabilization" = "防抖";
+"cam.ext.aperture" = "光圈";
+"cam.ext.light" = "补光灯";
+"cam.ext.light_level" = "亮度";
+"cam.ext.ae_pref" = "自动曝光偏好";
+"cam.ext.zoom_transition" = "变焦过渡";
+"cam.ext.presets" = "场景预设";
+"cam.ext.format" = "录制格式";
+"cam.ext.audio_source" = "音频源";
+"cam.stab.level1" = "标准";
+"cam.stab.level2" = "增强";
+"cam.stab.level_unknown" = "等级 %d";
+"cam.ae.speed" = "速度优先";
+"cam.ae.balanced" = "均衡";
+"cam.ae.quality" = "质量优先";
+"cam.ae.unknown" = "偏好 #%d";
+
+/* v0.4.5 参数名 (P1-14 / P1-7) */
+"param.iso" = "ISO";
+"param.wb" = "白平衡";
+"param.tint" = "色调";
+"param.shutter" = "快门";
+"param.focus" = "对焦";
+"param.ev" = "曝光补偿";
+"param.stabilization" = "防抖";
+"param.aperture" = "光圈";
+"param.light" = "补光灯";
+"param.ae_pref" = "自动曝光偏好";
+
+/* v0.4.5 连接状态与步骤 (P1-1) */
+"conn.step.ws" = "建立连接";
+"conn.step.hello" = "设备鉴权";
+"conn.step.pin" = "等待配对码";
+"conn.step.sdp" = "媒体协商";
+"conn.step.ice" = "建立通路";
+"conn.step.dtls" = "安全握手";
+"conn.step.data_channel" = "控制通道";
+"conn.step.proto_hello" = "遥控握手";
+"conn.step.preview" = "等待首帧画面";
+"conn.slow_hint" = "连接较慢，请确认相机在线";
+"conn.camera_busy" = "相机已被其他设备控制，请先在该设备上断开连接。";
+"conn.no_video" = "已连接，未收到画面。请先断开其他监看端，等相机恢复后重试。";
+"conn.timeout" = "相机未响应。请先断开其他监看端。若相机待机中，可回桌面再返回相机，然后重新扫描。";
+"conn.cancel" = "取消";
+"conn.cancelled" = "已取消连接";
+"conn.local_network_hint" = "请到 系统设置 > 隐私与安全性 > 本地网络 允许 CineMonitor";
+
+/* v0.4.5 写失败 / 返回 / 音频 Toast */
+"toast.param_write_failed_range" = "%@ %@ 写入失败（范围 %@–%@）";
+"toast.param_write_failed_readonly" = "%@ 为相机端只读";
+"toast.focus_unconfirmed" = "相机未确认对焦，请检查连接";
+"toast.param_write_failed_timeout" = "%@ %@ 写入超时，已恢复相机值";
+"toast.zoom_failed" = "变焦写入失败，已恢复相机值";
+"toast.audio_muted" = "监听已静音";
+"toast.audio_unmuted" = "监听已取消静音";
+"toast.back_recording" = "正在录制，请先停止录制";
+"toast.back_confirm_title" = "断开并退出？";
+"toast.back_confirm_msg" = "当前正在连接相机，退出将断开连接。";
+"common.cancel" = "取消";
+"common.confirm" = "确认";
+"common.disconnect_exit" = "断开并退出";
+
+/* v0.4.5 诊断页标签 (P1-15) */
+"diag.platform" = "系统";
+"diag.decode_path" = "解码路径";
+"diag.compat" = "兼容路径";
+
+"tool.palette" = "工具";
+"settings.clean_info" = "纯净模式显示相机信息";
+
+"clean.record_hint" = "单击退出 · 单指长按对焦 · 三指长按开始或停止录制（0.35 秒）";

@@ -3,10 +3,52 @@
 #import "../Protocol/CMRemoteController.h"
 #import "../Protocol/CMZoomController.h"
 #import "../Media/CMWebRTCEngine.h"
+#import "../Media/CMAudioEngine.h"
 #import "../UI/CMDiagnosticLogger.h"
+#import "../UI/CMCompatibility.h"
+#import "../UI/CMPreferences.h"
+#import "../UI/CMConnectionSheetView.h"
+#import "../UI/CMAnimation.h"
+#import "../UI/CMLocalization.h"
 #import <mach/mach.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdio.h>
+#import <objc/message.h>
+#import <unistd.h>
+
+// Integration-only declaration of the P2-3 thread-safe audio snapshot API (contract §4.3 E).
+// Guarded at runtime with respondsToSelector; falls back to -latestLevels when unavailable.
+@interface CMAudioEngine (CMIntegrationSnapshot)
+- (void)getLatestLevelsLeftRMS:(float *)leftRMS
+                      rightRMS:(float *)rightRMS
+                      peakLeft:(float *)peakLeft
+                     peakRight:(float *)peakRight
+                   clippedLeft:(BOOL *)clippedLeft
+                  clippedRight:(BOOL *)clippedRight
+                  timestamp:(NSTimeInterval *)timestampSec;
+@end
+
+static NSString *CMColorSpaceText(int32_t colorSpace) {
+    switch (colorSpace) {
+        case 0: return @"Rec.709";
+        case 1: return @"Rec.709";
+        case 2: return @"Rec.2020";
+        case 3: return @"Rec.2020 HLG";
+        case 4: return @"Rec.2020 PQ";
+        default: return [NSString stringWithFormat:@"ColorSpace(%d)", colorSpace];
+    }
+}
+
+static NSString *CMVideoProfileText(CMRemoteVideoCodec codec) {
+    switch (codec) {
+        case CMRemoteVideoCodecH265Main: return @"Main";
+        case CMRemoteVideoCodecH265Main10: return @"Main10";
+        case CMRemoteVideoCodecH265Main422_10: return @"Main422-10";
+        case CMRemoteVideoCodecH264: return @"";
+        case CMRemoteVideoCodecUnspecified:
+        default: return @"";
+    }
+}
 
 @interface CMSessionCoordinator () <CMBonjourDiscoveryDelegate,
                                     CMRemoteControllerDelegate,
@@ -22,9 +64,28 @@
 @property (nonatomic, assign) CMSessionState latestSessionState;
 @property (nonatomic, assign) NSInteger reconnectAttempt;
 @property (nonatomic, assign) BOOL previewRequestedForCurrentSession;
+@property (nonatomic, assign) NSUInteger previewEpoch;
+@property (nonatomic, assign) BOOL retriedMissingStream;
 @property (nonatomic, copy, nullable) NSString *pendingHost;
 @property (nonatomic, assign) uint16_t pendingPort;
+@property (nonatomic, copy) NSString *pendingServiceKey;
+@property (nonatomic, copy) NSString *pinToRemember;
+@property (nonatomic, assign) CFTimeInterval lastBrowseAt;
 @property (nonatomic, copy, nullable) NSString *pendingDeviceName;
+
+// P1-1 connection phase / timeout / cancel state
+@property (nonatomic, assign) CMConnectionPhase connectionPhase;
+@property (nonatomic, assign) CMConnectionStep connectionStep;
+@property (nonatomic, assign) uint64_t connectionAttemptGen;
+@property (nonatomic, assign) NSTimeInterval connectionStartedAt;
+@property (nonatomic, assign) BOOL userInitiatedDisconnect;
+@property (nonatomic, assign) BOOL suppressNextDisconnectedError;
+@property (nonatomic, assign) BOOL reconnectInProgress;
+@property (nonatomic, copy, nullable) NSString *lastProtocolErrorMessage;
+
+// P1-15 local network hint
+@property (nonatomic, assign) BOOL localNetworkHintShown;
+@property (nonatomic, assign) BOOL diagHeaderLogged;
 
 @property (nonatomic, strong, nullable) dispatch_source_t perfTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t diagMainTimer;
@@ -67,6 +128,16 @@ static NSString *CMSessionStateName(CMSessionState state) {
     return @"Unknown";
 }
 
+static BOOL CMDidAuthFailWithDetail(NSString *detail) {
+    if (detail.length == 0) return NO;
+    NSString *lower = detail.lowercaseString;
+    if ([lower containsString:@"auth"]) return YES;
+    if ([lower containsString:@"password"]) return YES;
+    if ([lower containsString:@"pin"]) return YES;
+    if ([detail containsString:@"密码"]) return YES;
+    return NO;
+}
+
 @implementation CMSessionCoordinator
 
 - (instancetype)initWithMonitorViewController:(CMMonitorViewController *)monitorVC {
@@ -75,6 +146,9 @@ static NSString *CMSessionStateName(CMSessionState state) {
 
     _monitorViewController = monitorVC;
     _monitorViewController.controlDelegate = self;
+    _pendingPort = 2222;
+    _connectionPhase = CMConnectionPhaseIdle;
+    _connectionStep = CMConnectionStepNone;
 
     _bonjour = [[CMBonjourDiscovery alloc] init];
     _bonjour.delegate = self;
@@ -93,6 +167,9 @@ static NSString *CMSessionStateName(CMSessionState state) {
         _webrtcEngine.videoDecoder.hevcThreadCount = 3;
         _webrtcEngine.videoDecoder.hevcThreadMode = CMHEVCThreadModeSliceOnly;
     }
+
+    // P2-3: 15Hz audio meter pulls levels from CMAudioEngine via provider (no per-packet main dispatch).
+    _monitorViewController.audioLevelsProvider = [self makeAudioLevelsProvider];
 
     _remoteController = [[CMRemoteController alloc] initWithControllerName:@"CineMonitor-iPad"];
     _remoteController.delegate = self;
@@ -120,6 +197,54 @@ static NSString *CMSessionStateName(CMSessionState state) {
     return self;
 }
 
+#pragma mark - P2-3 Audio Levels Provider
+
+- (CMAudioLevelsProvider)makeAudioLevelsProvider {
+    __weak CMAudioEngine *weakEngine = _webrtcEngine.audioEngine;
+    return [^(float *leftRMS, float *rightRMS, float *peakLeft, float *peakRight, BOOL *clipLeft, BOOL *clipRight, NSTimeInterval *timestampSec) {
+        CMAudioEngine *engine = weakEngine;
+        if (!engine) {
+            if (leftRMS) *leftRMS = -60.0f;
+            if (rightRMS) *rightRMS = -60.0f;
+            if (peakLeft) *peakLeft = -60.0f;
+            if (peakRight) *peakRight = -60.0f;
+            if (clipLeft) *clipLeft = NO;
+            if (clipRight) *clipRight = NO;
+            if (timestampSec) *timestampSec = 0.0;
+            return;
+        }
+        SEL snapSel = NSSelectorFromString(@"getLatestLevelsLeftRMS:rightRMS:peakLeft:peakRight:clippedLeft:clippedRight:timestamp:");
+        if ([engine respondsToSelector:snapSel]) {
+            typedef void (*CMSnapshotFn)(id, SEL, float *, float *, float *, float *, BOOL *, BOOL *, NSTimeInterval *);
+            CMSnapshotFn fn = (CMSnapshotFn)(void *)objc_msgSend;
+            float l = -60.0f, r = -60.0f, pl = -60.0f, pr = -60.0f;
+            BOOL cl = NO, cr = NO;
+            NSTimeInterval ts = 0.0;
+            fn(engine, snapSel, &l, &r, &pl, &pr, &cl, &cr, &ts);
+            if (leftRMS) *leftRMS = l;
+            if (rightRMS) *rightRMS = r;
+            if (peakLeft) *peakLeft = pl;
+            if (peakRight) *peakRight = pr;
+            if (clipLeft) *clipLeft = cl;
+            if (clipRight) *clipRight = cr;
+            if (timestampSec) *timestampSec = ts;
+        } else {
+            CMAudioLevels lv = [engine latestLevels];
+            if (leftRMS) *leftRMS = lv.leftRmsDB;
+            if (rightRMS) *rightRMS = lv.rightRmsDB;
+            if (peakLeft) *peakLeft = lv.leftPeakDB;
+            if (peakRight) *peakRight = lv.rightPeakDB;
+            if (clipLeft) *clipLeft = lv.leftClipped ? YES : NO;
+            if (clipRight) *clipRight = lv.rightClipped ? YES : NO;
+            if (timestampSec) *timestampSec = 0.0;
+        }
+    } copy];
+}
+
+- (void)resetAudioMeter {
+    [self.monitorViewController resetAudioMeter];
+}
+
 - (void)openPerfLog {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *logPath = [docs.firstObject stringByAppendingPathComponent:@"cinemonitor_perf.log"];
@@ -127,7 +252,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     if (_perfLogFile) {
         setvbuf(_perfLogFile, NULL, _IOLBF, 0);
         NSDictionary<NSString *, NSString *> *bootEnv = [NSProcessInfo processInfo].environment;
-        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.4.4 recDiag=%d auto=%d envRec=%s envAuto=%s envHost=%d envPin=%d\n",
+        fprintf(_perfLogFile, "[BOOT] CineMonitor v0.5.4 recDiag=%d auto=%d envRec=%s envAuto=%s envHost=%d envPin=%d\n",
                 _recDiagEnabled ? 1 : 0, _recordDiagAuto ? 1 : 0,
                 bootEnv[@"CM_REC_DIAG"] ? "yes" : "no",
                 bootEnv[@"CM_DEBUG_RECORD_DIAG"] ? "yes" : "no",
@@ -136,7 +261,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     }
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo
                                        category:@"App"
-                                        message:@"CineMonitor v0.4.4 initialized"];
+                                        message:@"CineMonitor v0.5.4 initialized"];
 }
 
 - (void)logLine:(NSString *)line {
@@ -147,6 +272,23 @@ static NSString *CMSessionStateName(CMSessionState state) {
         }
         fprintf(stderr, "%s\n", line.UTF8String);
     }
+}
+
+- (void)logDiagHeaderIfNeeded {
+    if (_diagHeaderLogged) return;
+    _diagHeaderLogged = YES;
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSString *ver = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.5.4";
+    NSString *build = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"9";
+    CMCameraState *cam = self.remoteController.cameraState;
+    NSString *codec = cam.videoCodecText ?: @"--";
+    NSString *decodePath = [NSString stringWithFormat:@"H264:VideoToolbox(Hard)/HEVC:FFmpeg NEON(Soft) active=%@", codec];
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 4096;
+    NSString *line = [NSString stringWithFormat:@"[DIAG] app=%@ build=%@ ios=%@ lifecycle=Legacy decode=%@ device=%@ page=%ld",
+                      ver, build, CMOSVersionString(), decodePath, CMDeviceModelString(), pageSize];
+    [self logLine:line];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo category:@"DIAG" message:line];
 }
 
 - (void)wireMediaCallbacks {
@@ -177,6 +319,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
     _webrtcEngine.previewStreamRecoveredHandler = ^(uint32_t width, uint32_t height) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf.retriedMissingStream = NO;
         [strongSelf logLine:[NSString stringWithFormat:@"[PREVIEW_RECOVERED] res=%ux%u", width, height]];
         [strongSelf.remoteController notifyPreviewStreamRecovered];
     };
@@ -199,17 +342,8 @@ static NSString *CMSessionStateName(CMSessionState state) {
         strongSelf.lastVideoHeight = (int)height;
     };
 
-    // 3. Dual-channel audio Peak/RMS metering
-    _webrtcEngine.audioLevelsHandler = ^(CMAudioLevels levels) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [strongSelf.monitorViewController updateAudioLevelLeftDB:levels.leftRmsDB
-                                                             rightDB:levels.rightRmsDB
-                                                          peakLeftDB:levels.leftPeakDB
-                                                         peakRightDB:levels.rightPeakDB];
-        });
-    };
+    // 3. P2-3: Audio metering no longer dispatches to the main queue per packet. CMBottomToolbarView
+    // pulls the latest thread-safe CMAudioEngine snapshot at 15Hz through audioLevelsProvider.
 
     // 4. 1Hz Unified Pipeline Telemetry
     _webrtcEngine.statsHandler = ^(CMMediaStats stats) {
@@ -237,15 +371,33 @@ static NSString *CMSessionStateName(CMSessionState state) {
 - (void)publishDiagnosticSnapshot {
     CMMediaStats st = self.latestStats;
     CMMediaPipelineStats p = st.pipeline;
+    CMCameraState *cam = self.remoteController.cameraState;
 
     CMDiagnosticSnapshot *snap = [[CMDiagnosticSnapshot alloc] init];
     snap.protocolPath = @"Blackmagic Remote v5.0 (WS + WebRTC)";
-    snap.codecPath = (st.activeVideoCodec == CMMediaVideoCodecH264)
+    snap.codecPath = (cam.activeVideoCodec == CMRemoteVideoCodecH264)
         ? @"H.264 (VideoToolbox HW) + Opus 48kHz"
         : @"HEVC Main (FFmpeg NEON) + Opus 48kHz";
-    snap.cameraName = self.remoteController.cameraState.deviceName ?: (self.pendingDeviceName ?: @"--");
+    snap.cameraName = cam.deviceName ?: (self.pendingDeviceName ?: @"--");
+    snap.cameraModel = cam.modelName ?: @"--";
     snap.cameraHost = self.pendingHost ?: @"--";
+    snap.appVersion = CMAppVersionString();
     snap.sessionStateText = CMSessionStateName(self.latestSessionState);
+
+    // P2-1 decode path telemetry (contract §3.1 / §3.2)
+    snap.videoCodec = cam.videoCodecText ?: @"--";
+    snap.decodeBackend = cam.decodeBackend;
+    snap.videoDecoderName = cam.decoderName ?: @"";
+    snap.videoDecoderSoftware = cam.videoDecoderSoftware;
+    snap.videoDecoderHardwareAccelerated = cam.videoDecoderHardwareAccelerated;
+    snap.videoProfile = CMVideoProfileText(cam.activeVideoCodec);
+    snap.audioCodecName = @"Opus";
+    snap.audioSampleRate = 48000;
+    snap.audioChannels = cam.audioChannels > 0 ? (NSInteger)cam.audioChannels : 2;
+    snap.supportedVideoCodecs = cam.supportedVideoCodecNames ?: @[];
+    snap.colorSpace = (NSInteger)cam.colorSpace;
+    snap.colorSpaceText = CMColorSpaceText(cam.colorSpace);
+    snap.isOpenGate = cam.isOpenGate;
 
     snap.videoWidth = (int)(st.videoWidth > 0 ? st.videoWidth : self.lastVideoWidth);
     snap.videoHeight = (int)(st.videoHeight > 0 ? st.videoHeight : self.lastVideoHeight);
@@ -275,6 +427,23 @@ static NSString *CMSessionStateName(CMSessionState state) {
     snap.audioUnderruns = p.audioUnderruns;
     snap.audioOverruns = p.audioOverruns;
 
+    // P1-15 platform self-check fields (same names/order as Android DiagnosticSnapshot)
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 4096;
+    snap.osVersion = CMOSVersionString();
+    snap.osBuild = CMOSBuildString();
+    snap.deviceModel = CMDeviceModelString();
+    snap.sdkInt = CMMajorSystemVersion();
+    snap.pageSizeBytes = (NSInteger)pageSize;
+    snap.is16KbPageDevice = (pageSize >= 16384);
+    snap.targetSdk = 0; // not applicable on iPad
+    snap.backNavigationPath = @"UIKeyCommand Escape / 单窗生命周期";
+    snap.foregroundServiceMode = @"audio background mode";
+    snap.lifecyclePath = @"Legacy AppDelegate UIWindow";
+    snap.safeAreaActive = NO;
+    snap.capabilities = CMCapabilitiesString();
+    snap.localNetworkHintShown = self.localNetworkHintShown;
+
     [self.monitorViewController updateDiagnosticSnapshot:snap];
 }
 
@@ -300,10 +469,12 @@ static NSString *CMSessionStateName(CMSessionState state) {
         CMMediaStats st = s.latestStats;
         CMMediaPipelineStats p = st.pipeline;
         double bitrateMbps = (st.videoBitrateKbps + st.audioBitrateKbps) / 1000.0;
+        CMCameraState *cam = s.remoteController.cameraState;
 
         NSString *line = [NSString stringWithFormat:
             @"[PERF] state=%ld fps=%llu stats_fps=%.1f res=%dx%d push_ms=%.2f bitrate=%.2f rss=%.1f cpu=%.1f "
-             "net(udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu) "
+             "codec=%@ backend=%@ decoder=%@ prof=%@ audio=%@/%ldHz/%ldch "
+             "net(udp=%llu srtpOk=%llu srtpFail=%llu vRtp=%llu gaps=%llu reord=%llu dup=%llu wrap=%llu late=%llu saved=%llu) "
              "au(ok=%llu inc=%llu irap=%llu bp=%llu) "
              "dec(sent=%llu out=%llu corrupt=%llu avg=%.2f p95=%.2f max=%.2f q=%d) "
              "recov(pli=%llu avg=%.0f max=%.0f) aud(rx=%llu und=%llu ovr=%llu)",
@@ -315,6 +486,13 @@ static NSString *CMSessionStateName(CMSessionState state) {
             bitrateMbps,
             rssMB,
             cpuPct,
+            cam.videoCodecText ?: @"--",
+            CMDecodeBackendString(cam.decodeBackend),
+            cam.decoderName.length ? cam.decoderName : @"--",
+            CMVideoProfileText(cam.activeVideoCodec).length ? CMVideoProfileText(cam.activeVideoCodec) : @"--",
+            @"Opus",
+            (long)48000,
+            (long)(cam.audioChannels > 0 ? cam.audioChannels : 2),
             (unsigned long long)p.udpPacketsRx,
             (unsigned long long)p.srtpOk,
             (unsigned long long)p.srtpFail,
@@ -323,6 +501,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
             (unsigned long long)p.rtpReordered,
             (unsigned long long)p.rtpDuplicates,
             (unsigned long long)p.rtpSeqWraps,
+            (unsigned long long)p.rtpLate, (unsigned long long)p.rtpRescued,
             (unsigned long long)p.auAssembledOk,
             (unsigned long long)p.auDroppedIncomplete,
             (unsigned long long)p.auDroppedWaitingIrap,
@@ -345,7 +524,9 @@ static NSString *CMSessionStateName(CMSessionState state) {
 }
 
 - (void)start {
-    [self.bonjour startDiscovery];
+    CMLogVersionSelfCheck();
+    [self logDiagHeaderIfNeeded];
+    self.remoteController.autoReconnect = [CMPreferences autoReconnect];
 
     // Optional runtime environment auto-connect for automated bench testing (never hardcoded).
     NSDictionary<NSString *, NSString *> *env = [NSProcessInfo processInfo].environment;
@@ -355,18 +536,35 @@ static NSString *CMSessionStateName(CMSessionState state) {
     uint16_t debugPort = (debugPortStr.length > 0) ? (uint16_t)debugPortStr.integerValue : 2222;
 
     if (debugHost.length > 0 && debugPin.length > 0) {
+        [self.bonjour startDiscovery];
         [self logLine:[NSString stringWithFormat:@"[AUTO] Connecting via runtime env to %@:%u", debugHost, debugPort]];
         self.pendingHost = debugHost;
         self.pendingPort = debugPort;
         self.pendingDeviceName = debugHost;
         self.previewRequestedForCurrentSession = NO;
+        self.userInitiatedDisconnect = NO;
+        self.suppressNextDisconnectedError = NO;
+        self.reconnectInProgress = NO;
+        self.connectionAttemptGen++;
+        self.connectionPhase = CMConnectionPhaseConnecting;
+        self.connectionStep = CMConnectionStepWebSocket;
+        self.connectionStartedAt = CACurrentMediaTime();
+        [self forwardConnectionPhase:CMConnectionPhaseConnecting step:CMConnectionStepWebSocket];
+        [self scheduleConnectionTimeoutForGen:self.connectionAttemptGen];
         [self.remoteController connectToHost:debugHost port:debugPort pin:debugPin];
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![self.monitorViewController attemptAutoConnectLastCameraIfEnabled]) {
-                [self.monitorViewController presentConnectionSheet];
-            }
+            [self.monitorViewController presentConnectionSheet];
+            [self.monitorViewController attemptAutoConnectLastCameraIfEnabled];
         });
+    }
+}
+
+- (void)handleAppDidBecomeActive {
+    // P1-15: after returning from Settings (local network permission), retry browsing.
+    if (self.bonjour.isSearching && CACurrentMediaTime() - self.lastBrowseAt > 1.0) {
+        self.lastBrowseAt = CACurrentMediaTime();
+        [self.bonjour startDiscovery];
     }
 }
 
@@ -376,6 +574,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
         [self logLine:@"[DIAG_SAFETY_STOP] shutdown_before_stop"];
         [self.remoteController stopRecording];
     }
+    self.previewEpoch++;
     [self.bonjour stopDiscovery];
     [self.remoteController disconnectCleanly:YES];
     if (_diagMainTimer) {
@@ -441,7 +640,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
         @"[DIAG] hud(calls=%llu avg_ms=%.2f max_ms=%.2f) main_lag_max_ms=%.2f "
          "dc(total=%llu read=%llu chg=%llu recState=%llu recFmt=%llu other=%llu framesDropEvt=%llu lastFramesDrop=%llu sdpReq=%llu) "
          "ph[%@] stream(ssrcChg=%llu ptChg=%llu seqReset=%llu srtpFail=%llu replayOld=%llu sdpReneg=%llu decReset=%llu bp=%llu engPli=%llu resChg=%llu) "
-         "mq(samples=%llu avg_ms=%.2f max_ms=%.2f) au(cnt=%llu avgB=%.0f maxB=%u maxPending=%u lastDropPending=%u lastDropB=%u) "
+         "mq(samples=%llu avg_ms=%.2f max_ms=%.2f) video_gap_ms=%.2f au(cnt=%llu avgB=%.0f maxB=%u maxPending=%u lastDropPending=%u lastDropB=%u) "
          "now(ssrc=%u seq=%d pt=%d)",
         (unsigned long long)hudCalls, hudAvgMs, hudMaxMs, mainLagMaxMs,
         (unsigned long long)p.totalMessages, (unsigned long long)p.readPropResp, (unsigned long long)p.propChanged,
@@ -451,10 +650,12 @@ static NSString *CMSessionStateName(CMSessionState state) {
         (unsigned long long)m.ssrcChanges, (unsigned long long)m.payloadTypeChanges, (unsigned long long)m.seqResets,
         (unsigned long long)m.srtpFailCount, (unsigned long long)m.srtpReplayOldCount, (unsigned long long)m.sdpRenegotiations,
         (unsigned long long)m.decoderResets, (unsigned long long)m.bpDrops, (unsigned long long)m.enginePliSent,
-        (unsigned long long)m.resChanges, (unsigned long long)m.mediaQueueSamples, m.mediaQueueWaitAvgMs, m.mediaQueueWaitMaxMs,
+        (unsigned long long)m.resChanges, (unsigned long long)m.mediaQueueSamples, m.mediaQueueWaitAvgMs, m.mediaQueueWaitMaxMs, m.videoArrivalGapMaxMs,
         (unsigned long long)m.auCount, avgAuBytes, m.maxAuBytes, m.maxPending, m.lastDropPending, m.lastDropAuBytes,
         m.lastSsrc, m.lastSeq, m.lastVideoPt];
     [self logLine:line];
+    // P1-15: include platform self-check line in [DIAG] output alongside per-second buckets.
+    [self logLine:CMVersionSelfCheckLine()];
 }
 
 - (void)refreshHUD {
@@ -467,6 +668,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
                                           bitrateMbps:bitrateMbps
                                           receivedFPS:st.videoFps
                                      reconnectAttempt:self.reconnectAttempt];
+    [self.monitorViewController updateReadOnlyProps:self.remoteController.readOnlyProps];
     if (_recDiagEnabled) {
         double ms = (CACurrentMediaTime() - diagT0) * 1000.0;
         @synchronized(self) {
@@ -474,6 +676,119 @@ static NSString *CMSessionStateName(CMSessionState state) {
             _diagHudTotalMs += ms;
             if (ms > _diagHudMaxMs) _diagHudMaxMs = ms;
         }
+    }
+}
+
+#pragma mark - P1-1 Connection Phase / Step / Timeout / Cancel
+
+- (BOOL)isConnectionInProgress {
+    return (_connectionPhase == CMConnectionPhaseConnecting ||
+            _connectionPhase == CMConnectionPhaseAuthenticating ||
+            _connectionPhase == CMConnectionPhaseNegotiating);
+}
+
+- (void)forwardConnectionPhase:(CMConnectionPhase)phase step:(CMConnectionStep)step {
+    NSString *host = self.pendingHost;
+    uint16_t port = self.pendingPort;
+    NSString *name = self.pendingDeviceName;
+    CMMonitorViewController *vc = self.monitorViewController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [vc updateConnectionPhase:phase step:step host:host port:port deviceName:name];
+    });
+}
+
+- (void)scheduleConnectionTimeoutForGen:(uint64_t)gen {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kCMConnectTimeoutSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        if (gen != s.connectionAttemptGen) return;
+        if (![s isConnectionInProgress]) return;
+        [s handleConnectionTimeout];
+    });
+}
+
+- (void)handleConnectionTimeout {
+    [self logLine:[NSString stringWithFormat:@"[CONN] timeout %.0fs host=%@", kCMConnectTimeoutSec, self.pendingHost ?: @"--"]];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelError category:@"CONN"
+                                       message:[NSString stringWithFormat:@"Connection timeout (%.0fs) host=%@", kCMConnectTimeoutSec, self.pendingHost ?: @"--"]];
+    self.connectionAttemptGen++;
+    self.pinToRemember = nil;
+    self.reconnectInProgress = NO;
+    self.connectionPhase = CMConnectionPhaseError;
+    self.connectionStep = CMConnectionStepNone;
+    self.userInitiatedDisconnect = NO;
+    self.suppressNextDisconnectedError = YES; // keep error banner; suppress follow-up Disconnected reset
+    [self.remoteController disconnectCleanly:YES];
+
+    NSString *reason = [self.lastProtocolErrorMessage isEqualToString:CML(@"conn.camera_busy")] ? self.lastProtocolErrorMessage : CML(@"conn.timeout");
+    NSString *host = self.pendingHost;
+    uint16_t port = self.pendingPort;
+    NSString *name = self.pendingDeviceName;
+    CMMonitorViewController *vc = self.monitorViewController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [vc updateConnectionPhase:CMConnectionPhaseError step:CMConnectionStepNone host:host port:port deviceName:name];
+        [vc notifyConnectionFailedWithReason:reason host:host port:port deviceName:name];
+    });
+}
+
+- (void)handleCancelConnectionRequestFromVC:(CMMonitorViewController *)vc {
+    [self logLine:@"[CONN] user cancelled connection"];
+    self.connectionAttemptGen++;
+    self.connectionPhase = CMConnectionPhaseIdle;
+    self.connectionStep = CMConnectionStepNone;
+    self.userInitiatedDisconnect = YES;
+    self.suppressNextDisconnectedError = NO;
+    self.reconnectInProgress = NO;
+    self.pendingServiceKey = nil;
+    self.pinToRemember = nil;
+    self.pendingHost = nil;
+    self.pendingDeviceName = nil;
+    self.pendingPort = 2222;
+    self.previewRequestedForCurrentSession = NO;
+    [self.remoteController disconnectCleanly:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [vc notifyConnectionCancelled];
+        [self refreshHUD];
+    });
+}
+
+- (void)handleStateUIChange:(CMSessionState)state
+                     detail:(nullable NSString *)detail
+                  authFailure:(BOOL)authFailure
+       showDisconnectedError:(BOOL)showDisconnectedError {
+    CMMonitorViewController *vc = self.monitorViewController;
+    if (state == CMSessionStateConnected || state == CMSessionStatePreviewing) {
+        // P1-1: auto close the connection sheet on success; reset to idle list state.
+        [vc updateConnectionPhase:CMConnectionPhaseIdle
+                             step:CMConnectionStepNone
+                             host:self.pendingHost
+                             port:self.pendingPort
+                       deviceName:self.pendingDeviceName];
+        [vc dismissConnectionSheet];
+    } else if (state == CMSessionStateError) {
+        if (authFailure) {
+            [vc notifyPINAuthFailed:CML(@"conn.pin_invalid")];
+        } else {
+            [vc notifyConnectionFailedWithReason:(detail.length ? detail : CML(@"toast.conn_failed"))
+                                            host:self.pendingHost
+                                            port:self.pendingPort
+                                      deviceName:self.pendingDeviceName];
+        }
+    } else if (state == CMSessionStateDisconnected && showDisconnectedError) {
+        NSString *reason = detail.length ? detail
+            : (self.lastProtocolErrorMessage.length ? self.lastProtocolErrorMessage : CML(@"toast.conn_failed"));
+        [vc updateConnectionPhase:CMConnectionPhaseError step:CMConnectionStepNone
+                             host:self.pendingHost port:self.pendingPort deviceName:self.pendingDeviceName];
+        [vc presentConnectionSheet];
+        [vc notifyConnectionFailedWithReason:reason
+                                        host:self.pendingHost
+                                        port:self.pendingPort
+                                  deviceName:self.pendingDeviceName];
+    }
+    if (state == CMSessionStateConnected || state == CMSessionStatePreviewing || state == CMSessionStateDisconnected) {
+        self.lastProtocolErrorMessage = nil;
     }
 }
 
@@ -590,12 +905,31 @@ static NSString *CMSessionStateName(CMSessionState state) {
 
 #pragma mark - CMBonjourDiscoveryDelegate
 
+- (void)updateEndpointIfNeeded:(CMDiscoveredCamera *)camera {
+    if (self.latestSessionState != CMSessionStateReconnecting || !self.pendingServiceKey.length ||
+        ![self.pendingServiceKey isEqualToString:camera.cameraKey] ||
+        ![self.pendingHost isEqualToString:camera.host] || camera.port == self.pendingPort) return;
+    [self logLine:[NSString stringWithFormat:@"[Bonjour] SRV changed %u -> %u", self.pendingPort, camera.port]];
+    self.pendingPort = camera.port;
+    [self.remoteController refreshPortForHost:camera.host port:camera.port];
+}
+
+
 - (void)bonjourDiscovery:(CMBonjourDiscovery *)discovery
         didUpdateCameras:(NSArray<CMDiscoveredCamera *> *)cameras {
+    if (cameras.count > 0 && self.localNetworkHintShown) {
+        self.localNetworkHintShown = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.monitorViewController setLocalNetworkHintVisible:NO];
+        });
+    }
     NSMutableArray<CMDiscoveredCameraItem *> *items = [NSMutableArray arrayWithCapacity:cameras.count];
     for (CMDiscoveredCamera *cam in cameras) {
         CMDiscoveredCameraItem *item = [[CMDiscoveredCameraItem alloc] init];
         item.name = cam.displayName ?: cam.host;
+        item.serviceKey = cam.cameraKey;
+        item.modelName = cam.modelName;
+        [self updateEndpointIfNeeded:cam];
         item.host = cam.host;
         item.port = cam.port;
         item.online = YES;
@@ -607,28 +941,111 @@ static NSString *CMSessionStateName(CMSessionState state) {
     });
 }
 
+- (void)bonjourDiscovery:(CMBonjourDiscovery *)discovery didFailWithError:(NSError *)error {
+    NSString *msg = [NSString stringWithFormat:@"[BONJOUR] browse failed: %@ (%ld)",
+                     error.localizedDescription ?: @"--", (long)error.code];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Bonjour" message:msg];
+    // P1-15: iOS 14+ local-network permission denial -> show hint + Settings shortcut.
+    if (CMLocalNetworkPermissionRequired()) {
+        self.localNetworkHintShown = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.monitorViewController setLocalNetworkHintVisible:YES];
+        });
+    }
+}
+
+// Control can connect without a media offer. Retry the preview only, never
+// send a recording command. A cancelled or superseded session invalidates all work.
+- (void)watchFirstFrame:(NSUInteger)epoch baseline:(uint64_t)baseline retry:(NSUInteger)retry {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (retry ? 5 : 4) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        CMSessionCoordinator *s = weakSelf;
+        if (!s || epoch != s.previewEpoch || s.totalFramesRx != baseline || s.userInitiatedDisconnect ||
+            s.remoteController.isSwitchingPreviewProfile ||
+            (s.latestSessionState != CMSessionStateConnected && s.latestSessionState != CMSessionStatePreviewing)) return;
+        if (retry == 2) {
+            if (!s.retriedMissingStream && s.remoteController.autoReconnect &&
+                !s.remoteController.cameraState.isRecording && !s.remoteController.cameraState.isRecordingPaused) {
+                s.retriedMissingStream = YES;
+                s.previewEpoch++;
+                [s logLine:@"[PREVIEW] no frames after local retries; release once and refresh discovery"];
+                [s.remoteController retryMissingStream];
+                return;
+            }
+            [s logLine:@"[PREVIEW] first frame timeout"];
+            s.lastProtocolErrorMessage = CML(@"conn.no_video");
+            s.previewEpoch++;
+            [s.remoteController disconnectCleanly:YES];
+            return;
+        }
+        [s logLine:@"[PREVIEW] no first frame, retrying preview"];
+        if (retry) [s.remoteController stopPreview];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (epoch != s.previewEpoch || s.totalFramesRx != baseline || s.userInitiatedDisconnect) return;
+            [s.remoteController startPreviewWithFPS:0 audioChannels:2];
+            [s watchFirstFrame:epoch baseline:baseline retry:retry+1];
+        });
+    });
+}
+
 #pragma mark - CMRemoteControllerDelegate
 
 - (void)remoteController:(CMRemoteController *)controller
           didChangeState:(CMSessionState)state
                   detail:(nullable NSString *)detail {
     self.latestSessionState = state;
+    if (state != CMSessionStateConnected && state != CMSessionStatePreviewing) self.previewEpoch++;
     NSString *msg = [NSString stringWithFormat:@"[SESSION] state=%ld(%@) detail=%@",
                      (long)state, CMSessionStateName(state), detail ?: @""];
     [self logLine:msg];
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo category:@"Session" message:msg];
 
-    if (state == CMSessionStateReconnecting) {
-        self.reconnectAttempt++;
-        self.previewRequestedForCurrentSession = NO;
-    } else if (state == CMSessionStateDisconnected || state == CMSessionStateError) {
-        self.previewRequestedForCurrentSession = NO;
+    BOOL authFailure = CMDidAuthFailWithDetail(detail);
+    BOOL wasUserInitiated = self.userInitiatedDisconnect;
+    BOOL wasSuppressed = self.suppressNextDisconnectedError;
+    BOOL showDisconnectedError = NO;
+
+    if (state == CMSessionStateConnecting) {
+        if (!self.reconnectInProgress && self.pendingHost.length > 0) {
+            self.connectionPhase = CMConnectionPhaseConnecting;
+            if (self.connectionStep == CMConnectionStepNone) self.connectionStep = CMConnectionStepWebSocket;
+            [self forwardConnectionPhase:CMConnectionPhaseConnecting step:self.connectionStep];
+        }
+    } else if (state == CMSessionStateAuthenticating) {
+        if (!self.reconnectInProgress) {
+            self.connectionPhase = CMConnectionPhaseAuthenticating;
+            self.connectionStep = CMConnectionStepHello;
+            [self forwardConnectionPhase:CMConnectionPhaseAuthenticating step:CMConnectionStepHello];
+        }
+    } else if (state == CMSessionStateNegotiating) {
+        if (!self.reconnectInProgress) {
+            self.connectionPhase = CMConnectionPhaseNegotiating;
+            self.connectionStep = CMConnectionStepSDP;
+            [self forwardConnectionPhase:CMConnectionPhaseNegotiating step:CMConnectionStepSDP];
+        }
     } else if (state == CMSessionStateConnected) {
+        if (self.pendingHost.length && self.pinToRemember.length) {
+            [CMConnectionSheetView savePIN:self.pinToRemember forHost:self.pendingHost];
+            self.pinToRemember = nil;
+        }
+        [[NSUserDefaults standardUserDefaults] setObject:self.pendingServiceKey forKey:@"CM_LastServiceKey"];
         self.reconnectAttempt = 0;
+        self.reconnectInProgress = NO;
+        self.connectionAttemptGen++;
+        self.connectionPhase = CMConnectionPhaseIdle;
+        self.connectionStep = CMConnectionStepNone;
+        if (self.pendingHost.length > 0) {
+            [CMPreferences saveLastCameraHost:self.pendingHost
+                                         port:self.pendingPort
+                                   deviceName:(controller.cameraState.deviceName ?: self.pendingDeviceName)
+                                    modelName:controller.cameraState.modelName];
+        }
         if (!self.previewRequestedForCurrentSession) {
             self.previewRequestedForCurrentSession = YES;
             [self logLine:@"[SESSION] Connected -> requesting preview stream per profile"];
             [controller startPreviewWithFPS:0 audioChannels:2];
+            [self watchFirstFrame:++self.previewEpoch baseline:self.totalFramesRx retry:0];
 
             if ([[NSProcessInfo processInfo].environment[@"CM_DEBUG_VERIFY_LENS_ZOOM"] isEqualToString:@"1"]) {
                 [self scheduleLensAndZoomVerification];
@@ -636,21 +1053,58 @@ static NSString *CMSessionStateName(CMSessionState state) {
                 [self scheduleV042Verification];
             }
         }
+    } else if (state == CMSessionStatePreviewing) {
+        self.connectionAttemptGen++;
+        self.connectionPhase = CMConnectionPhaseIdle;
+        self.connectionStep = CMConnectionStepNone;
+        if (self.pendingHost.length > 0) {
+            [CMPreferences saveLastCameraHost:self.pendingHost
+                                         port:self.pendingPort
+                                   deviceName:(controller.cameraState.deviceName ?: self.pendingDeviceName)
+                                    modelName:controller.cameraState.modelName];
+        }
+    } else if (state == CMSessionStateReconnecting) {
+        self.reconnectAttempt++;
+        for (CMDiscoveredCamera *cam in self.bonjour.cameras) [self updateEndpointIfNeeded:cam];
+        if (self.reconnectAttempt == 1 || self.reconnectAttempt % 3 == 0) [self.bonjour startDiscovery];
+        if (self.pendingServiceKey.length) [self.bonjour requestFreshRecord:self.pendingServiceKey];
+        self.previewRequestedForCurrentSession = NO;
+        self.reconnectInProgress = YES;
+        [self resetAudioMeter];
+    } else if (state == CMSessionStateError) {
+        self.pinToRemember = nil;
+        self.connectionAttemptGen++;
+        self.connectionPhase = CMConnectionPhaseError;
+        self.connectionStep = CMConnectionStepNone;
+        self.suppressNextDisconnectedError = YES; // Error UI (PIN modal or banner) shown right after
+        self.reconnectInProgress = NO;
+        self.userInitiatedDisconnect = NO;
+    } else if (state == CMSessionStateDisconnected) {
+        self.pinToRemember = nil;
+        self.previewRequestedForCurrentSession = NO;
+        [self resetAudioMeter];
+        if (wasUserInitiated) {
+            self.userInitiatedDisconnect = NO;
+            self.suppressNextDisconnectedError = NO;
+            self.reconnectInProgress = NO;
+            if (!authFailure) {
+                self.connectionPhase = CMConnectionPhaseIdle;
+                self.connectionStep = CMConnectionStepNone;
+                [self forwardConnectionPhase:CMConnectionPhaseIdle step:CMConnectionStepNone];
+            }
+        } else if (wasSuppressed) {
+            self.suppressNextDisconnectedError = NO;
+            self.reconnectInProgress = NO;
+        } else {
+            self.reconnectInProgress = NO;
+            self.connectionPhase = CMConnectionPhaseError;
+            self.connectionStep = CMConnectionStepNone;
+            showDisconnectedError = YES;
+        }
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (state == CMSessionStateConnected || state == CMSessionStatePreviewing) {
-            [self.monitorViewController dismissConnectionSheet];
-        } else if (state == CMSessionStateError) {
-            if ([detail.lowercaseString containsString:@"auth"] || [detail containsString:@"密码"] || [detail containsString:@"PIN"]) {
-                [self.monitorViewController notifyPINAuthFailed:detail ?: @"PIN 认证失败"];
-            } else {
-                [self.monitorViewController notifyConnectionFailedWithReason:detail ?: @"连接失败"
-                                                                        host:self.pendingHost
-                                                                        port:self.pendingPort
-                                                                  deviceName:self.pendingDeviceName];
-            }
-        }
+        [self handleStateUIChange:state detail:detail authFailure:authFailure showDisconnectedError:showDisconnectedError];
         [self refreshHUD];
         [self publishDiagnosticSnapshot];
         if (state == CMSessionStatePreviewing) {
@@ -675,6 +1129,7 @@ static NSString *CMSessionStateName(CMSessionState state) {
 - (void)remoteController:(CMRemoteController *)controller
      didReceiveErrorCode:(int32_t)errorCode
                  message:(NSString *)message {
+    if (message.length > 0) self.lastProtocolErrorMessage = errorCode == -101 ? CML(@"conn.camera_busy") : message;
     NSString *msg = [NSString stringWithFormat:@"[PROTO_ERR] code=%d msg=%@", errorCode, message ?: @""];
     [self logLine:msg];
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Protocol" message:msg];
@@ -684,22 +1139,44 @@ static NSString *CMSessionStateName(CMSessionState state) {
     didFailWriteProperty:(cm_pb_property_id_t)propertyId
               statusCode:(int32_t)statusCode
                   reason:(NSString *)reason {
+    // Legacy callback kept for logging compatibility only; UI consumes didFailWriteWithInfo: once.
     self.writeFailCount++;
     NSString *msg = [NSString stringWithFormat:@"[WRITE_FAIL] prop=%d code=%d reason=%@",
                      (int)propertyId, statusCode, reason ?: @""];
     [self logLine:msg];
     [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Control" message:msg];
+}
+
+- (void)remoteController:(CMRemoteController *)controller didFailWriteWithInfo:(CMWriteFailureInfo *)info {
+    NSString *msg = [NSString stringWithFormat:@"[WRITE_FAIL_INFO] prop=%d key=%@ target=%@ range=[%@,%@] err=%ld status=%d reason=%@",
+                     (int)info.propertyId, info.paramKey ?: @"--",
+                     info.targetValue ? info.targetValue : @"--",
+                     info.rangeMin ? info.rangeMin : @"--",
+                     info.rangeMax ? info.rangeMax : @"--",
+                     (long)info.errorCode, info.statusCode, info.reason ?: @""];
+    [self logLine:msg];
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelWarn category:@"Control" message:msg];
+    CMWriteFailureInfo *copyInfo = info;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.monitorViewController notifyParameterWriteFailedWithReason:reason
-                                                             revertState:controller.cameraState];
+        [self.monitorViewController updateReadOnlyProps:self.remoteController.readOnlyProps];
+        [self.monitorViewController notifyParameterWriteFailedWithInfo:copyInfo];
+        [self refreshHUD];
+        [self publishDiagnosticSnapshot];
     });
 }
 
 #pragma mark - CMZoomControllerDelegate
 
 - (void)zoomControllerDidUpdateState:(CMZoomController *)controller {
-    [self.monitorViewController setLensLocked:controller.isLensLocked];
-    [self refreshHUD];
+    BOOL authoritative = controller.isTargetAuthoritative;
+    float minZ = controller.effectiveMinGlobalZoom;
+    float maxZ = controller.effectiveMaxGlobalZoom;
+    BOOL locked = controller.isLensLocked;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.monitorViewController setLensLocked:locked];
+        [self.monitorViewController setZoomTargetAuthoritative:authoritative minGlobalZoom:minZ maxGlobalZoom:maxZ];
+        [self refreshHUD];
+    });
 }
 
 - (void)remoteController:(CMRemoteController *)controller
@@ -747,7 +1224,7 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
 #pragma mark - CMMonitorControlDelegate
 
 - (void)monitorViewControllerDidRequestRefreshDiscovery:(CMMonitorViewController *)vc {
-    [self.bonjour stopDiscovery];
+    self.lastBrowseAt = CACurrentMediaTime();
     [self.bonjour startDiscovery];
 }
 
@@ -756,9 +1233,30 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
                          port:(uint16_t)port
                    deviceName:(nullable NSString *)deviceName
                           pin:(nullable NSString *)pin {
+    // P1-1: idempotent while a connection attempt is in progress.
+    if ([self isConnectionInProgress]) {
+        [self logLine:@"[CONN] connect ignored (already in progress)"];
+        return;
+    }
+    self.retriedMissingStream = NO;
+    self.pendingServiceKey = nil;
+    self.pinToRemember = nil;
+    self.lastProtocolErrorMessage = nil;
+    for (CMDiscoveredCamera *cam in self.bonjour.cameras) {
+        if (![cam.host isEqualToString:host] || cam.isManual) continue;
+        // A scan may have completed while the user was entering the PIN.
+        if (cam.port == port || [cam.displayName isEqualToString:deviceName]) {
+            self.pendingServiceKey = cam.cameraKey;
+            port = cam.port;
+            break;
+        }
+    }
     self.pendingHost = host;
     self.pendingPort = port ?: 2222;
     self.pendingDeviceName = deviceName ?: host;
+    self.userInitiatedDisconnect = NO;
+    self.suppressNextDisconnectedError = NO;
+    self.reconnectInProgress = NO;
 
     NSString *effectivePin = pin;
     if (effectivePin.length == 0) {
@@ -769,35 +1267,63 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
         return;
     }
 
-    [CMConnectionSheetView savePIN:effectivePin forHost:host];
+    self.pinToRemember = effectivePin;
+    [[CMDiagnosticLogger sharedLogger] logLevel:CMDiagLogLevelInfo category:@"COMPAT" message:CMVersionSelfCheckLine()];
     self.previewRequestedForCurrentSession = NO;
+    self.connectionAttemptGen++;
+    self.connectionPhase = CMConnectionPhaseConnecting;
+    self.connectionStep = CMConnectionStepWebSocket;
+    self.connectionStartedAt = CACurrentMediaTime();
+    [self forwardConnectionPhase:CMConnectionPhaseConnecting step:CMConnectionStepWebSocket];
+    [self scheduleConnectionTimeoutForGen:self.connectionAttemptGen];
     [self.remoteController connectToHost:host port:self.pendingPort pin:effectivePin];
 }
 
+- (void)monitorViewControllerDidRequestDisconnect:(CMMonitorViewController *)vc {
+    self.previewEpoch++;
+    self.connectionAttemptGen++;
+    self.userInitiatedDisconnect = YES;
+    self.suppressNextDisconnectedError = NO;
+    self.reconnectInProgress = NO;
+    self.previewRequestedForCurrentSession = NO;
+    self.connectionPhase = CMConnectionPhaseIdle;
+    self.connectionStep = CMConnectionStepNone;
+    self.pendingHost = nil;
+    self.pendingServiceKey = nil;
+    self.pinToRemember = nil;
+    [self.remoteController disconnectCleanly:YES];
+    [self.bonjour startDiscovery];
+    [self logLine:@"[CONN] released controller by user request"];
+}
+
+- (void)monitorViewControllerDidRequestCancelConnection:(CMMonitorViewController *)vc {
+    [self handleCancelConnectionRequestFromVC:vc];
+}
+
 - (void)monitorViewControllerDidToggleRecord:(CMMonitorViewController *)vc {
-    if (self.remoteController.cameraState.isRecording) {
+    [self monitorViewController:vc setRecording:!self.remoteController.cameraState.isRecording];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc setRecording:(BOOL)recording {
+    // A change on the camera during a hold must never invert the requested action.
+    if (self.remoteController.cameraState.isRecording == recording) return;
+    if (!recording) {
         [self.remoteController stopRecording];
     } else {
         [self.remoteController startRecordingWithDimScreen:NO];
     }
 }
 
+// P1-7: legacy path no longer guesses Shutter units (continuous/final go through named setters).
 - (void)monitorViewController:(CMMonitorViewController *)vc
          didChangeCameraParam:(CMTopParamSlot)slot
                         value:(double)value {
     switch (slot) {
         case CMTopParamSlotISO:
-            [self.remoteController setISO:(uint32_t)llround(value) isAuto:NO];
-            break;
-        case CMTopParamSlotShutter:
-            if (value > 0.0 && value <= 360.0 && self.remoteController.cameraState.shutterIsAngle) {
-                [self.remoteController setShutterAngle:(float)value isAuto:NO];
-            } else {
-                [self.remoteController setShutterSpeedDenominator:(uint32_t)llround(value) isAuto:NO];
-            }
+            [self.remoteController setISO:(uint32_t)llround(value) isAuto:NO final:YES];
             break;
         case CMTopParamSlotWB:
-            [self.remoteController setWhiteBalanceKelvin:(uint32_t)llround(value) isAuto:NO];
+            [self.remoteController setWhiteBalanceKelvin:(uint32_t)llround(value) isAuto:NO final:YES];
             break;
         case CMTopParamSlotFPS:
             [self.remoteController setFrameRateNum:(uint32_t)llround(value) den:1];
@@ -808,18 +1334,65 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc
+                     didSetISO:(uint32_t)iso
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal {
+    [self.remoteController setISO:iso isAuto:isAuto final:isFinal];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc
+        didSetShutterSpeedDen:(uint32_t)den
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal {
+    [self.remoteController setShutterSpeedDenominator:den isAuto:isAuto final:isFinal];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc
+           didSetShutterAngle:(float)angleDegrees
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal {
+    [self.remoteController setShutterAngle:angleDegrees isAuto:isAuto final:isFinal];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc
+   didSetWhiteBalanceKelvin:(uint32_t)kelvin
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal {
+    [self.remoteController setWhiteBalanceKelvin:kelvin isAuto:isAuto final:isFinal];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc
+                    didSetTint:(int32_t)tint
+                       isAuto:(BOOL)isAuto
+                        final:(BOOL)isFinal {
+    [self.remoteController setTint:tint isAuto:isAuto final:isFinal];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc
         didToggleAutoForParam:(CMTopParamSlot)slot
                        isAuto:(BOOL)isAuto {
     CMCameraState *st = self.remoteController.cameraState;
     switch (slot) {
         case CMTopParamSlotISO:
-            [self.remoteController setISO:(st.iso > 0 ? st.iso : 400) isAuto:isAuto];
+            [self.remoteController setISO:(st.iso > 0 ? st.iso : (st.isoMin > 0 ? st.isoMin : 100))
+                                    isAuto:isAuto
+                                     final:YES];
             break;
-        case CMTopParamSlotShutter:
-            [self.remoteController setShutterSpeedDenominator:(st.shutterSpeedDen > 0 ? st.shutterSpeedDen : 60) isAuto:isAuto];
+        case CMTopParamSlotShutter: {
+            CMShutterDisplayMode mode = st.shutterDisplayMode;
+            if (mode == CMShutterDisplayModeAngle) {
+                float angle = st.shutterAngle > 0.1f ? st.shutterAngle : 180.0f;
+                [self.remoteController setShutterAngle:angle isAuto:isAuto final:YES];
+            } else {
+                uint32_t den = st.shutterSpeedDen > 0 ? st.shutterSpeedDen : 60;
+                [self.remoteController setShutterSpeedDenominator:den isAuto:isAuto final:YES];
+            }
             break;
+        }
         case CMTopParamSlotWB:
-            [self.remoteController setWhiteBalanceKelvin:(st.whiteBalanceKelvin > 0 ? st.whiteBalanceKelvin : 5600) isAuto:isAuto];
+            [self.remoteController setWhiteBalanceKelvin:(st.whiteBalanceKelvin > 0 ? st.whiteBalanceKelvin : 5600)
+                                                  isAuto:isAuto
+                                                   final:YES];
             break;
         default:
             break;
@@ -836,6 +1409,13 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didEndZoomInteractionWithFinalZoom:(float)globalZoom {
     [self.remoteController endZoomInteractionWithFinalGlobalZoom:globalZoom];
+}
+
+- (void)monitorViewControllerDidRequestFinishZoomInteraction:(CMMonitorViewController *)vc {
+    CMZoomController *zc = self.remoteController.zoomController;
+    if (zc.isInteracting) {
+        [self.remoteController endZoomInteractionWithFinalGlobalZoom:zc.userTargetGlobalZoom];
+    }
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didJumpToGlobalZoom:(float)globalZoom {
@@ -868,6 +1448,22 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
     [self.remoteController tapFocusAtNormalizedPointX:(float)normalizedPoint.x y:(float)normalizedPoint.y];
 }
 
+- (void)monitorViewController:(CMMonitorViewController *)vc didRequestSetStabilizationLevel:(int32_t)level {
+    [self.remoteController setStabilizationLevel:level];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didRequestSetAperture:(float)aperture {
+    [self.remoteController setAperture:aperture];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didRequestSetLightEnabled:(BOOL)enabled value:(uint32_t)value {
+    [self.remoteController setTorchEnabled:enabled level:value];
+}
+
+- (void)monitorViewController:(CMMonitorViewController *)vc didRequestSetAutoExposurePreference:(int32_t)pref {
+    [self.remoteController setAutoExposurePreference:pref];
+}
+
 - (void)scheduleLensAndZoomVerification {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -876,22 +1472,23 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
         CMCameraState *st = s.remoteController.cameraState;
         NSMutableArray<NSString *> *desc = [NSMutableArray array];
         for (CMCameraLens *l in st.availableLenses) {
-            [desc addObject:[NSString stringWithFormat:@"%@(%@,front=%d,opt=%.1fx,z=%.1f..%.1f)",
+            [desc addObject:[NSString stringWithFormat:@"%@(%@,front=%d,opt=%.1fx,z=%.2f..%.2f,local=%d)",
                              l.cameraId, l.displayName, l.isFront ? 1 : 0,
-                             l.opticalZoomFactor, l.minZoomFactor, l.maxZoomFactor]];
+                             l.opticalZoomFactor, l.globalMinZoomFactor, l.globalMaxZoomFactor,
+                             l.usesLocalZoomScale ? 1 : 0]];
         }
-        [s logLine:[NSString stringWithFormat:@"[LENS_TEST] lenses=%@ | stops=%@ | active=%@(front=%d) zoom=%.2fx range=%.2f..%.2f",
+        [s logLine:[NSString stringWithFormat:@"[LENS_TEST] lenses=%@ | stops=%@ | active=%@(front=%d) zoom=%.2fx raw=%.2fx range=%.2f..%.2f",
                     [desc componentsJoinedByString:@", "],
                     [st.rearOpticalZoomStops componentsJoinedByString:@"/"],
                     st.activeCameraId ?: @"", st.isFrontCameraActive ? 1 : 0,
-                    st.zoomFactor, st.currentZoomMin, st.currentZoomMax]];
+                    st.globalZoomFactor, st.zoomFactor, st.currentZoomMin, st.currentZoomMax]];
 
-        // Helper to log current cameraId + zoom + writeFailCount
+        // Helper to log current cameraId + global zoom + raw protocol zoom + writeFailCount
         void (^logZoomStep)(NSString *tag, float target) = ^(NSString *tag, float target) {
             CMCameraState *cur = s.remoteController.cameraState;
             CMZoomController *zc = s.remoteController.zoomController;
-            [s logLine:[NSString stringWithFormat:@"[%@] target=%.2fx -> actual=%.2fx active=%@ front=%d locked=%d eq=%umm writeFails=%ld",
-                        tag, target, cur.zoomFactor, cur.activeCameraId ?: @"",
+            [s logLine:[NSString stringWithFormat:@"[%@] target=%.2fx -> actual=%.2fx (raw=%.2fx) active=%@ front=%d locked=%d eq=%umm writeFails=%ld",
+                        tag, target, cur.globalZoomFactor, cur.zoomFactor, cur.activeCameraId ?: @"",
                         cur.isFrontCameraActive ? 1 : 0, zc.isLensLocked ? 1 : 0,
                         zc.equivalentFocalLengthMm, (long)s.writeFailCount]];
         };
@@ -955,7 +1552,26 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((t + 1.8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             logZoomStep(@"RAPID_DRAG", 1.25f);
         });
-        t += 2.2;
+        // Extended RAPID_DRAG observation past the 2.5s post-switch retry window so convergence/rollback is unambiguous.
+        void (^logRapidState)(NSString *phase) = ^(NSString *phase) {
+            CMCameraState *cur = s.remoteController.cameraState;
+            CMZoomController *zc = s.remoteController.zoomController;
+            [s logLine:[NSString stringWithFormat:@"[RAPID_DRAG_STATE:%@] target=1.25x actual=%.2fx raw=%.2fx active=%@ machine=%ld pending=%.2fx hasPending=%d settling=%d inFlight=%d userTarget=%.2fx writeFails=%ld",
+                        phase, cur.globalZoomFactor, cur.zoomFactor, cur.activeCameraId ?: @"",
+                        (long)zc.machineState, zc.pendingTargetGlobalZoom,
+                        zc.hasPendingTarget ? 1 : 0, zc.isSettling ? 1 : 0,
+                        zc.hasInFlightZoomWrite ? 1 : 0, zc.userTargetGlobalZoom,
+                        (long)s.writeFailCount]];
+        };
+        const double rapidObs[] = {1.3, 2.2, 2.6, 3.0, 3.6, 4.2};
+        for (size_t oi = 0; oi < sizeof(rapidObs) / sizeof(rapidObs[0]); oi++) {
+            double obsT = t + rapidObs[oi];
+            NSString *phase = [NSString stringWithFormat:@"+%.1fs", rapidObs[oi]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(obsT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                logRapidState(phase);
+            });
+        }
+        t += 4.6; // Keep next case from preempting the extended RAPID_DRAG observation.
 
         // Case 5: Quick buttons (0.5x & 1x) + Front <-> Rear toggle
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -986,20 +1602,21 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
     });
 }
 
-- (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue {
-    [self.remoteController setFocusValue:focusValue isAuto:NO];
+- (void)monitorViewController:(CMMonitorViewController *)vc didChangeFocusNormalized:(float)focusValue final:(BOOL)isFinal {
+    [self.remoteController setFocusValue:focusValue isAuto:NO final:isFinal];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAutoFocus:(BOOL)autoFocus {
-    [self.remoteController setFocusValue:self.remoteController.cameraState.focusValue isAuto:autoFocus];
+    [self.remoteController setFocusValue:self.remoteController.cameraState.focusValue isAuto:autoFocus final:YES];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didToggleAudioMute:(BOOL)muted {
     [self.webrtcEngine setAudioMuted:muted];
+    [self logLine:[NSString stringWithFormat:@"[AUDIO] mute=%d", muted ? 1 : 0]];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didChangeMonitorVolume:(float)volume {
-    self.webrtcEngine.audioEngine.monitorVolume = volume;
+    [self.webrtcEngine setMonitorVolume:volume];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectPreviewProfile:(CMPreviewProfile)profile {
@@ -1015,11 +1632,11 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterSpeedDen:(uint32_t)den {
-    [self.remoteController setShutterSpeedDenominator:den isAuto:NO];
+    [self.remoteController setShutterSpeedDenominator:den isAuto:NO final:YES];
 }
 
 - (void)monitorViewController:(CMMonitorViewController *)vc didSelectShutterAngle:(float)angleDegrees {
-    [self.remoteController setShutterAngle:angleDegrees isAuto:NO];
+    [self.remoteController setShutterAngle:angleDegrees isAuto:NO final:YES];
 }
 
 - (void)scheduleV042Verification {
@@ -1041,7 +1658,7 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
         [s logLine:[NSString stringWithFormat:@"[V042_INIT] origFPS=%u/%u availFPS=[%@] origShutter=%@(auto=%d,mode=%ld) activeCam=%@ zoom=%.2fx",
                     origFpsNum, origFpsDen, [fpsLabels componentsJoinedByString:@","],
                     st.formattedShutter ?: @"", origShutterAuto ? 1 : 0, (long)origShutterMode,
-                    st.activeCameraId ?: @"", st.zoomFactor]];
+                    st.activeCameraId ?: @"", st.globalZoomFactor]];
 
         // Phase 1: Preview FPS hot-switch 30P -> 60P -> 30P -> 24P -> 30P
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1074,26 +1691,26 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CMCameraState *c = s.remoteController.cameraState;
             [s logLine:[NSString stringWithFormat:@"[V042_ZOOM_DOWN] target=0.55x -> actual=%.2fx active=%@ writeFails=%ld",
-                        c.zoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
+                        c.globalZoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
             [s.remoteController jumpToGlobalZoom:1.0f];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CMCameraState *c = s.remoteController.cameraState;
             [s logLine:[NSString stringWithFormat:@"[V042_ZOOM_UP] target=1.00x -> actual=%.2fx active=%@ writeFails=%ld",
-                        c.zoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
+                        c.globalZoomFactor, c.activeCameraId ?: @"", (long)s.writeFailCount]];
         });
 
         // Phase 3: Shutter Angle <-> Speed dual-mode + restore
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [s.remoteController setShutterDisplayMode:CMShutterDisplayModeAngle];
-            [s.remoteController setShutterAngle:180.0f isAuto:NO];
+            [s.remoteController setShutterAngle:180.0f isAuto:NO final:YES];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(29 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CMCameraState *c = s.remoteController.cameraState;
             [s logLine:[NSString stringWithFormat:@"[V042_SHUTTER_ANGLE] target=180deg -> formatted=%@ speedDen=%u angle=%.1f auto=%d",
                         c.formattedShutter ?: @"", c.shutterSpeedDen, c.shutterAngle, c.shutterAuto ? 1 : 0]];
             [s.remoteController setShutterDisplayMode:CMShutterDisplayModeSpeed];
-            [s.remoteController setShutterSpeedDenominator:120 isAuto:NO];
+            [s.remoteController setShutterSpeedDenominator:120 isAuto:NO final:YES];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(31 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CMCameraState *c = s.remoteController.cameraState;
@@ -1101,7 +1718,7 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
                         c.formattedShutter ?: @"", c.shutterSpeedDen, c.shutterAngle, c.shutterAuto ? 1 : 0]];
             // Restore original shutter
             [s.remoteController setShutterDisplayMode:origShutterMode];
-            [s.remoteController setShutterSpeedDenominator:origShutterDen isAuto:origShutterAuto];
+            [s.remoteController setShutterSpeedDenominator:origShutterDen isAuto:origShutterAuto final:YES];
         });
 
         // Phase 4: Discrete Shooting FPS switch + restore
@@ -1120,7 +1737,7 @@ didCompleteSwitchingPreviewProfile:(CMPreviewProfile)effectiveProfile
             CMCameraState *c = s.remoteController.cameraState;
             [s logLine:[NSString stringWithFormat:@"[V042_RESTORED] fps=%u/%u shutter=%@(auto=%d) active=%@ zoom=%.2fx totalWriteFails=%ld",
                         c.fpsNum, c.fpsDen, c.formattedShutter ?: @"", c.shutterAuto ? 1 : 0,
-                        c.activeCameraId ?: @"", c.zoomFactor, (long)s.writeFailCount]];
+                        c.activeCameraId ?: @"", c.globalZoomFactor, (long)s.writeFailCount]];
             NSString *panel = [NSProcessInfo processInfo].environment[@"CM_DEBUG_OPEN_PANEL"];
             if ([panel isEqualToString:@"fps"] && [s.monitorViewController respondsToSelector:@selector(topBarView:didSelectParamSlot:)]) {
                 [(id<CMTopBarViewDelegate>)s.monitorViewController topBarView:(CMTopBarView *)[NSNull null]

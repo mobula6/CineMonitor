@@ -9,12 +9,12 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
-        <item name="android:colorAccent">@color/cm_param_amber</item>
+        <item name="android:colorAccent">@color/cm_text_primary</item>
         <item name="android:windowDisablePreview">false</item>
         <item name="android:windowActionModeOverlay">true</item>
         <item name="android:windowNoTitle">true</item>
         <!-- 控件默认着色（Switch/SeekBar/EditText 选中色），与 CMTheme 摄影机参数激活黄一致。 -->
-        <item name="android:colorControlActivated">@color/cm_param_amber</item>
+        <item name="android:colorControlActivated">@color/cm_text_primary</item>
         <item name="android:colorControlHighlight">@color/cm_surface_highlight</item>
         <item name="android:colorControlNormal">@color/cm_text_secondary</item>
         <item name="android:textColorPrimary">@color/cm_text_primary</item>

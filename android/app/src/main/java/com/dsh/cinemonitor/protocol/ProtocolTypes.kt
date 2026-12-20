@@ -73,8 +73,10 @@ data class CameraLens(
     val lensKind: CameraLensKind
         get() = when {
             isAutoLens -> CameraLensKind.AUTO
-            lensType == 1 || lensType == 5 -> CameraLensKind.ULTRA_WIDE
-            lensType == 2 -> CameraLensKind.WIDE_MAIN
+            // 实测 Xiaomi Blackmagic Camera 3.3.2：lens_type 1=超广角(15mm)，2=自动(25mm)，
+            // 3=长焦(49mm)，4=前置，5=广角主摄(25mm)。5 不可再归入超广角（否则主摄徽标显示“超广”）。
+            lensType == 1 -> CameraLensKind.ULTRA_WIDE
+            lensType == 2 || lensType == 5 -> CameraLensKind.WIDE_MAIN
             lensType == 3 || lensType == 6 -> CameraLensKind.TELEPHOTO
             lensType == 4 || lensType == 7 -> CameraLensKind.FRONT
             isFront -> CameraLensKind.FRONT
@@ -84,11 +86,51 @@ data class CameraLens(
             else -> CameraLensKind.UNKNOWN
         }
 
-    val minZoomFactor: Float
+    /**
+     * 相机 `CAM_ZOOM` 上报单位与“全局倍率（相对主摄 1x）”的换算系数。
+     *
+     * 实测：
+     * - Xiaomi 3.3.2：Lens15mm(optical=0.6, zoomMin=1, zoomMax=10) 上报 1.0..10.0（镜头本地倍率，1.0=光变基点
+     *   0.6x 全局）；Lens49mm(optical=2, zoomMin=1, zoomMax=10) 上报 1.0..10.0（光变基点 2.0x 全局）；
+     * - iPhone Blackmagic Camera：Lens13mm(optical=0.5, zoomMin=0.5, zoomMax=15) 上报 0.5..15.0（已是全局倍率）。
+     * 因此：`zoomMin` 自身就是全局尺度（≈optical 或 <1，如 0.5/0.6）→ 系数 1；否则为镜头本地尺度（从 1 起算）→ 系数 optical。
+     */
+    val cameraZoomGlobalScale: Float
+        get() {
+            if (zoomMin <= 0f) return 1f
+            val optical = if (opticalZoomFactor > 0f) opticalZoomFactor else 1f
+            if (abs(zoomMin - optical) <= 0.05f || zoomMin < 0.95f) return 1f
+            return optical
+        }
+
+    /** 相机 `CAM_ZOOM` 原生范围下限（相机上报单位）。 */
+    val cameraZoomMin: Float
         get() = if (zoomMin > 0f) zoomMin else if (opticalZoomFactor > 0f) opticalZoomFactor else 1f
 
+    /** 相机 `CAM_ZOOM` 原生范围上限（相机上报单位）。 */
+    val cameraZoomMax: Float
+        get() = if (zoomMax >= cameraZoomMin && zoomMax > 0f) zoomMax else cameraZoomMin
+
+    /** 全局倍率（相对主摄 1x）下限。 */
+    val minZoomFactor: Float
+        get() = cameraZoomMin * cameraZoomGlobalScale
+
+    /** 全局倍率（相对主摄 1x）上限。 */
     val maxZoomFactor: Float
-        get() = if (zoomMax >= minZoomFactor && zoomMax > 0f) zoomMax else minZoomFactor
+        get() = cameraZoomMax * cameraZoomGlobalScale
+
+    /** 镜头光变基点（全局倍率，如 0.6 / 1.0 / 2.0）。 */
+    val opticalBaseGlobalZoom: Float
+        get() = if (opticalZoomFactor > 0f) opticalZoomFactor else minZoomFactor
+
+    /** 相机原生 `CAM_ZOOM` 值 → 全局倍率。 */
+    fun cameraToGlobalZoom(cameraZoom: Float): Float = cameraZoom * cameraZoomGlobalScale
+
+    /** 全局倍率 → 相机原生 `CAM_ZOOM` 写入值。 */
+    fun globalToCameraZoom(globalZoom: Float): Float {
+        val s = cameraZoomGlobalScale
+        return if (s > 0f) globalZoom / s else globalZoom
+    }
 
     val supportsContinuousZoom: Boolean get() = maxZoomFactor > minZoomFactor + 0.05f
     val supportsManualFocus: Boolean get() = !isFront
@@ -124,7 +166,51 @@ data class ZoomState(
     val effectiveMaxGlobalZoom: Float = 1f,
     val lensLocalZoomFactor: Float = 1f,
     val equivalentFocalLengthMm: Int = 0,
+    // P1-13 回读保护：写 ACK 后结算窗口（误差 < 0.03 或 0.6s 超时退出）
+    val isSettling: Boolean = false,
+    val hasPendingTarget: Boolean = false,
+    val pendingTargetGlobalZoom: Float = 1f,
+    /** isInteracting || isSettling || hasPendingTarget || machineState != Idle：为 true 时 UI 不得用回读覆盖目标。 */
+    val isTargetAuthoritative: Boolean = false,
 )
+
+/**
+ * 快门角度/速度连续映射纯函数（P1-7；供 UI/协议/单测共享）。
+ *
+ * 语义与 `CameraState.shutterSpeedDenominatorForAngle` / `shutterAngleForSpeedDenominator` 一致：
+ * 曝光时间 = angle / (360 × fps) ⇒ den = 360 × fps / angle；angle = 360 × fps / den。
+ * 角度可选 11.25°–360°，步进 0.5°；速度 den 在 [1, 8000] 对数连续。
+ */
+object ShutterMath {
+    const val MIN_ANGLE_DEGREES = 11.25
+    const val MAX_ANGLE_DEGREES = 360.0
+    const val ANGLE_STEP_DEGREES = 0.5
+    const val MIN_SPEED_DEN = 1.0
+    const val MAX_SPEED_DEN = 8000.0
+
+    /** den = round(360 × fps / angle)，角度钳制到 [1, 360]，fps 下限 1.0（对齐 iPad）。 */
+    fun denominatorForAngle(angleDegrees: Double, fps: Double): Int {
+        val f = max(fps, 1.0)
+        val ang = angleDegrees.coerceIn(1.0, 360.0)
+        return (360.0 * f / ang).roundToLong().toInt()
+    }
+
+    /** 逆换算 angle = 360 × fps / den（den<=0 返回 180°；结果钳制到 [1, 360]）。 */
+    fun angleForDenominator(den: Int, fps: Double): Double {
+        if (den <= 0) return 180.0
+        val f = max(fps, 1.0)
+        return (360.0 * f / den.toDouble()).coerceIn(1.0, 360.0)
+    }
+
+    /** 把连续角度吸附到 0.5° 步进并钳制到 [11.25, 360]。 */
+    fun snapAngle(angleDegrees: Double): Double {
+        val snapped = kotlin.math.round(angleDegrees / ANGLE_STEP_DEGREES) * ANGLE_STEP_DEGREES
+        return snapped.coerceIn(MIN_ANGLE_DEGREES, MAX_ANGLE_DEGREES)
+    }
+
+    /** 把速度分母钳制到 [1, 8000]。 */
+    fun clampDenominator(den: Double): Double = den.coerceIn(MIN_SPEED_DEN, MAX_SPEED_DEN)
+}
 
 /** 协议层每秒诊断计数（对齐 `CMProtocolDiagSnapshot`）。 */
 data class ProtocolDiagSnapshot(
@@ -137,6 +223,8 @@ data class ProtocolDiagSnapshot(
     val recordingStateMsgs: Long = 0,
     val recordingFormatMsgs: Long = 0,
     val otherPropMsgs: Long = 0,
+    /** P1-14：写响应缺失/0/不匹配 controller_message_id 的计数（不猜 FIFO）。 */
+    val unmatchedWriteResponses: Long = 0,
     val propertyHistogram: LongArray = LongArray(64),
 )
 
@@ -209,7 +297,10 @@ data class CameraState(
     val supportsAutoLensSwitching: Boolean = false,
     val availableLenses: List<CameraLens> = emptyList(),
     val aperture: Float = 0f,
+    /** 全局变焦倍率（相对主摄 1x；已按当前镜头 [CameraLens.cameraZoomGlobalScale] 从相机原生 CAM_ZOOM 换算）。 */
     val zoomFactor: Float = 1f,
+    /** 相机原生 `CAM_ZOOM` 上报值（镜头本地尺度；用于 ACTIVE_CAM/AVAILABLE_CAMS 到达后重新换算全局倍率）。 */
+    val zoomFactorRaw: Float = 0f,
     val focusAuto: Boolean = false,
     val focusLocked: Boolean = false,
     val aeAfLocked: Boolean = false,
@@ -236,7 +327,45 @@ data class CameraState(
     val selectedLut: String? = null,
     val isDisplayLut: Boolean = false,
     val isRecordLut: Boolean = false,
+
+    // ---- P2-4 扩展相机属性（契约 §6 属性矩阵）----
+    /** 17 CAM_FOCUS_MARKERS（只读，诊断/状态）。 */
+    val focusMarkerPos: Float = 0f,
+    val focusMarkerState: Int = 0,
+    /** 20 STATE（只读）。 */
+    val cameraStateCode: Int = 0,
+    /** 21 CLOUD_STATE（只读；收到即置 true）。 */
+    val cloudStateRawPresent: Boolean = false,
+    /** 31 CAM_APERTURE_VALUES（只读列表）。 */
+    val availableApertures: List<Float> = emptyList(),
+    val apertureLensName: String = "",
+    /** 32 CAM_STABILIZATION_VALUES（只读列表）。 */
+    val availableStabilizationLevels: List<Int> = emptyList(),
+    val stabilizationLensName: String = "",
+    /** 35 AVAILABLE_SETTINGS_PRESETS（只读列表；实测空）。 */
+    val availableSettingsPresets: List<String> = emptyList(),
+    /** 36 SETTINGS_PRESET（只读；非空时为当前值，空/未提供为 null）。 */
+    val settingsPreset: String? = null,
+    /** 37 CAM_ZOOM_TRANSITION（只读，诊断）。 */
+    val zoomTransition: Float = 0f,
+    /** 38 AVAILABLE_AUTO_EXPOSURE_PREFERENCES（只读列表）。 */
+    val availableAutoExposurePreferences: List<Int> = emptyList(),
+    /** 39 CAM_AUTO_EXPOSURE_PREFERENCE（当前值）。 */
+    val autoExposurePreference: Int = 0,
+    /** 43 CONTINUOUS_RECORDING 读/写无响应 → 诊断标记（相机未提供）。 */
+    val continuousRecordingUnsupported: Boolean = false,
+    /** 44 FLICKER_FREE_SHUTTER 读/写无响应 → 诊断标记（相机未提供）。 */
+    val flickerFreeShutterUnsupported: Boolean = false,
+    /** 属性 34（CAM_FOCUS_RANGE）是否已由相机上报（未上报前 focuMin/Max 为默认值，不做范围拒绝）。 */
+    val focusRangeFromCamera: Boolean = false,
 ) {
+    /**
+     * P1-14 动态范围可用性：仅当相机回报属性 27/25/26 后才可用（零值/非法组合视为未收到，
+     * 禁止回退硬编码 50–3200 / 32–6400 / 2500–10000）。
+     */
+    val isIsoRangeAvailable: Boolean get() = isoMin > 0 && isoMax >= isoMin
+    val isWbRangeAvailable: Boolean get() = wbMin > 0 && wbMax >= wbMin
+    val isTintRangeAvailable: Boolean get() = (tintMin != 0 || tintMax != 0) && tintMax >= tintMin
     val frameRate: Double get() = if (fpsDen == 0) 0.0 else fpsNum.toDouble() / fpsDen.toDouble()
 
     val shutterIsAngle: Boolean get() = shutterDisplayMode == ShutterDisplayMode.ANGLE
@@ -273,6 +402,29 @@ data class CameraState(
         val fps = max(frameRate, 1.0)
         val ang = 360.0 * fps / den.toDouble()
         return max(1.0, min(360.0, ang)).toFloat()
+    }
+
+    /** 快门速度分母有效范围（`shutterMinDen..shutterMaxDen`；缺失时按拍摄帧率/8000 兜底并排序）。 */
+    val shutterDenRange: IntRange
+        get() {
+            val fps = frameRate
+            val fallbackMin = if (fps > 0.0) fps.roundToInt().coerceAtLeast(1) else 1
+            val rawMin = if (shutterMinDen > 0) shutterMinDen else fallbackMin
+            val rawMax = if (shutterMaxDen > 0) shutterMaxDen else 8000
+            return min(rawMin, rawMax)..max(rawMin, rawMax)
+        }
+
+    /**
+     * P1-7 角度模式可行范围：等效 den 必须落于 [shutterMinDen, shutterMaxDen]，再钳制到 11.25°–360°。
+     * `frameRate <= 0` 时返回 null（禁止换算与写入）。
+     */
+    fun feasibleShutterAngleRange(): ClosedFloatingPointRange<Float>? {
+        val fps = frameRate
+        if (fps <= 0.0) return null
+        val den = shutterDenRange
+        val lo = (360.0 * fps / den.last.toDouble()).coerceIn(ShutterMath.MIN_ANGLE_DEGREES, ShutterMath.MAX_ANGLE_DEGREES)
+        val hi = (360.0 * fps / den.first.toDouble()).coerceIn(ShutterMath.MIN_ANGLE_DEGREES, ShutterMath.MAX_ANGLE_DEGREES)
+        return if (lo <= hi) lo.toFloat()..hi.toFloat() else hi.toFloat()..lo.toFloat()
     }
 
     val availableShutterSpeedDens: List<Int>
@@ -367,25 +519,26 @@ data class CameraState(
 
     val cameraLutName: String? get() = if (cameraLutEnabled) selectedLut else null
 
+    /** Common clock for the regular timecode and the clean feed's seconds display. */
+    fun recordingElapsedMs(nowSystemMs: Long = System.currentTimeMillis(),
+                           nowMonotonicMs: Long = SystemClock.elapsedRealtime()): Long {
+        if (!isRecording) return 0L
+        val delta = nowSystemMs - recordingStartSystemSeconds * 1000L
+        if (recordingStartSystemSeconds > 1_000_000_000L && delta in 0L until 86_400_000L) return delta
+        return if (localRecordStartedMonotonicMs > 0L)
+            (nowMonotonicMs-localRecordStartedMonotonicMs).coerceAtLeast(0L) else 0L
+    }
+
     /** 运行时间码 "HH:MM:SS:FF"（录制中按相机起始秒或本地单调时钟，否则显示上次录制时长）。 */
     fun formattedTimecode(nowSystemMs: Long = System.currentTimeMillis(), nowMonotonicMs: Long = SystemClock.elapsedRealtime()): String {
         val fps = max(frameRate, 1.0)
         var fpsInt = fps.roundToInt()
         if (fpsInt == 0) fpsInt = 30
         if (isRecording) {
-            var elapsed = 0.0
-            val nowUnix = nowSystemMs / 1000.0
-            if (recordingStartSystemSeconds > 1_000_000_000L &&
-                nowUnix >= recordingStartSystemSeconds.toDouble() &&
-                nowUnix - recordingStartSystemSeconds.toDouble() < 86400.0
-            ) {
-                elapsed = nowUnix - recordingStartSystemSeconds.toDouble()
-            } else if (localRecordStartedMonotonicMs > 0L) {
-                elapsed = max(0.0, (nowMonotonicMs - localRecordStartedMonotonicMs) / 1000.0)
-            }
-            val totalFrames = (elapsed * fps).toLong()
-            val ff = (totalFrames % fpsInt).toInt()
-            val totalSecs = totalFrames / fpsInt
+            // Count elapsed wall seconds independently of fractional frame rates.
+            val millis = recordingElapsedMs(nowSystemMs,nowMonotonicMs)
+            val totalSecs = millis / 1000L
+            val ff = ((millis % 1000L) * fps / 1000.0).toInt().coerceAtMost(fpsInt - 1)
             val ss = (totalSecs % 60).toInt()
             val mm = ((totalSecs / 60) % 60).toInt()
             val hh = ((totalSecs / 3600) % 24).toInt()

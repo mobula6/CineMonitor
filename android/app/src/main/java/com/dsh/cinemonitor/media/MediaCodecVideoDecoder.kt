@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -46,6 +47,9 @@ internal class MediaCodecVideoDecoder(
         val width: Int,
         val height: Int,
         val codecName: String?,
+        // P2-1：API 29+ 由 MediaCodecInfo.isSoftwareOnly/isHardwareAccelerated 查询并缓存；失败/低版本按名称回退
+        val isSoftwareOnly: Boolean = false,
+        val isHardwareAccelerated: Boolean = false,
     )
 
     private class PendingAu(
@@ -63,6 +67,10 @@ internal class MediaCodecVideoDecoder(
     // ---- decode-thread-only state ----
     private var codec: MediaCodec? = null
     private var codecName: String? = null
+    @Volatile
+    private var codecSoftwareOnly: Boolean = false
+    @Volatile
+    private var codecHardwareAccelerated: Boolean = false
     private var configuredType: MediaVideoCodec = MediaVideoCodec.UNKNOWN
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
@@ -163,6 +171,8 @@ internal class MediaCodecVideoDecoder(
             width = outWidth,
             height = outHeight,
             codecName = codecName,
+            isSoftwareOnly = codecSoftwareOnly,
+            isHardwareAccelerated = codecHardwareAccelerated,
         )
     }
 
@@ -206,29 +216,46 @@ internal class MediaCodecVideoDecoder(
         } else {
             listOf("OMX.hisi.video.decoder.avc", "OMX.hisi.video.decoder.AVC")
         }
-        val hisi = ArrayList<String>()
-        val google = ArrayList<String>()
-        val others = ArrayList<String>()
+        val listings = ArrayList<DecoderPolicy.CodecListing>()
         try {
             val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             for (info in infos) {
-                if (info.isEncoder) continue
-                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
-                val n = info.name
-                if (n == null) continue
-                val lower = n.lowercase()
-                if (lower.contains("hisi")) hisi.add(n)
-                else if (lower.startsWith("omx.google") || lower.startsWith("c2.android")) google.add(n)
-                else others.add(n)
+                val n = info.name ?: continue
+                val types = try {
+                    info.supportedTypes.toList()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                listings.add(DecoderPolicy.CodecListing(n, info.isEncoder, types))
             }
         } catch (_: Throwable) {
         }
-        val out = LinkedHashSet<String>()
-        out.addAll(preferred)
-        out.addAll(hisi)
-        out.addAll(google)
-        out.addAll(others)
-        return out.toList()
+        // 顺序：preferred(hisi) → others(厂商/硬解) → google/c2.android（软解最后）
+        return DecoderPolicy.orderCandidates(preferred, listings, mime)
+    }
+
+    /**
+     * P2-1：查询所选 codec 的软/硬解标志。
+     * API 29+ 使用 `MediaCodecInfo.isSoftwareOnly / isHardwareAccelerated`（异常回退）；
+     * 低于 API 29 或查询失败 → 按名称回退（DecoderPolicy.backendFlagsFor）。
+     */
+    private fun resolveBackendFlags(name: String): DecoderPolicy.BackendFlags {
+        var sw: Boolean? = null
+        var hw: Boolean? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                val info = infos.firstOrNull { it.name == name }
+                if (info != null) {
+                    sw = info.isSoftwareOnly
+                    hw = info.isHardwareAccelerated
+                }
+            } catch (_: Throwable) {
+                sw = null
+                hw = null
+            }
+        }
+        return DecoderPolicy.backendFlagsFor(name, sw, hw)
     }
 
     private fun buildFormat(
@@ -292,7 +319,11 @@ internal class MediaCodecVideoDecoder(
             c.configure(fmt, null, null, 0)
             c.start()
             codec = c
-            codecName = c.name
+            val selectedName = c.name
+            codecName = selectedName
+            val flags = if (!selectedName.isNullOrEmpty()) resolveBackendFlags(selectedName) else DecoderPolicy.backendFlagsFor(null, null, null)
+            codecSoftwareOnly = flags.isSoftwareOnly
+            codecHardwareAccelerated = flags.isHardwareAccelerated
             freeInputs.clear()
             submitRecords.clear()
             needsKeyframe = true
@@ -310,6 +341,8 @@ internal class MediaCodecVideoDecoder(
         val c = codec
         codec = null
         codecName = null
+        codecSoftwareOnly = false
+        codecHardwareAccelerated = false
         outputFormat = null
         freeInputs.clear()
         submitRecords.clear()

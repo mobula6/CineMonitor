@@ -7,6 +7,11 @@ import com.dsh.cinemonitor.diag.DiagnosticLoggerImpl
 import com.dsh.cinemonitor.diag.DiagnosticSnapshot
 import com.dsh.cinemonitor.diag.ProcessCpuSampler
 import com.dsh.cinemonitor.settings.AppLanguage
+import com.dsh.cinemonitor.settings.LastCamera
+import com.dsh.cinemonitor.settings.UiSettingsSnapshot
+import com.dsh.cinemonitor.ui.ConnectionCardTarget
+import com.dsh.cinemonitor.ui.MonitorUiState
+import com.dsh.cinemonitor.protocol.SessionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -168,8 +173,98 @@ class AppLogicTest {
     }
 
     @Test
+    fun formattedReportIncludesP21TelemetryAndP115PlatformFields() {
+        val logger = DiagnosticLoggerImpl(null)
+        logger.updateSnapshot(
+            DiagnosticSnapshot(
+                cameraModel = "TestCamera",
+                appVersion = "0.2.0 (2)",
+                videoCodec = "HEVC",
+                decodeBackend = com.dsh.cinemonitor.media.DecodeBackend.SOFT,
+                videoDecoderName = "OMX.google.hevc.decoder",
+                videoDecoderSoftware = true,
+                videoDecoderHardwareAccelerated = false,
+                videoProfile = "Main10",
+                audioCodecName = "Opus",
+                audioSampleRate = 48000,
+                audioChannels = 2,
+                supportedVideoCodecs = listOf("HEVC"),
+                colorSpace = 1,
+                colorSpaceText = "Rec.709",
+                isOpenGate = false,
+                osVersion = "14",
+                osBuild = "UP1A.231005.007",
+                deviceModel = "TestCamera",
+                sdkInt = 36,
+                pageSizeBytes = 4096,
+                is16KbPageDevice = false,
+                targetSdk = 35,
+                backNavigationPath = "OnBackInvokedDispatcher(API33+)",
+                foregroundServiceMode = "CONNECTED_DEVICE",
+                lifecyclePath = "Legacy Activity + OnBackInvokedDispatcher(onBackPressed)",
+                safeAreaActive = true,
+                capabilities = "insets=API30+;back=API33+;page=4K;localNetwork=NSD",
+            ),
+        )
+        val zh = logger.generateFormattedReport(AppLanguage.ZH_HANS)
+        assertTrue(zh.contains("videoCodec=HEVC"))
+        assertTrue(zh.contains("decodeBackend=Soft"))
+        assertTrue(zh.contains("decoder=OMX.google.hevc.decoder"))
+        assertTrue(zh.contains("colorSpace=1/Rec.709"))
+        assertTrue(zh.contains("osVersion=14"))
+        assertTrue(zh.contains("sdkInt=36"))
+        assertTrue(zh.contains("targetSdk=35"))
+        assertTrue(zh.contains("OnBackInvokedDispatcher(API33+)"))
+        assertTrue(zh.contains("capabilities=insets=API30+;back=API33+;page=4K;localNetwork=NSD"))
+        val en = logger.generateFormattedReport(AppLanguage.EN)
+        assertTrue(en.contains("Decode Path: videoCodec=HEVC"))
+        assertTrue(en.contains("Compatibility: backNavigationPath=OnBackInvokedDispatcher(API33+)"))
+        assertTrue(en.contains("deviceModel=TestCamera"))
+    }
+
+    @Test
     fun debugOptionsDisabledOutsideDebugBuild() {
         // JVM 单测使用 debug 变体（BuildConfig.DEBUG=true），无 intent 时 parse 返回 null
         assertEquals(null, DebugOptions.parse(null))
+    }
+
+    // ---------------- 重连卡片目标（端口/设备名一致） ----------------
+
+    @Test
+    fun reconnectCardTargetUsesActualPortAndDeviceName() {
+        // debug 直连 192.0.2.6:41231 已连接后自动重连：目标保留实际端口与相机设备名，
+        // 不得回落成默认 2222 或 host 字符串。
+        val connectedTarget = MonitorUiState(
+            sessionState = SessionState.CONNECTING,
+            connectionTargetHost = "192.0.2.6",
+            connectionTargetPort = 41231,
+            connectionTargetDeviceName = "Xiaomi TestCamera",
+            settings = UiSettingsSnapshot(lastCamera = LastCamera("192.0.2.6", 2222, "192.0.2.6", null)),
+        )
+        assertEquals(
+            Triple("192.0.2.6", 41231, "Xiaomi TestCamera"),
+            ConnectionCardTarget.resolve(connectedTarget, null, 2222, null),
+        )
+
+        // 若状态未带目标（如进程内未保留），host/port/deviceName 必须一起回退到 lastCamera，不允许 host 取 lastCamera、port 取默认值。
+        val cleared = connectedTarget.copy(
+            connectionTargetHost = null,
+            connectionTargetPort = 2222,
+            connectionTargetDeviceName = null,
+            settings = UiSettingsSnapshot(lastCamera = LastCamera("192.0.2.6", 41231, "Xiaomi TestCamera", "TestCamera")),
+        )
+        assertEquals(
+            Triple("192.0.2.6", 41231, "Xiaomi TestCamera"),
+            ConnectionCardTarget.resolve(cleared, null, 2222, null),
+        )
+
+        // 本次 UI 选择/发现的目标优先于陈旧的 lastCamera。
+        val staleLast = cleared.copy(
+            settings = UiSettingsSnapshot(lastCamera = LastCamera("10.0.0.2", 2222, "Old Cam", null)),
+        )
+        assertEquals(
+            Triple("10.0.0.9", 5555, "New Cam"),
+            ConnectionCardTarget.resolve(staleLast, "10.0.0.9", 5555, "New Cam"),
+        )
     }
 }

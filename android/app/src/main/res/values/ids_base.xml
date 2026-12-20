@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 基础层专用 id：不依赖 A2 的 ids.xml，保证基础层门禁可独立编译。 -->
+<resources>
+    <!-- attachPressFeedback/attachTap/attachTapAndHold 链式保留旧 OnTouchListener 的 tag 键 -->
+    <item name="tag_prev_touch_listener" type="id" />
+</resources>

@@ -1,5 +1,6 @@
 package com.dsh.cinemonitor.render
 
+import android.graphics.RectF
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -50,7 +51,12 @@ object RenderMath {
     const val GUIDE_R = 0.9490f
     const val GUIDE_G = 0.9569f
     const val GUIDE_B = 0.9686f
+    /** 三分线/中心十字/画幅参考线透明度（契约 §1.4）。 */
     const val GUIDE_A = 0.55f
+    /** 安全框实线透明度（契约 §1.4：1pt/dp 实线 #F2F4F7 alpha 0.90）。 */
+    const val SAFE_AREA_ALPHA = 0.90f
+    /** 径向揭示归一化分母 sqrt(0.5^2 + 0.5^2)（对齐 GLSL revealMask）。 */
+    const val REVEAL_DIST_NORM = 0.70710678f
 
     // ------------------------------------------------------------------
     // 调色 / 效果参数
@@ -170,22 +176,194 @@ object RenderMath {
         )
     }
 
+    /**
+     * 契约 §2.1 命名：按 `(viewW, viewH)` 视口 + `(videoW, videoH)` 视频尺寸生成 AspectFit UV 变换。
+     * 等价于默认 [RenderConfig] 下的 [buildUvTransform]（无旋转/镜像/缩放/平移）。
+     */
+    fun buildUvTransformForVideoSize(viewW: Float, viewH: Float, videoW: Float, videoH: Float): FloatArray =
+        buildUvTransform(videoW, videoH, viewW, viewH, RenderConfig.DEFAULT)
+
+    /** 同 [buildUvTransformForVideoSize]，可叠加旋转/镜像/缩放/平移等画面变换配置。 */
+    fun buildUvTransformForVideoSize(
+        viewW: Float,
+        viewH: Float,
+        videoW: Float,
+        videoH: Float,
+        cfg: RenderConfig,
+    ): FloatArray = buildUvTransform(videoW, videoH, viewW, viewH, cfg)
+
+    // ------------------------------------------------------------------
+    // 纯净模式 / 视口 / 安全框几何（契约 §1.4 / §1.5 / §2.1 / P1-9 / P1-11）
+    // ------------------------------------------------------------------
+
+    /**
+     * 纯净模式（Clean Feed）全屏视口矩形（契约 §1.5 / P1-9）：视口铺满整个监看区域（左上原点）。
+     * 渲染仍为 AspectFit/contain（不裁切），黑边由 [aspectFitGuideRect] 计算。
+     */
+    fun cleanFeedViewportRect(viewportW: Float, viewportH: Float): GuideRect =
+        GuideRect(0f, 0f, max(0f, viewportW), max(0f, viewportH))
+
+    /** 纯净模式渲染配置副本（契约 §1.5）：关闭全部辅助层，保留 LUT 与画面变换（旋转/镜像/翻转/缩放/平移）。 */
+    fun cleanConfig(cfg: RenderConfig): RenderConfig = cfg.copy(
+        peakingEnabled = false,
+        zebraEnabled = false,
+        zebraMidEnabled = false,
+        falseColorEnabled = false,
+        frameGuideAspect = FrameGuideAspect.NONE,
+        ruleOfThirdsEnabled = false,
+        centerCrossEnabled = false,
+        safeAreaEnabled = false,
+        scopeMode = ScopeMode.OFF,
+    )
+
+    /** 旋转后的有效视频宽高比（90/270 度交换宽高）；视频尺寸未知返回 0。 */
+    fun effectiveVideoAspect(videoWidth: Float, videoHeight: Float, rotation: VideoRotation): Float {
+        if (videoWidth <= 0f || videoHeight <= 0f) return 0f
+        val swap = rotation == VideoRotation.ROTATION_90 || rotation == VideoRotation.ROTATION_270
+        val ew = if (swap) videoHeight else videoWidth
+        val eh = if (swap) videoWidth else videoHeight
+        return if (eh > 0f) ew / eh else 0f
+    }
+
+    /**
+     * 纯 Kotlin AspectFit / contain 可见矩形：视频在视口内完整显示的最大居中矩形（黑边不计入）。
+     * `videoAspect <= 0` 或非有限值（视频尺寸未知）时返回整个视口（契约 §1.4 步骤 1）。
+     * 与 [buildUvTransform] 的 AspectFit 口径一致（16:9 视频进 1000×600 视口 → 1000×562.5 居中）。
+     */
+    fun aspectFitGuideRect(viewportW: Float, viewportH: Float, videoAspect: Float): GuideRect {
+        val w = max(0f, viewportW)
+        val h = max(0f, viewportH)
+        if (w <= 0f || h <= 0f) return GuideRect(0f, 0f, w, h)
+        if (!videoAspect.isFinite() || videoAspect <= 0f) return GuideRect(0f, 0f, w, h)
+        val viewAspect = w / h
+        return when {
+            videoAspect > viewAspect -> {
+                // 视频更宽 → 上下留黑边
+                val vh = w / videoAspect
+                val top = (h - vh) * 0.5f
+                GuideRect(0f, top, w, top + vh)
+            }
+            videoAspect < viewAspect -> {
+                // 视频更窄 → 左右留黑边
+                val vw = h * videoAspect
+                val left = (w - vw) * 0.5f
+                GuideRect(left, 0f, left + vw, h)
+            }
+            else -> GuideRect(0f, 0f, w, h)
+        }
+    }
+
+    /**
+     * 安全框几何唯一共享算法（契约 §1.4）：
+     * 1. [visibleRect] 为 AspectFit 后的视频可见矩形（未知时 = 视口）；
+     * 2. `aspectNum == 0`（跟随画面）→ base = visibleRect；否则 base = 内接于 visibleRect、中心对齐、
+     *    比例 `aspectNum / aspectDen` 的最大矩形；
+     * 3. 等比缩放 `widthPercent / 100`（50..100 clamp），中心不变。
+     * 合法性规整：`aspectNum < 0 → 0`；`aspectDen <= 0 → 1`；widthPercent clamp 50..100。
+     */
+    fun safeAreaGuideRect(
+        visibleRect: GuideRect,
+        aspectNum: Int,
+        aspectDen: Int,
+        widthPercent: Float,
+    ): GuideRect {
+        val num = RenderConfig.sanitizeAspectNum(aspectNum)
+        val den = RenderConfig.sanitizeAspectDen(aspectDen)
+        val pct = RenderConfig.clampSafeAreaWidth(widthPercent)
+        val vw = max(0f, visibleRect.right - visibleRect.left)
+        val vh = max(0f, visibleRect.bottom - visibleRect.top)
+        val cx = visibleRect.left + vw * 0.5f
+        val cy = visibleRect.top + vh * 0.5f
+        var baseW = vw
+        var baseH = vh
+        if (num > 0) {
+            val ratio = num.toFloat() / den.toFloat()
+            if (ratio > 0f && ratio.isFinite() && vw > 0f && vh > 0f) {
+                if (ratio > vw / vh) {
+                    baseW = vw
+                    baseH = vw / ratio
+                } else {
+                    baseH = vh
+                    baseW = vh * ratio
+                }
+            } else {
+                baseW = 0f
+                baseH = 0f
+            }
+        }
+        val scale = pct / 100f
+        val w = baseW * scale
+        val h = baseH * scale
+        val left = cx - w * 0.5f
+        val top = cy - h * 0.5f
+        return GuideRect(left, top, left + w, top + h)
+    }
+
+    /**
+     * 契约 §2.1 冻结签名（Android `RectF` 版本，供 `ScopeOverlayView` 等 View 代码使用）：
+     * 纯几何计算委托 [aspectFitGuideRect]；仅用无参构造 + 公共字段赋值，不调用 RectF 方法。
+     */
+    fun aspectFitRect(viewportW: Float, viewportH: Float, videoAspect: Float): RectF {
+        val g = aspectFitGuideRect(viewportW, viewportH, videoAspect)
+        val r = RectF()
+        r.left = g.left
+        r.top = g.top
+        r.right = g.right
+        r.bottom = g.bottom
+        return r
+    }
+
+    /** 契约 §2.1 冻结签名（Android `RectF` 版本）：委托 [safeAreaGuideRect]。 */
+    fun safeAreaRect(visibleRect: RectF, aspectNum: Int, aspectDen: Int, widthPercent: Float): RectF {
+        val g = safeAreaGuideRect(
+            GuideRect(visibleRect.left, visibleRect.top, visibleRect.right, visibleRect.bottom),
+            aspectNum,
+            aspectDen,
+            widthPercent,
+        )
+        val r = RectF()
+        r.left = g.left
+        r.top = g.top
+        r.right = g.right
+        r.bottom = g.bottom
+        return r
+    }
+
+    /**
+     * 视频可见矩形（由视频宽高 + 旋转经 AspectFit 得到；视频尺寸未知返回整个视口）。
+     * 与 [effectiveVideoAspect] / [aspectFitGuideRect] 同源，供 `ScopeOverlayView` 安全框与中央十字计算。
+     */
+    fun visibleVideoRect(
+        viewportW: Float,
+        viewportH: Float,
+        videoWidth: Float,
+        videoHeight: Float,
+        rotation: VideoRotation = VideoRotation.ROTATION_0,
+    ): GuideRect = aspectFitGuideRect(viewportW, viewportH, effectiveVideoAspect(videoWidth, videoHeight, rotation))
+
     // ------------------------------------------------------------------
     // 辅助线叠层几何（像素坐标，左上原点 y 向下）
     // ------------------------------------------------------------------
 
     /**
-     * 生成辅助线三角形列表（GL_TRIANGLES，顶点为像素坐标 x,y 交替），对齐
-     * `CMScopeOverlayView.m:423-474`：
-     * - 画幅辅助框（2.39/2.00/1.85/9:16）：按 viewport 比例居中裁剪的矩形边框；
-     * - 三分线：1/3、2/3 处两条竖线 + 两条横线；
-     * - 中心十字：中心 ±(14pt × density) 的十字线；
-     * - 90% 安全框：四边各内缩 5% 宽/高的矩形边框；
-     * 线宽 = 1pt × density（iOS CAShapeLayer lineWidth 1.0），颜色 #F2F4F7 alpha 0.55。
+     * 生成辅助线三角形列表（GL_TRIANGLES，顶点为像素坐标 x,y 交替）：
+     * - 画幅辅助框（2.39/2.00/1.85/9:16）：按 viewport 比例居中裁剪的矩形边框（1dp）；
+     * - 三分线：1/3、2/3 处两条竖线 + 两条横线（1px，alpha 0.55）；
+     * - 中心十字：中心 ±(14dp × density) 的十字线（1px，alpha 0.55）；
+     * - 安全框：与 `ScopeOverlayView.drawGuides` 同源，经 [aspectFitGuideRect] + [safeAreaGuideRect]
+     *   计算（1dp，alpha 0.90 由叠层绘制颜色指定）。
+     * @param videoAspect 旋转后的有效视频宽高比；<=0（未知）时可见区域 = 整个视口。
      */
-    fun buildGuideTriangles(viewW: Float, viewH: Float, cfg: RenderConfig, density: Float): FloatArray {
+    fun buildGuideTriangles(
+        viewW: Float,
+        viewH: Float,
+        cfg: RenderConfig,
+        density: Float,
+        videoAspect: Float = 0f,
+    ): FloatArray {
         if (viewW <= 1f || viewH <= 1f) return FloatArray(0)
-        val t = max(1f, density) // 1pt 线宽 → px
+        val t = max(1f, density) // 1pt 线宽 → px（画幅参考框 / 安全框）
+        val hairlinePx = 1f // 三分线/中心十字：1px（契约 §1.4）
         val rects = ArrayList<FloatArray>(24)
 
         fun addRectBorder(x0: Float, y0: Float, x1: Float, y1: Float, stroke: Float) {
@@ -232,14 +410,14 @@ object RenderMath {
         if (cfg.ruleOfThirdsEnabled) {
             val x1 = viewW / 3f
             val x2 = viewW * 2f / 3f
-            addVLine(x1, 0f, viewH, t)
-            addVLine(x2, 0f, viewH, t)
-            val half = t * 0.5f
+            addVLine(x1, 0f, viewH, hairlinePx)
+            addVLine(x2, 0f, viewH, hairlinePx)
+            val half = hairlinePx * 0.5f
             val segs = arrayOf(0f to (x1 - half), (x1 + half) to (x2 - half), (x2 + half) to viewW)
             val ys = floatArrayOf(viewH / 3f, viewH * 2f / 3f)
             for (y in ys) {
                 for ((a, b) in segs) {
-                    if (b - a > 0.5f) addHLine(a, b, y, t)
+                    if (b - a > 0.5f) addHLine(a, b, y, hairlinePx)
                 }
             }
         }
@@ -248,18 +426,24 @@ object RenderMath {
         if (cfg.centerCrossEnabled) {
             val cx = viewW * 0.5f
             val cy = viewH * 0.5f
-            val arm = CENTER_CROSS_ARM_PT * max(1f, density)
-            val half = t * 0.5f
-            if (cx - arm < cx - half) addHLine(cx - arm, cx - half, cy, t)
-            if (cx + half < cx + arm) addHLine(cx + half, cx + arm, cy, t)
-            addVLine(cx, cy - arm, cy + arm, t)
+            val arm = RenderConfig.SAFE_AREA_CENTER_CROSS_ARM_DP * max(1f, density)
+            val half = hairlinePx * 0.5f
+            if (cx - arm < cx - half) addHLine(cx - arm, cx - half, cy, hairlinePx)
+            if (cx + half < cx + arm) addHLine(cx + half, cx + arm, cy, hairlinePx)
+            addVLine(cx, cy - arm, cy + arm, hairlinePx)
         }
 
-        // 4) 90% 动作安全框
+        // 4) 安全框（契约 §1.4：基于视频可见区域，经安全框比例/宽度百分比共享算法；与 ScopeOverlayView 同源）
         if (cfg.safeAreaEnabled) {
-            val insetX = viewW * 0.05f
-            val insetY = viewH * 0.05f
-            addRectBorder(insetX, insetY, viewW - insetX, viewH - insetY, t)
+            val visible = if (videoAspect.isFinite() && videoAspect > 0f) {
+                aspectFitGuideRect(viewW, viewH, videoAspect)
+            } else {
+                GuideRect(0f, 0f, viewW, viewH)
+            }
+            val safe = safeAreaGuideRect(visible, cfg.safeAreaAspectNum, cfg.safeAreaAspectDen, cfg.safeAreaWidthPercent)
+            if (safe.width > 0.5f && safe.height > 0.5f) {
+                addRectBorder(safe.left, safe.top, safe.right, safe.bottom, t)
+            }
         }
 
         if (rects.isEmpty()) return FloatArray(0)

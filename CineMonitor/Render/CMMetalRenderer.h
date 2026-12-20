@@ -11,6 +11,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <CoreVideo/CoreVideo.h>
 #import "CMRenderConfig.h"
+#import "CMCleanFeedConfig.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -30,18 +31,37 @@ NS_ASSUME_NONNULL_BEGIN
 @interface CMMetalRenderer : NSObject
 
 @property (nonatomic, weak, nullable) id<CMMetalRendererScopeDelegate> scopeDelegate;
+/// Setting this property animates P2-2 shader fades (180ms peaking mix / 220ms reveal /
+/// 160ms false-color & zebra, 120ms fade-out). Use -setConfig:animated: with NO to snap
+/// (e.g. when entering clean feed, P1-9).
 @property (nonatomic, assign) CMRenderConfig config;
 @property (nonatomic, copy, readonly, nullable) NSString *loadedLUTName;
 @property (nonatomic, readonly) BOOL isReady;
 @property (nonatomic, readonly, nullable) NSError *initializationError;
 @property (nonatomic, readonly) double lastRenderDurationMs;
 @property (nonatomic, readonly) double averageRenderDurationMs;
+/// YES while P2-2 shader effect fades are still running.
+@property (nonatomic, readonly) BOOL isShaderAnimationRunning;
 
 /// Initialize renderer bound to a CAMetalLayer.
 - (instancetype)initWithMetalLayer:(CAMetalLayer *)metalLayer;
 
 /// Update drawableSize when container bounds change (call from layoutSubviews).
+/// Rendering stays AspectFit/contain for any viewport (normal 16:9 or full-screen clean feed);
+/// it never crops.
 - (void)updateDrawableSize:(CGSize)boundsSize contentScale:(CGFloat)scale;
+
+/// Update render config. `animated == NO` snaps all P2-2 shader fades to their target
+/// immediately instead of animating (contract P1-9 clean feed enter).
+- (void)setConfig:(CMRenderConfig)config animated:(BOOL)animated;
+
+/// Snap all running P2-2 shader fades to their current target and clear latched FX flags.
+- (void)snapShaderAnimations;
+
+/// P1-9 clean-feed config: disables peaking / zebra / false color / frame-guide matte /
+/// thirds / center cross / safe area / scopes while keeping LUT and picture transform
+/// (rotation / mirror / flip / zoom / pan). Does not mutate the passed config.
++ (CMRenderConfig)cleanFeedConfigFromConfig:(CMRenderConfig)config;
 
 /// Push a decoded NV12 CVPixelBufferRef for zero-copy GPU presentation.
 /// Thread-safe; retains buffer until render completes.
@@ -62,9 +82,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// Re-render the most recent frame (or standby pattern) with updated CMRenderConfig.
 - (void)renderCurrentFrame;
 
-/// Enable 120Hz ProMotion CADisplayLink during active pinch/pan/wheel gestures.
-- (void)setInteractiveHighRefreshEnabled:(BOOL)enabled;
-
 /// Parse and load a standard .cube 3D LUT file (17^3 or 33^3) into a 3D Metal texture.
 - (BOOL)loadCubeLUTAtPath:(NSString *)filePath error:(NSError * _Nullable * _Nullable)error;
 
@@ -74,7 +91,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Release cached CVPixelBuffer and flush texture cache.
 - (void)resetVideoFrame;
 
-/// Release transient GPU textures, cached frame, and stop interactive CADisplayLink
+/// Release transient GPU textures, cached frame and shader animation clock
 /// (call when entering background, disconnecting, or pausing monitor).
 - (void)releaseTransientResources;
 

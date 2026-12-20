@@ -9,8 +9,21 @@
 #import <Foundation/Foundation.h>
 #import "CMProtobufCodec.h"
 #import "CMProtocolBridge.h"
+#if __has_include(<UIKit/UIKit.h>)
+#import "CMCompatibility.h"
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
+
+// MARK: - P2-1 Decode Path Telemetry Helpers (protocol/state → I4 diagnostics)
+
+/// Display text for a protocol video codec: "H.264" / "HEVC" / "HEVC 10bit" /
+/// "HEVC 422 10bit" / "--".
+NSString *CMRemoteVideoCodecDisplayText(CMRemoteVideoCodec codec);
+/// Numeric CMDecodeBackend value: 0 None, 1 Hard (H.264 VideoToolbox), 2 Soft (HEVC FFmpeg NEON).
+NSInteger CMDecodeBackendValueForRemoteVideoCodec(CMRemoteVideoCodec codec);
+/// Decoder implementation name: "VideoToolbox H.264" / "FFmpeg HEVC NEON" / @"".
+NSString *CMDecoderNameForRemoteVideoCodec(CMRemoteVideoCodec codec);
 
 @interface CMShootingFrameRateOption : NSObject
 @property (nonatomic, assign, readonly) uint32_t num;
@@ -48,8 +61,22 @@ typedef NS_ENUM(NSInteger, CMCameraLensKind) {
 
 // Aliases / derived capabilities for UI clarity
 @property (nonatomic, assign, readonly) uint32_t equivalentFocalLengthMm;
+/// Global zoom range of this lens (relative to the 1x wide baseline, e.g. 0.6..6.0 for an
+/// ultra-wide lens with local range 1..10, or identical to protocol values on global-scale cameras).
 @property (nonatomic, assign, readonly) float minZoomFactor;
 @property (nonatomic, assign, readonly) float maxZoomFactor;
+/// YES when the camera reports CAM_ZOOM / AVAILABLE_CAMS zoom_min..zoom_max relative to this
+/// lens's own optical base (Xiaomi Blackmagic Camera: every physical lens reports zoom_min=1.0
+/// while optical_zoom_factor is 0.6 / 1.0 / 2.0). NO for global-scale metadata (iPhone-style,
+/// where zoom_min equals the optical base or is a sub-1x global bound).
+@property (nonatomic, assign, readonly) BOOL usesLocalZoomScale;
+@property (nonatomic, assign, readonly) float globalMinZoomFactor;
+@property (nonatomic, assign, readonly) float globalMaxZoomFactor;
+@property (nonatomic, assign, readonly) float localMinZoomFactor;
+@property (nonatomic, assign, readonly) float localMaxZoomFactor;
+/// Convert between global zoom (0.6x..Nx relative to wide main) and the camera's CAM_ZOOM wire value.
+- (float)protocolZoomForGlobalZoom:(float)globalZoom;
+- (float)globalZoomForProtocolZoom:(float)protocolZoom;
 @property (nonatomic, assign, readonly) BOOL supportsContinuousZoom;
 @property (nonatomic, assign, readonly) BOOL supportsManualFocus;
 
@@ -71,6 +98,18 @@ typedef CMCameraLens CMLensInfo;
 @property (nonatomic, copy, nullable) NSString *slateName;
 @property (nonatomic, copy, nullable) NSString *appVersion;
 @property (nonatomic, copy) NSArray<NSNumber *> *supportedVideoCodecs; // NSNumber of CMRemoteVideoCodec
+
+// P2-1 decode path telemetry (derived from the negotiated StartPreview codec).
+@property (nonatomic, assign) CMRemoteVideoCodec activeVideoCodec; // Unspecified until StartPreview / after stop
+@property (nonatomic, copy, readonly) NSString *videoCodecText; // "H.264"/"HEVC"/"HEVC 10bit"/"HEVC 422 10bit"/"--"
+#if __has_include(<UIKit/UIKit.h>)
+@property (nonatomic, assign, readonly) CMDecodeBackend decodeBackend; // None/Hard/Soft
+#endif
+@property (nonatomic, assign, readonly) NSInteger decodeBackendValue; // 0=None, 1=Hard, 2=Soft
+@property (nonatomic, copy, readonly) NSString *decoderName; // "VideoToolbox H.264"/"FFmpeg HEVC NEON"/@""
+@property (nonatomic, assign, readonly) BOOL videoDecoderSoftware;
+@property (nonatomic, assign, readonly) BOOL videoDecoderHardwareAccelerated;
+@property (nonatomic, copy, readonly) NSArray<NSString *> *supportedVideoCodecNames;
 
 // Recording & Timecode
 @property (nonatomic, assign) BOOL isRecording;
@@ -150,7 +189,13 @@ typedef CMCameraLens CMLensInfo;
 
 @property (nonatomic, assign) float aperture;
 /// Real camera optical/digital zoom factor (distinct from local monitor magnification).
+/// Raw protocol CAM_ZOOM value (camera-local for lenses with usesLocalZoomScale == YES).
 @property (nonatomic, assign) float zoomFactor;
+/// zoomFactor converted to the global scale (optical base * local zoom when needed).
+@property (nonatomic, assign, readonly) float globalZoomFactor;
+/// Convert raw protocol CAM_ZOOM values for the currently active lens.
+- (float)globalZoomForProtocolZoom:(float)protocolZoom;
+- (float)protocolZoomForGlobalZoom:(float)globalZoom;
 @property (nonatomic, assign) BOOL focusAuto;
 @property (nonatomic, assign) BOOL focusLocked;
 @property (nonatomic, assign) BOOL aeAfLocked;
@@ -180,6 +225,30 @@ typedef CMCameraLens CMLensInfo;
 @property (nonatomic, assign) BOOL isRecordLUT;
 @property (nonatomic, assign, readonly) BOOL cameraLutEnabled;
 @property (nonatomic, copy, readonly, nullable) NSString *cameraLutName;
+
+// P2-4 Extended camera properties (from property matrix / probe v3)
+@property (nonatomic, assign) float focusMarkerPos;            // 17 f1 float (e.g. 0.5)
+@property (nonatomic, assign) int32_t focusMarkerState;        // 17 f5 varint (e.g. 2)
+@property (nonatomic, assign) int32_t cameraStateCode;         // 20 f1 varint (e.g. 2)
+@property (nonatomic, assign) BOOL cloudStateRawPresent;       // 21 present (empty value in probe)
+@property (nonatomic, copy) NSArray<NSNumber *> *availableApertures;        // 31 f2 packed float32 (e.g. [1.79])
+@property (nonatomic, copy, nullable) NSString *apertureLensName;           // 31 f1 string
+@property (nonatomic, copy) NSArray<NSNumber *> *availableStabilizationLevels; // 32 f2 packed varint (e.g. [1,2])
+@property (nonatomic, copy, nullable) NSString *stabilizationLensName;      // 32 f1 string
+@property (nonatomic, copy) NSArray<NSString *> *availableSettingsPresets;  // 35 list (empty on probe)
+@property (nonatomic, copy, nullable) NSString *settingsPreset;             // 36 string (empty on probe)
+@property (nonatomic, assign) float zoomTransition;            // 37 f1 float32 (e.g. 1.0)
+@property (nonatomic, copy) NSArray<NSNumber *> *availableAutoExposurePreferences; // 38 packed varint ([3])
+@property (nonatomic, assign) int32_t autoExposurePreference;  // 39 f1 varint (3)
+@property (nonatomic, assign) BOOL continuousRecordingUnsupported; // 43 no response within 2s
+@property (nonatomic, assign) BOOL flickerFreeShutterUnsupported;  // 44 no response within 2s
+
+/// Convenience range readiness checks (P1-14: ranges only from camera-reported properties).
+@property (nonatomic, assign, readonly) BOOL hasIsoRange;
+@property (nonatomic, assign, readonly) BOOL hasWBRange;
+@property (nonatomic, assign, readonly) BOOL hasTintRange;
+@property (nonatomic, assign, readonly) BOOL hasEVRange;
+@property (nonatomic, assign, readonly) BOOL hasFocusRange;
 
 /// Apply a decoded Protobuf property update.
 - (void)applyDecodedProperty:(const cm_pb_property_t *)prop;

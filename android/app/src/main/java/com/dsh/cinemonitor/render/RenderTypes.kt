@@ -51,10 +51,19 @@ data class RenderConfig(
     val lutEnabled: Boolean = false,
 
     val frameGuideAspect: FrameGuideAspect = FrameGuideAspect.NONE,
-    val frameMatteOpacity: Float = 0.5f,
+    val frameMatteOpacity: Float = GUIDE_DEFAULT_MATTE_OPACITY,
     val ruleOfThirdsEnabled: Boolean = false,
     val centerCrossEnabled: Boolean = false,
     val safeAreaEnabled: Boolean = false,
+
+    /** 峰值混合强度 0..1（P2-2；`CM_PeakingMix`，默认 1.0）。 */
+    val peakingMix: Float = 1.0f,
+    /** 安全框比例分子；0 = 跟随画面（P1-11；`CM_SafeAreaAspectNum`，默认 16）。 */
+    val safeAreaAspectNum: Int = SAFE_AREA_DEFAULT_ASPECT_NUM,
+    /** 安全框比例分母，≥1（`CM_SafeAreaAspectDen`，默认 9）。 */
+    val safeAreaAspectDen: Int = SAFE_AREA_DEFAULT_ASPECT_DEN,
+    /** 安全框宽度百分比 50..100（`CM_SafeAreaWidthPercent`，默认 90）。 */
+    val safeAreaWidthPercent: Float = SAFE_AREA_DEFAULT_WIDTH_PERCENT,
 
     val rotation: VideoRotation = VideoRotation.ROTATION_0,
     val mirrorHorizontal: Boolean = false,
@@ -72,7 +81,50 @@ data class RenderConfig(
     /** 峰值对焦 Sobel 阈值（0.55 / 0.34 / 0.20）。 */
     val peakingThreshold: Float get() = peakingSensitivity.threshold
 
+    /**
+     * 合法性规整（契约 §1.4 / §2.1）：`safeAreaAspectNum < 0 → 0`；`safeAreaAspectDen <= 0 → 1`；
+     * `safeAreaWidthPercent` clamp 50..100；`frameMatteOpacity` 归整到冻结档位 0.5/0.75/1.0；
+     * `peakingMix` clamp 0..1。
+     */
+    fun sanitized(): RenderConfig = copy(
+        frameMatteOpacity = normalizeMatteOpacity(frameMatteOpacity),
+        peakingMix = if (peakingMix.isNaN()) 1.0f else peakingMix.coerceIn(0f, 1f),
+        safeAreaAspectNum = sanitizeAspectNum(safeAreaAspectNum),
+        safeAreaAspectDen = sanitizeAspectDen(safeAreaAspectDen),
+        safeAreaWidthPercent = clampSafeAreaWidth(safeAreaWidthPercent),
+    )
+
     companion object {
+        // 安全框 / 遮罩共享常量（双端同名语义；契约 §2.1 / §1.4）
+        const val GUIDE_DEFAULT_MATTE_OPACITY = 0.5f
+        const val GUIDE_MATTE_LIGHT = 0.50f
+        const val GUIDE_MATTE_MEDIUM = 0.75f
+        const val GUIDE_MATTE_DEEP = 1.00f
+        const val SAFE_AREA_DEFAULT_ASPECT_NUM = 16
+        const val SAFE_AREA_DEFAULT_ASPECT_DEN = 9
+        const val SAFE_AREA_DEFAULT_WIDTH_PERCENT = 90.0f
+        const val SAFE_AREA_MIN_WIDTH_PERCENT = 50.0f
+        const val SAFE_AREA_MAX_WIDTH_PERCENT = 100.0f
+        const val SAFE_AREA_CENTER_CROSS_ARM_DP = 14.0f
+
+        fun sanitizeAspectNum(num: Int): Int = if (num < 0) 0 else num
+
+        fun sanitizeAspectDen(den: Int): Int = if (den <= 0) 1 else den
+
+        fun clampSafeAreaWidth(percent: Float): Float =
+            if (percent.isNaN()) SAFE_AREA_DEFAULT_WIDTH_PERCENT
+            else percent.coerceIn(SAFE_AREA_MIN_WIDTH_PERCENT, SAFE_AREA_MAX_WIDTH_PERCENT)
+
+        /** 遮罩浓度只允许冻结档位 0.50 / 0.75 / 1.00；其余值归整到最近档位。 */
+        fun normalizeMatteOpacity(opacity: Float): Float {
+            if (opacity.isNaN()) return GUIDE_DEFAULT_MATTE_OPACITY
+            return when {
+                opacity <= (GUIDE_MATTE_LIGHT + GUIDE_MATTE_MEDIUM) * 0.5f -> GUIDE_MATTE_LIGHT
+                opacity <= (GUIDE_MATTE_MEDIUM + GUIDE_MATTE_DEEP) * 0.5f -> GUIDE_MATTE_MEDIUM
+                else -> GUIDE_MATTE_DEEP
+            }
+        }
+
         val DEFAULT = RenderConfig()
     }
 }

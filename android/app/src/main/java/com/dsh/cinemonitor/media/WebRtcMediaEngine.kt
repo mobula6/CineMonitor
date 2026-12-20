@@ -1,5 +1,6 @@
 package com.dsh.cinemonitor.media
 
+import android.os.SystemClock
 import com.dsh.cinemonitor.protocol.WebRtcTransport
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,6 +35,16 @@ class WebRtcMediaEngine(
     private var currentState: WebRtcState = WebRtcState.IDLE
     @Volatile
     private var lastStats: MediaStats = MediaStats.EMPTY
+    // P2-3：最新音频电平快照（媒体线程写入，UI 15Hz 拉取）
+    @Volatile
+    private var lastAudioLevels: AudioLevels = AudioLevels.SILENCE
+    // P2-1：协商/观测到的 codec 与 profile
+    @Volatile
+    private var negotiatedCodec: MediaVideoCodec = MediaVideoCodec.UNKNOWN
+    @Volatile
+    private var negotiatedProfile: String = ""
+    private val observedLock = Any()
+    private val observedCodecs = LinkedHashSet<MediaVideoCodec>()
 
     private val fallbackAudio = AudioTrackFallback()
     private val decoder: MediaCodecVideoDecoder
@@ -111,6 +122,16 @@ class WebRtcMediaEngine(
 
     override fun handleRemoteSdpOffer(sdpOffer: String, subordinateMsgId: Long) {
         if (!NativeWebRtc.isLoaded || released) return
+        // P2-1：从 Offer 记录协商 codec 与 profile（不猜测；与 StartPreview 偏好一致：H.264 优先，其次 HEVC）
+        if (SdpCodecProfile.isH264Sdp(sdpOffer)) {
+            negotiatedCodec = MediaVideoCodec.H264
+            rememberObservedCodec(MediaVideoCodec.H264)
+        } else if (SdpCodecProfile.isHevcSdp(sdpOffer)) {
+            negotiatedCodec = MediaVideoCodec.HEVC
+            rememberObservedCodec(MediaVideoCodec.HEVC)
+        }
+        val prof = SdpCodecProfile.videoProfileFromSdp(sdpOffer)
+        if (prof.isNotEmpty()) negotiatedProfile = prof
         val answer = try {
             NativeWebRtc.nativeHandleOffer(sdpOffer, subordinateMsgId)
         } catch (_: Throwable) {
@@ -307,6 +328,8 @@ class WebRtcMediaEngine(
             else -> MediaVideoCodec.UNKNOWN
         }
         if (type == MediaVideoCodec.UNKNOWN || sps.isEmpty() || pps.isEmpty()) return
+        negotiatedCodec = type
+        rememberObservedCodec(type)
         decoder.configure(type, vps, sps, pps)
         listener?.onVideoConfig(VideoConfig(codec = type, sps = sps, pps = pps, vps = vps))
     }
@@ -351,26 +374,33 @@ class WebRtcMediaEngine(
             CODEC_HEVC -> MediaVideoCodec.HEVC
             else -> MediaVideoCodec.UNKNOWN
         }
+        if (type != MediaVideoCodec.UNKNOWN) {
+            if (negotiatedCodec == MediaVideoCodec.UNKNOWN) negotiatedCodec = type
+            rememberObservedCodec(type)
+        }
         pendingDecodeFrames.incrementAndGet()
         decoder.submit(data, ptsUs, keyframe, type)
     }
+
+    override fun latestAudioLevels(): AudioLevels = lastAudioLevels
 
     override fun onAudioLevels(
         lPeak: Float, rPeak: Float, lRms: Float, rRms: Float,
         lClip: Boolean, rClip: Boolean, tsMs: Long,
     ) {
         if (released) return
-        listener?.onAudioLevels(
-            AudioLevels(
-                leftPeakDb = lPeak,
-                rightPeakDb = rPeak,
-                leftRmsDb = lRms,
-                rightRmsDb = rRms,
-                leftClipped = lClip,
-                rightClipped = rClip,
-                timestampMs = tsMs,
-            ),
+        val levels = AudioLevels(
+            leftPeakDb = lPeak,
+            rightPeakDb = rPeak,
+            leftRmsDb = lRms,
+            rightRmsDb = rRms,
+            leftClipped = lClip,
+            rightClipped = rClip,
+            timestampMs = if (tsMs > 0L) tsMs else SystemClock.elapsedRealtime(),
         )
+        // P2-3：媒体线程直接写快照；UI 以 15Hz 拉取 latestAudioLevels()
+        lastAudioLevels = levels
+        listener?.onAudioLevels(levels)
     }
 
     override fun onAudioOutputState(active: Boolean) {
@@ -396,7 +426,11 @@ class WebRtcMediaEngine(
 
     // ======================= internal =======================
 
+    private val decodedFrames = java.util.concurrent.atomic.AtomicLong()
+    override val decodedFrameCount: Long get() = decodedFrames.get()
+
     private fun handleDecoded(width: Int, height: Int) {
+        if (width > 0 && height > 0) decodedFrames.incrementAndGet()
         lastWidth = width
         lastHeight = height
         if (width > 0 && height > 0) {
@@ -427,6 +461,15 @@ class WebRtcMediaEngine(
         }
     }
 
+    private fun rememberObservedCodec(codec: MediaVideoCodec) {
+        if (codec == MediaVideoCodec.UNKNOWN) return
+        synchronized(observedLock) { observedCodecs.add(codec) }
+    }
+
+    private fun snapshotObservedCodecs(): List<MediaVideoCodec> {
+        synchronized(observedLock) { return observedCodecs.toList() }
+    }
+
     private fun stopFallbackAudio() {
         if (fallbackAudio.isRunning) {
             try {
@@ -452,6 +495,10 @@ class WebRtcMediaEngine(
         lastVideoFps = 0.0
         lastStats = MediaStats.EMPTY
         currentState = WebRtcState.IDLE
+        lastAudioLevels = AudioLevels.SILENCE
+        negotiatedCodec = MediaVideoCodec.UNKNOWN
+        negotiatedProfile = ""
+        synchronized(observedLock) { observedCodecs.clear() }
         stopFallbackAudio()
     }
 
@@ -493,10 +540,23 @@ class WebRtcMediaEngine(
             audioUnderruns = d(NativeWebRtc.STAT_AUDIO_UNDERRUNS).toLong(),
             audioOverruns = d(NativeWebRtc.STAT_AUDIO_OVERRUNS).toLong(),
         )
-        val activeCodec = when (d(NativeWebRtc.STAT_ACTIVE_VIDEO_CODEC).toInt()) {
+        // P2-1：真实解码器名 / 软硬解后端 / profile / 音频字段 / 协商 codec 列表
+        val decName = dec.codecName ?: ""
+        val decodeBackend = if (decName.isEmpty()) {
+            DecodeBackend.NONE
+        } else {
+            MediaTelemetryMath.decodeBackendFor(decName, dec.isSoftwareOnly, dec.isHardwareAccelerated)
+        }
+        val activeFromNative = when (d(NativeWebRtc.STAT_ACTIVE_VIDEO_CODEC).toInt()) {
             CODEC_H264 -> MediaVideoCodec.H264
             CODEC_HEVC -> MediaVideoCodec.HEVC
             else -> MediaVideoCodec.UNKNOWN
+        }
+        val supported = snapshotObservedCodecs()
+        val activeCodec = when {
+            activeFromNative != MediaVideoCodec.UNKNOWN -> activeFromNative
+            negotiatedCodec != MediaVideoCodec.UNKNOWN -> negotiatedCodec
+            else -> supported.firstOrNull() ?: MediaVideoCodec.UNKNOWN
         }
         val dropped = MediaStatsMath.droppedFrames(
             pipeline.auDroppedIncomplete, pipeline.auDroppedWaitingIrap, pipeline.auDroppedBackpressure,
@@ -513,6 +573,13 @@ class WebRtcMediaEngine(
             pliCount = MediaStatsMath.clampToInt(pipeline.pliSentCount),
             audioBufferMs = d(NativeWebRtc.STAT_AUDIO_BUFFER_MS).toInt(),
             activeVideoCodec = activeCodec,
+            decodeBackend = decodeBackend,
+            decoderName = decName,
+            videoProfile = negotiatedProfile,
+            audioCodecName = "Opus",
+            audioSampleRate = 48000,
+            audioChannels = 2,
+            supportedVideoCodecs = supported,
             pipeline = pipeline,
         )
     }

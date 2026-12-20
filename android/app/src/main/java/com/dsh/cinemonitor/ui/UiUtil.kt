@@ -1,5 +1,6 @@
 package com.dsh.cinemonitor.ui
 
+import com.dsh.cinemonitor.protocol.sensitiveSlate
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -21,10 +22,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import com.dsh.cinemonitor.R
 import com.dsh.cinemonitor.protocol.CameraLens
 import com.dsh.cinemonitor.protocol.CameraLensKind
 import com.dsh.cinemonitor.settings.AppLanguage
 import java.util.Locale
+import java.util.WeakHashMap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -39,22 +42,27 @@ enum class MonitorTool { PEAKING, ZEBRA, FALSE_COLOR, HISTOGRAM, WAVEFORM, FRAME
  * 所有颜色与 iPad 版逐通道一致，不随系统深浅色模式变化。
  */
 object CmTheme {
-    const val CANVAS_BLACK = 0xFF000000.toInt()
-    const val CHROME_BG = 0xFF0D0E10.toInt()
-    const val SURFACE = 0xFF16181C.toInt()
-    const val SURFACE_HIGHLIGHT = 0xFF1F2229.toInt()
-    const val HAIRLINE = 0xFF262930.toInt()
-    const val TEXT_PRIMARY = 0xFFF2F4F7.toInt()
-    const val TEXT_SECONDARY = 0xFF8A909E.toInt()
-    const val TEXT_DISABLED = 0xFF4A4F59.toInt()
-    const val RECORD_RED = 0xFFE52521.toInt()
-    const val PARAM_AMBER = 0xFFF5B800.toInt()
-    const val ASSIST_CYAN = 0xFF29C7FF.toInt()
-    const val SAFE_GREEN = 0xFF22C55E.toInt()
-    const val WARN_ORANGE = 0xFFF59E0B.toInt()
+    enum class Finish { HEADER, DOCK, RAIL, ACTIVE, PANEL }
 
-    /** rgba(13, 14, 16, 0.86) */
-    val OVERLAY_BG: Int = Color.argb(219, 13, 14, 16)
+    fun finish(kind: Finish, radius: Float = 0f, stroke: Int = 0, line: Int = HAIRLINE) =
+        roundedBox(if (kind == Finish.ACTIVE) SURFACE_HIGHLIGHT else CHROME_BG,
+            line, radius, stroke.toFloat())
+    const val CANVAS_BLACK = 0xFF000000.toInt()
+    const val CHROME_BG = 0xFF181818.toInt()
+    const val SURFACE = 0xFF242424.toInt()
+    const val SURFACE_HIGHLIGHT = 0xFF343434.toInt()
+    const val HAIRLINE = 0xFF454545.toInt()
+    const val TEXT_PRIMARY = 0xFFEEEEEE.toInt()
+    const val TEXT_SECONDARY = 0xFFB8B8B8.toInt()
+    const val TEXT_DISABLED = 0xFF818181.toInt()
+    const val RECORD_RED = 0xFFFF495A.toInt()
+    const val PARAM_AMBER = 0xFFFFB84D.toInt()
+    const val SELECTED_INK = 0xFFFFFFFF.toInt()
+    const val SAFE_GREEN = 0xFF53C479.toInt()
+    const val WARN_ORANGE = 0xFFFF9A77.toInt()
+
+    /** Scopes use neutral gray as the control strip at 86% opacity. */
+    val OVERLAY_BG: Int = (CHROME_BG and 0x00FFFFFF) or (219 shl 24)
 
     fun dp(context: Context, v: Float): Float = v * context.resources.displayMetrics.density
     fun dp(context: Context, v: Int): Int = (v * context.resources.displayMetrics.density).roundToInt()
@@ -141,32 +149,74 @@ fun styleTile(tv: TextView, bg: Int, stroke: Int, textColor: Int, radiusDp: Floa
     tv.setTextColor(textColor)
 }
 
-/** 60ms 视觉按压反馈（补偿无震动马达；等价 iPad `animatePressFeedbackOnView`）。 */
-fun animateFeedback(view: View, pressed: Boolean) {
-    view.animate().cancel()
-    view.animate()
-        .scaleX(if (pressed) 0.93f else 1f).scaleY(if (pressed) 0.93f else 1f)
-        .alpha(if (pressed) 0.82f else 1f)
-        .setDuration(60)
-        .start()
+/**
+ * 统一按压反馈（契约 §2.5 / P1-8；对齐 iPad `animatePressFeedbackOnView:pressed:` / `animateReleaseFeedbackOnView:`）：
+ * - 按下：90ms ease-out，scale 0.94 / alpha 0.88，按住保持；
+ * - 松开/取消：180ms，scale/alpha 回 1.0，OvershootInterpolator(1.1f) 回弹。
+ * 自绘拖动 View 可直接调用 `animatePressFeedback(view, true/false)`。
+ */
+fun animatePressFeedback(view: View, pressed: Boolean) {
+    val anim = view.animate()
+    anim.cancel()
+    if (pressed) {
+        anim.scaleX(CmMotion.PRESS_IN_SCALE)
+            .scaleY(CmMotion.PRESS_IN_SCALE)
+            .alpha(CmMotion.PRESS_IN_ALPHA)
+            .setDuration(CmMotion.MOTION_PRESS_IN_MS)
+            .setInterpolator(CmMotion.pressInInterpolator())
+            .start()
+    } else {
+        anim.scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(CmMotion.MOTION_PRESS_OUT_MS)
+            .setInterpolator(CmMotion.pressOutInterpolator())
+            .start()
+    }
 }
 
-/** 普通点击 + 视觉按压反馈。 */
-fun attachTap(view: View, onTap: () -> Unit) {
-    view.isClickable = true
-    view.setOnClickListener { onTap() }
-    view.setOnTouchListener { v, ev ->
+/** 旧接口兼容（原 60ms 实现升级为统一 90/180ms token）；等价 [animatePressFeedback]。 */
+fun animateFeedback(view: View, pressed: Boolean) = animatePressFeedback(view, pressed)
+
+/** 最近安装的触摸监听器表（仅主线程访问；用于 API < 31 时链式保留自身旧 listener）。 */
+private val installedTouchListeners = WeakHashMap<View, View.OnTouchListener>()
+
+private fun previousTouchListener(view: View): View.OnTouchListener? {
+    val tagged = view.getTag(R.id.tag_prev_touch_listener) as? View.OnTouchListener
+    if (tagged != null) return tagged
+    return installedTouchListeners[view]
+}
+
+/**
+ * 为已有点击/触摸逻辑的控件挂载按压态，不设置 OnClickListener、不覆盖自定义 onTouchEvent。
+ * 链式保留旧 OnTouchListener（存于 `view.tag(R.id.tag_prev_touch_listener)`）：
+ * 先调用旧 listener，若返回 true 则不覆盖（直接返回 true）；否则更新按压态并返回 false，让点击继续。
+ */
+fun attachPressFeedback(view: View) {
+    val prev = previousTouchListener(view)
+    val listener = View.OnTouchListener { v, ev ->
+        if (prev?.onTouch(v, ev) == true) return@OnTouchListener true
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> animateFeedback(v, true)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animateFeedback(v, false)
+            MotionEvent.ACTION_DOWN -> animatePressFeedback(v, true)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animatePressFeedback(v, false)
         }
         false
     }
+    view.setTag(R.id.tag_prev_touch_listener, prev)
+    installedTouchListeners[view] = listener
+    view.setOnTouchListener(listener)
+}
+
+/** 普通点击 + 统一按压反馈（链式保留旧 OnTouchListener）。 */
+fun attachTap(view: View, onTap: () -> Unit) {
+    view.isClickable = true
+    view.setOnClickListener { onTap() }
+    attachPressFeedback(view)
 }
 
 /**
  * 短按开关 + 长按（默认 0.35s，等价 iPad `UILongPressGestureRecognizer minimumPressDuration`）：
- * 长按触发后松手不再触发短按；滑动超过 touchSlop 取消。
+ * 长按触发后松手不再触发短按；滑动超过 touchSlop 取消；统一 90/180ms 按压反馈并链式保留旧 OnTouchListener。
  */
 fun attachTapAndHold(
     view: View,
@@ -187,14 +237,16 @@ fun attachTapAndHold(
         }
     }
     view.isClickable = true
-    view.setOnTouchListener { v, ev ->
+    val prev = previousTouchListener(view)
+    val listener = View.OnTouchListener { v, ev ->
+        if (prev?.onTouch(v, ev) == true) return@OnTouchListener true
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 active = true
                 longFired = false
                 downX = ev.x
                 downY = ev.y
-                animateFeedback(v, true)
+                animatePressFeedback(v, true)
                 handler.removeCallbacks(holdRunnable)
                 handler.postDelayed(holdRunnable, holdMs)
                 true
@@ -203,7 +255,7 @@ fun attachTapAndHold(
                 if (active && !longFired && (abs(ev.x - downX) > slop || abs(ev.y - downY) > slop)) {
                     active = false
                     handler.removeCallbacks(holdRunnable)
-                    animateFeedback(v, false)
+                    animatePressFeedback(v, false)
                 }
                 true
             }
@@ -211,19 +263,22 @@ fun attachTapAndHold(
                 handler.removeCallbacks(holdRunnable)
                 val tap = active && !longFired
                 active = false
-                animateFeedback(v, false)
+                animatePressFeedback(v, false)
                 if (tap) onTap.invoke()
                 true
             }
             MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(holdRunnable)
                 active = false
-                animateFeedback(v, false)
+                animatePressFeedback(v, false)
                 true
             }
             else -> true
         }
     }
+    view.setTag(R.id.tag_prev_touch_listener, prev)
+    installedTouchListeners[view] = listener
+    view.setOnTouchListener(listener)
 }
 
 /** 仅在文本变化时 setText，降低 50Hz render 下的无效重排。 */
@@ -395,3 +450,9 @@ fun ViewGroup.placePx(child: View, x: Int, y: Int, w: Int, h: Int, topBarBelow: 
         child.layoutParams = lp
     }
 }
+
+
+// User-defined slates are advertised over Bonjour. Avoid repeating credentials in the HUD.
+
+internal fun com.dsh.cinemonitor.protocol.DiscoveredCamera.safeDisplay() =
+    if (sensitiveSlate.containsMatchIn(displayName)) copy(displayName = modelName ?: host, slateName = null) else this

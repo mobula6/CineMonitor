@@ -59,8 +59,17 @@ interface MediaEngine : WebRtcTransport {
     /** 请求立即关键帧（RTCP PLI）。 */
     fun requestKeyFrame()
 
+    /** Number of decoded frames over the lifetime of this engine, or null for a stub. */
+    val decodedFrameCount: Long? get() = null
+
     /** 当前 1Hz 遥测快照（线程安全）。 */
     fun currentStats(): MediaStats
+
+    /**
+     * P2-3：线程安全读取最新一组音频电平（含 [AudioLevels.timestampMs]）快照；
+     * 由媒体线程在音频回调里直接写入，UI 以 15Hz 轮询拉取，不再每包切主线程。
+     */
+    fun latestAudioLevels(): AudioLevels = AudioLevels.SILENCE
 
     /** 读取并清零每秒媒体调试计数（线程安全）。 */
     fun consumeMediaDiagSnapshot(): MediaDiagSnapshot

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Integration-layer (A4) strings — English mirror of values/strings_integration.xml (contract §3.4). -->
+<resources>
+    <string name="conn_no_video">Connected without video. Disconnect other controllers, wait for the camera and retry.</string>
+    <string name="conn_camera_busy">Camera in use. Disconnect the other controller first.</string>
+    <string name="conn_timeout">No response. Disconnect other controllers. If the camera is idle, go Home, return to the camera and scan again.</string>
+    <string name="conn_cancelled">Connection cancelled</string>
+    <string name="conn_disconnect_btn">DISCONNECT</string>
+    <string name="conn_disconnect_recording_title">Camera is recording</string>
+    <string name="conn_disconnect_recording_msg">Disconnecting will stop monitoring and remote control on this device. Disconnect anyway?</string>
+    <string name="conn_disconnect_confirm_btn">DISCONNECT</string>
+
+    <string name="toast_param_write_failed_range">Failed to set %1$s to %2$s (range %3$s–%4$s)</string>
+    <string name="toast_param_write_failed_readonly">%1$s is read-only on camera</string>
+    <string name="toast_focus_unconfirmed">Focus not confirmed. Check the camera connection.</string>
+    <string name="toast_param_write_failed_timeout">Timed out setting %1$s to %2$s — reverted to camera value</string>
+    <string name="toast_zoom_failed">Zoom write failed — reverted to camera value</string>
+
+    <string name="param_iso">ISO</string>
+    <string name="param_wb">WB</string>
+    <string name="param_tint">Tint</string>
+    <string name="param_shutter">Shutter</string>
+    <string name="param_focus">Focus</string>
+    <string name="param_ev">EV</string>
+    <string name="param_stabilization">Stabilization</string>
+    <string name="param_aperture">Aperture</string>
+    <string name="param_light">Camera Light</string>
+    <string name="param_ae_pref">AE Preference</string>
+
+    <string name="toast_back_recording">Recording — stop recording first</string>
+    <string name="toast_back_confirm_title">Disconnect and exit?</string>
+    <string name="toast_back_confirm_msg">Connected to camera. Exit will disconnect.</string>
+    <string name="common_cancel">Cancel</string>
+    <string name="common_confirm">Confirm</string>
+    <string name="common_disconnect_exit">Disconnect &amp; Exit</string>
+
+    <string name="diag_platform">Platform</string>
+    <string name="diag_decode_path">Decode Path</string>
+    <string name="diag_compat">Compatibility</string>
+
+    <string name="x_fgs_failed">Foreground service failed — monitoring continues in foreground</string>
+    <string name="x_zebra_mid">Mid/Skin</string>
+    <string name="x_peaking_mix">Mix</string>
+</resources>

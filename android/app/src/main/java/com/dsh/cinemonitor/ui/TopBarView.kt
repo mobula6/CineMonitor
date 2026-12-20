@@ -1,11 +1,16 @@
 package com.dsh.cinemonitor.ui
+import kotlin.math.min
 
 import com.dsh.cinemonitor.R
 
+import com.dsh.cinemonitor.protocol.sensitiveSlate
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
@@ -14,6 +19,9 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import com.dsh.cinemonitor.media.DecodeBackend
+import com.dsh.cinemonitor.media.MediaTelemetryMath
+import com.dsh.cinemonitor.media.MediaVideoCodec
 import com.dsh.cinemonitor.protocol.SessionState
 import java.util.Locale
 import kotlin.math.floor
@@ -44,10 +52,15 @@ class TopBarView @JvmOverloads constructor(
             for ((slot, view) in slotViews) view.setSlotSelected(slot == value)
         }
 
+    /** 供 A4 参数编辑器展开动画访问：单个参数槽视图 / 全部槽位（按 FPS/SHUTTER/LENS/ISO/WB 顺序）。 */
+    fun slotView(slot: TopParamSlot): View? = slotViews[slot]
+    val orderedSlotViews: List<View> get() = slotViews.values.toList()
+    val separatorViews: List<View> get() = separators
+
     private val density = resources.displayMetrics.density
 
     private val statusDot = View(context).apply { id = R.id.top_status_dot }
-    private val deviceButton = makeLabel(context, 11f, CmTheme.TEXT_PRIMARY, CmTheme.sansMedium).apply {
+    private val deviceButton = makeLabel(context, 13f, CmTheme.TEXT_PRIMARY, CmTheme.sansMedium).apply {
         id = R.id.top_device_name
         CmTheme.tabular(this)
         ellipsize = TextUtils.TruncateAt.END
@@ -58,8 +71,9 @@ class TopBarView @JvmOverloads constructor(
         scaleType = ImageView.ScaleType.FIT_CENTER
         setImageDrawable(tintedIcon(context, R.drawable.ic_cm_battery, CmTheme.TEXT_SECONDARY))
     }
-    private val batteryLabel = makeLabel(context, 11f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
+    private val batteryLabel = makeLabel(context, 13f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
         id = R.id.top_battery_label
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
         CmTheme.tabular(this)
     }
     private val storageIcon = ImageView(context).apply {
@@ -67,37 +81,46 @@ class TopBarView @JvmOverloads constructor(
         scaleType = ImageView.ScaleType.FIT_CENTER
         setImageDrawable(tintedIcon(context, R.drawable.ic_cm_storage, CmTheme.TEXT_SECONDARY))
     }
-    private val storageLabel = makeLabel(context, 11f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
+    private val storageLabel = makeLabel(context, 13f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
         id = R.id.top_storage_label
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
         CmTheme.tabular(this)
         ellipsize = TextUtils.TruncateAt.END
     }
-    private val networkLabel = makeLabel(context, 11f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
+    private val networkLabel = makeLabel(context, 13f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium).apply {
         id = R.id.top_network_label
         CmTheme.tabular(this)
         gravity = Gravity.CENTER_VERTICAL or Gravity.END
     }
-    private val settingsButton = IconTextButton(context).apply { id = R.id.top_btn_settings }
-    private val connectButton = IconTextButton(context).apply { id = R.id.top_btn_connect }
+    val toolsButton = IconTextButton(context, vertical = true).apply { id = R.id.top_btn_tools }
+    private val toolsDivider = View(context).apply { setBackgroundColor(CmTheme.HAIRLINE) }
+    private val settingsButton = IconTextButton(context, vertical = true).apply { id = R.id.top_btn_settings }
+    private val connectButton = IconTextButton(context, vertical = true).apply { id = R.id.top_btn_connect }
     private val statusDivider = View(context)
 
     private val slotViews = LinkedHashMap<TopParamSlot, ParamSlotView>()
     private val separators = ArrayList<View>()
 
-    private val timecodeLabel = makeLabel(context, 24f, CmTheme.TEXT_PRIMARY, CmTheme.sansBold).apply {
+    /** 中央时间码标签（契约 §2.4：A4 在参数编辑器 0–140ms 内将其 alpha 1→0 隐藏）。 */
+    val timecodeLabel = makeLabel(context, 24f, CmTheme.TEXT_PRIMARY, CmTheme.sansBold).apply {
         id = R.id.top_timecode
         CmTheme.tabular(this)
         gravity = Gravity.CENTER
+        isSingleLine = true
+        setHorizontallyScrolling(false)
+        setAutoSizeTextTypeUniformWithConfiguration(11, 22, 1, TypedValue.COMPLEX_UNIT_SP)
         letterSpacing = 0.02f
         ellipsize = TextUtils.TruncateAt.END
     }
-    private val formatSubLabel = makeLabel(context, 10f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
+    /** 时间码上方格式信息（A4 隐藏时间码时一并淡出）。 */
+    val formatSubLabel = makeLabel(context, 10f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
         id = R.id.top_format_sub
         gravity = Gravity.CENTER
         ellipsize = TextUtils.TruncateAt.END
-        letterSpacing = 0.04f
+        letterSpacing = 0.015f
         isSingleLine = true
-        setAutoSizeTextTypeUniformWithConfiguration(7, 10, 1, TypedValue.COMPLEX_UNIT_SP)
+        setHorizontallyScrolling(false)
+        setAutoSizeTextTypeUniformWithConfiguration(9, 11, 1, TypedValue.COMPLEX_UNIT_SP)
     }
     private val recDot = View(context).apply {
         id = R.id.top_rec_dot
@@ -119,25 +142,65 @@ class TopBarView @JvmOverloads constructor(
         ellipsize = TextUtils.TruncateAt.END
     }
     private val bottomDivider = View(context)
+    private val resolution = makeLabel(context, 12f, CmTheme.TEXT_SECONDARY, CmTheme.sansMedium)
+    var showResolutionInBand = false
+        set(value) {
+            if (value == field) return
+            field = value
+            resolution.visibility = if (value) VISIBLE else INVISIBLE
+        }
+    // This sibling of the top bar is independently visible in clean mode.
+    val telemetryBand: ViewGroup = object : android.widget.FrameLayout(context) {
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val w = width
+            val h = height
+            val power = w>=dp(198f)
+            val storage = w>=dp(396f)
+            val network = w>=dp(520f)
+            val codec = w>=dp(750f)
+            val netW = if (network) min(dp(218f),(w*.35f).toInt()) else 0
+            val detailW = if (codec) dp(178f) else 0
+            val nx = w-dp(8f)-netW
+            val bx = (nx-detailW-dp(if (storage) 252f else 82f)).coerceIn(dp(112f),dp(140f))
+            place(statusDot,dp(10f),h/2-dp(4f),dp(8f),dp(8f))
+            place(deviceButton,dp(26f),0,min(w-dp(32f),bx-dp(32f)),h)
+            place(batteryIcon,bx,h/2-dp(12f),if(power) dp(27f) else 0,dp(24f))
+            place(batteryLabel,bx+dp(32f),0,if(power) dp(48f) else 0,h)
+            place(storageIcon,bx+dp(84f),h/2-dp(11f),if(storage) dp(22f) else 0,dp(22f))
+            place(storageLabel,bx+dp(111f),0,if(storage) min(dp(194f),nx-detailW-bx-dp(115f)) else 0,h)
+            place(resolution,nx-detailW,0,if(codec) dp(86f) else 0,h)
+            place(codecTop,nx-dp(92f),0,if(codec) dp(48f) else 0,h)
+            place(codecBottom,nx-dp(44f),0,if(codec) dp(44f) else 0,h)
+            place(networkLabel,nx,0,netW,h)
+        }
+    }.apply {
+        background = null
+        for (label in listOf(deviceButton,batteryLabel,storageLabel,networkLabel,resolution,codecTop,codecBottom))
+            label.setShadowLayer(dp(1f).toFloat(),0f,dp(1f).toFloat(),0xCC000000.toInt())
+        resolution.visibility = INVISIBLE
+        addView(resolution)
+    }
 
     init {
-        setBackgroundColor(CmTheme.CHROME_BG)
+        background = CmTheme.finish(CmTheme.Finish.HEADER)
         isClickable = true
         setOnClickListener { }
         statusDot.background = ovalBox(CmTheme.TEXT_DISABLED)
         recDot.background = ovalBox(CmTheme.RECORD_RED)
         reconnectCapsule.background = roundedBox(CmTheme.WARN_ORANGE, radiusPx = dp(3f).toFloat())
-        codecTop.background = roundedBox(CmTheme.SURFACE, radiusPx = dp(2f).toFloat())
+        codecTop.setBackgroundColor(Color.TRANSPARENT)
         statusDivider.setBackgroundColor(CmTheme.HAIRLINE)
         bottomDivider.setBackgroundColor(CmTheme.HAIRLINE)
 
-        addView(statusDot)
-        addView(deviceButton)
-        addView(batteryIcon)
-        addView(batteryLabel)
-        addView(storageIcon)
-        addView(storageLabel)
-        addView(networkLabel)
+        telemetryBand.addView(statusDot)
+        telemetryBand.addView(deviceButton)
+        telemetryBand.addView(batteryIcon)
+        telemetryBand.addView(batteryLabel)
+        telemetryBand.addView(storageIcon)
+        telemetryBand.addView(storageLabel)
+        telemetryBand.addView(networkLabel)
+        addView(toolsButton)
+        addView(toolsDivider)
         addView(settingsButton)
         addView(connectButton)
         addView(statusDivider)
@@ -151,7 +214,7 @@ class TopBarView @JvmOverloads constructor(
         )
         for ((slot, idRes, key) in slotDefs) {
             val v = ParamSlotView(context, slot, idRes, key)
-            v.setOnClickListener { listener?.onTopParamSlotClick(slot) }
+            attachTap(v) { listener?.onTopParamSlotClick(slot) }
             slotViews[slot] = v
             addView(v)
         }
@@ -159,8 +222,8 @@ class TopBarView @JvmOverloads constructor(
         addView(formatSubLabel)
         addView(recDot)
         addView(reconnectCapsule)
-        addView(codecTop)
-        addView(codecBottom)
+        telemetryBand.addView(codecTop)
+        telemetryBand.addView(codecBottom)
         for (i in 0 until 6) {
             val s = View(context)
             s.setBackgroundColor(CmTheme.HAIRLINE)
@@ -169,7 +232,11 @@ class TopBarView @JvmOverloads constructor(
         }
         addView(bottomDivider)
 
-        attachTap(deviceButton) { listener?.onTopConnectClick() }
+        for (label in listOf(networkLabel,storageLabel)) {
+            label.isSingleLine=true
+            label.setHorizontallyScrolling(false)
+            label.setAutoSizeTextTypeUniformWithConfiguration(10,13,1,TypedValue.COMPLEX_UNIT_SP)
+        }
         attachTap(connectButton) { listener?.onTopConnectClick() }
         attachTap(settingsButton) { listener?.onTopSettingsClick() }
 
@@ -181,7 +248,7 @@ class TopBarView @JvmOverloads constructor(
         for ((slot, view) in slotViews) {
             view.setMicro(
                 when (slot) {
-                    TopParamSlot.FPS -> L10n.string(context, "hud.param.fps")
+                    TopParamSlot.FPS -> "FPS"
                     TopParamSlot.SHUTTER -> L10n.string(context, "hud.param.shutter")
                     TopParamSlot.LENS -> L10n.string(context, "hud.param.lens")
                     TopParamSlot.ISO -> L10n.string(context, "hud.param.iso")
@@ -189,30 +256,22 @@ class TopBarView @JvmOverloads constructor(
                 },
             )
         }
-        settingsButton.applyStyle(
-            text = L10n.string(context, "hud.settings_button"),
-            textSizeSp = 10f,
-            textColor = CmTheme.TEXT_PRIMARY,
-            bg = Color.TRANSPARENT,
-            stroke = Color.TRANSPARENT,
-            strokeDp = 0f,
-            iconRes = R.drawable.ic_cm_settings,
-            iconSizeDp = 14f,
-            iconColor = CmTheme.TEXT_PRIMARY,
-            gapDp = 3f,
-        )
-        connectButton.applyStyle(
-            text = L10n.string(context, "hud.cam_button"),
-            textSizeSp = 10f,
-            textColor = CmTheme.ASSIST_CYAN,
-            bg = Color.TRANSPARENT,
-            stroke = Color.TRANSPARENT,
-            strokeDp = 0f,
-            iconRes = R.drawable.ic_cm_link,
-            iconSizeDp = 14f,
-            iconColor = CmTheme.ASSIST_CYAN,
-            gapDp = 3f,
-        )
+        fun icon(button: IconTextButton, title: String, res: Int, tint: Int) {
+            button.contentDescription = L10n.string(context, title)
+            button.labelView.apply {
+                text = button.contentDescription
+                setTextColor(CmTheme.TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP,12f)
+                typeface = CmTheme.sansMedium
+                gravity = Gravity.CENTER
+                setAutoSizeTextTypeUniformWithConfiguration(9,12,1,TypedValue.COMPLEX_UNIT_SP)
+            }
+            button.setIcon(res, 26f, tint)
+            button.background = null
+        }
+        icon(toolsButton, "tool.palette", R.drawable.ic_cm_tools_grid, CmTheme.TEXT_PRIMARY)
+        icon(settingsButton, "hud.settings_button", R.drawable.ic_cm_settings, CmTheme.TEXT_PRIMARY)
+        icon(connectButton, "hud.cam_button", R.drawable.ic_cm_link, CmTheme.SELECTED_INK)
     }
 
     private fun dp(v: Float): Int = (v * density).toInt()
@@ -231,63 +290,43 @@ class TopBarView @JvmOverloads constructor(
         super.onLayout(changed, left, top, right, bottom)
         val W = width
         val d = density
-        val statusH = dp(28f).toInt()
-        val paramY = statusH
-        val paramH = height - statusH
-        val hairline = max(1, (0.5f * d).toInt())
-
-        // 1. 状态遥测行（28dp）
-        place(statusDot, dp(16f), (statusH - dp(8f)).toInt() / 2, dp(8f), dp(8f))
-        place(deviceButton, dp(30f), 0, dp(210f), statusH)
-        place(batteryIcon, dp(252f), ((statusH - dp(12f)) * 0.5f).toInt(), dp(16f), dp(12f))
-        place(batteryLabel, dp(272f), 0, dp(56f), statusH)
-        place(storageIcon, dp(336f), ((statusH - dp(12f)) * 0.5f).toInt(), dp(14f), dp(12f))
-        place(storageLabel, dp(354f), 0, dp(170f), statusH)
-
-        val btnH = statusH
-        place(settingsButton, W - dp(72f), 0, dp(64f), btnH)
-        place(connectButton, W - dp(142f), 0, dp(64f), btnH)
-        place(networkLabel, W - dp(416f), 0, dp(268f), statusH)
-        place(statusDivider, 0, statusH - max(1, (0.5f * d).toInt()), W, max(1, (0.5f * d).toInt()))
-
-        // 2. 参数条（76dp）：以 1112dp 为基准等比缩放
-        val wDp = W / d
-        val scale = wDp / 1112f
-        fun scaled(dp: Float): Int = floor(dp * scale * d).toInt()
-        val wFps = scaled(110f)
-        val wShutter = scaled(124f)
-        val wLens = scaled(146f)
-        val wCenter = scaled(272f)
-        val wIso = scaled(110f)
-        val wWb = scaled(136f)
-        val wCodec = W - (wFps + wShutter + wLens + wCenter + wIso + wWb)
-
-        var x = 0
-        place(slotViews[TopParamSlot.FPS]!!, x, paramY, wFps, paramH); x += wFps
-        place(separators[0], x, paramY + dp(12f), hairline, paramH - dp(24f))
-        place(slotViews[TopParamSlot.SHUTTER]!!, x, paramY, wShutter, paramH); x += wShutter
-        place(separators[1], x, paramY + dp(12f), hairline, paramH - dp(24f))
-        place(slotViews[TopParamSlot.LENS]!!, x, paramY, wLens, paramH); x += wLens
-        place(separators[2], x, paramY + dp(12f), hairline, paramH - dp(24f))
-
-        // 中央时间码槽内部
-        val centerX = x
-        place(timecodeLabel, centerX + dp(18f), paramY + dp(12f), wCenter - dp(36f), dp(30f))
-        place(recDot, centerX + dp(14f), paramY + dp(22f), dp(9f), dp(9f))
-        place(formatSubLabel, centerX + dp(8f), paramY + dp(46f), wCenter - dp(16f), dp(16f))
-        place(reconnectCapsule, centerX + dp(18f), paramY + dp(22f), wCenter - dp(36f), dp(26f))
-        x += wCenter
-        place(separators[3], x, paramY + dp(12f), hairline, paramH - dp(24f))
-
-        place(slotViews[TopParamSlot.ISO]!!, x, paramY, wIso, paramH); x += wIso
-        place(separators[4], x, paramY + dp(12f), hairline, paramH - dp(24f))
-        place(slotViews[TopParamSlot.WB]!!, x, paramY, wWb, paramH); x += wWb
-        place(separators[5], x, paramY + dp(12f), hairline, paramH - dp(24f))
-
-        // 编解码 / 色彩空间徽章
-        place(codecTop, x + dp(12f), paramY + dp(18f), wCodec - dp(24f), dp(20f))
-        place(codecBottom, x + dp(8f), paramY + dp(43f), wCodec - dp(16f), dp(16f))
-
+        val hairline = max(1, (.5f*d).toInt())
+        val stacked = height > dp(90f)
+        val paramY = if (stacked) dp(48f) else 0
+        val paramH = height-paramY
+        val action = dp(if (W>=dp(700f)) 52f else 46f)
+        val actionH = if(stacked) paramY else paramH
+        val connectX = W-2*action
+        place(connectButton,connectX,0,action,actionH)
+        place(settingsButton,W-action,0,action,actionH)
+        place(statusDivider,connectX,0,hairline,actionH)
+        place(toolsButton,0,0,action,actionH)
+        place(toolsDivider,action,0,hairline,actionH)
+        val first = if (stacked) 0 else action
+        val rowW = if (stacked) W else connectX-first
+        val centerW = if (stacked || W<dp(565f)) 0 else min(dp(270f),(rowW*.26f).toInt())
+        val leftSpan = if (centerW>0) (W-centerW)/2-first else (rowW*.6f).toInt()
+        val rightSpan = rowW-centerW-leftSpan
+        var x = first
+        fun slot(key: TopParamSlot, span: Int, index: Int) {
+            place(slotViews.getValue(key),x,paramY,span,paramH)
+            x += span
+            place(separators[index],x,paramY+dp(12f),if(index==5) 0 else hairline,paramH-dp(24f))
+        }
+        slot(TopParamSlot.FPS,(leftSpan*.26f).toInt(),0)
+        slot(TopParamSlot.SHUTTER,(leftSpan*.32f).toInt(),1)
+        slot(TopParamSlot.LENS,first+leftSpan-x,2)
+        val cx = if (stacked) action else x
+        val cw = if (stacked) connectX-action else centerW
+        val cy = (actionH-dp(44f))/2
+        place(formatSubLabel,cx+dp(3f),cy,cw-dp(6f),dp(16f))
+        place(timecodeLabel,cx+dp(10f),cy+dp(16f),cw-dp(20f),dp(27f))
+        place(recDot,cx+dp(3f),cy+dp(26f),if(cw>0) dp(7f) else 0,dp(7f))
+        place(reconnectCapsule,cx+dp(8f),cy+dp(9f),cw-dp(16f),dp(26f))
+        x += centerW
+        place(separators[3],x,paramY+dp(12f),if(centerW>0) hairline else 0,paramH-dp(24f))
+        slot(TopParamSlot.ISO,(rightSpan*.44f).toInt(),4)
+        slot(TopParamSlot.WB,first+rowW-x,5)
         place(bottomDivider, 0, height - max(1, (0.5f * d).toInt()), W, max(1, (0.5f * d).toInt()))
     }
 
@@ -296,6 +335,7 @@ class TopBarView @JvmOverloads constructor(
     /** 按 `MonitorUiState` 刷新全部遥测与参数文本（内部做变更比对，支持 50Hz 调用）。 */
     fun bind(state: MonitorUiState) {
         val cam = state.cameraState
+        resolution.setTextIfChanged(if (cam.videoWidth>0 && cam.videoHeight>0) "${cam.videoWidth}×${cam.videoHeight}" else "")
         val status = when (state.sessionState) {
             SessionState.CONNECTED, SessionState.PREVIEWING -> ConnStatus.CONNECTED
             SessionState.CONNECTING, SessionState.AUTHENTICATING, SessionState.NEGOTIATING -> ConnStatus.CONNECTING
@@ -314,13 +354,14 @@ class TopBarView @JvmOverloads constructor(
             statusDot.background = ovalBox(dotColor)
         }
 
-        // 设备名
+        // 设备名（P2-1 / 契约 §3.3：已连接且解码后端已知时追加 ` · 硬解/软解`，后缀着色）
         val rawName = cam.deviceName?.takeIf { it.isNotEmpty() } ?: cam.modelName?.takeIf { it.isNotEmpty() }
         val name = when {
             rawName == null -> L10n.string(context, "hud.no_camera")
-            !cam.slateName.isNullOrEmpty() -> "${cam.slateName} · $rawName"
+            !cam.slateName.isNullOrEmpty() && !sensitiveSlate.containsMatchIn(cam.slateName) -> "${cam.slateName} · $rawName"
             else -> rawName
         }
+        val backend = state.mediaStats.decodeBackend
         deviceButton.setTextIfChanged(name)
 
         // 电量
@@ -382,13 +423,13 @@ class TopBarView @JvmOverloads constructor(
         val lensText = when {
             !hasCameraData -> "--"
             activeLens != null && activeLens.isFront ->
-                String.format(Locale.US, "%s %.1fx", L10n.string(context, "lens.front"), realZoom)
+                String.format(Locale.US, "%s %.2fx", L10n.string(context, "lens.front"), realZoom)
             activeLens != null && activeLens.focalLengthMm > 0 ->
-                String.format(Locale.US, "%dmm %.1fx", activeLens.focalLengthMm, realZoom)
+                String.format(Locale.US, "%dmm %.2fx", activeLens.focalLengthMm, realZoom)
             activeLens != null ->
-                String.format(Locale.US, "%s %.1fx", LensNaming.shortLabel(context, activeLens), realZoom)
-            cam.aperture > 0.1f -> String.format(Locale.US, "%.1fx f/%.1f", realZoom, cam.aperture)
-            else -> String.format(Locale.US, "%.1fx", realZoom)
+                String.format(Locale.US, "%s %.2fx", LensNaming.shortLabel(context, activeLens), realZoom)
+            cam.aperture > 0.1f -> String.format(Locale.US, "%.2fx f/%.1f", realZoom, cam.aperture)
+            else -> String.format(Locale.US, "%.2fx", realZoom)
         }
         val isoText = when {
             cam.isoAuto -> if (cam.iso > 0) "A ${cam.iso}" else "AUTO"
@@ -401,13 +442,15 @@ class TopBarView @JvmOverloads constructor(
             else -> "--"
         }
         val tintText = if (cam.tint > 0) "+${cam.tint}" else cam.tint.toString()
-        val tintSub = if (hasCameraData && cam.tint != 0) String.format(Locale.US, L10n.string(context, "hud.param_tint"), tintText) else ""
-
-        slotViews[TopParamSlot.FPS]!!.setValue(fpsText, "")
-        slotViews[TopParamSlot.SHUTTER]!!.setValue(shutterText, "")
-        slotViews[TopParamSlot.LENS]!!.setValue(lensText, "")
-        slotViews[TopParamSlot.ISO]!!.setValue(isoText, "")
-        slotViews[TopParamSlot.WB]!!.setValue(wbText, tintSub)
+        val wbTitle = L10n.string(context,"hud.param.wb")
+        slotViews[TopParamSlot.FPS]!!.setValue(fpsText)
+        slotViews[TopParamSlot.SHUTTER]!!.setValue(shutterText)
+        slotViews[TopParamSlot.LENS]!!.setValue(lensText)
+        slotViews[TopParamSlot.ISO]!!.setValue(isoText)
+        slotViews[TopParamSlot.WB]!!.apply {
+            setValue(wbText)
+            setMicro(if (hasCameraData && cam.tint!=0) "$wbTitle  ·  $tintText" else wbTitle)
+        }
 
         // 时间码 / 重连 / 等待 / 连接中
         when (status) {
@@ -425,10 +468,10 @@ class TopBarView @JvmOverloads constructor(
                 recDot.visibility = View.INVISIBLE
                 timecodeLabel.textSize = 16f
                 timecodeLabel.setTextColor(CmTheme.TEXT_SECONDARY)
-                timecodeLabel.setTextIfChanged(L10n.string(context, "hud.status_waiting_camera"))
+                timecodeLabel.setTextIfChanged("--:--:--:--")
                 formatSubLabel.setTextColor(CmTheme.TEXT_DISABLED)
                 val detail = state.sessionDetail?.takeIf { state.sessionState == SessionState.ERROR && it.isNotBlank() }
-                formatSubLabel.setTextIfChanged(detail ?: L10n.string(context, "hud.status_waiting_hint"))
+                formatSubLabel.setTextIfChanged(detail ?: "")
             }
             ConnStatus.CONNECTING -> {
                 reconnectCapsule.visibility = View.GONE
@@ -445,28 +488,68 @@ class TopBarView @JvmOverloads constructor(
                 reconnectCapsule.visibility = View.GONE
                 timecodeLabel.visibility = View.VISIBLE
                 formatSubLabel.visibility = View.VISIBLE
-                timecodeLabel.textSize = 24f
+                timecodeLabel.textSize = if (width < dp(660f)) 17f else if (width < dp(860f)) 20f else 24f
                 timecodeLabel.setTextColor(if (cam.isRecording) CmTheme.RECORD_RED else CmTheme.TEXT_PRIMARY)
                 timecodeLabel.setTextIfChanged(cam.formattedTimecode())
                 recDot.visibility = if (cam.isRecording) View.VISIBLE else View.INVISIBLE
-                val resTag = when {
-                    cam.videoWidth >= 3800 || cam.videoHeight >= 3800 -> "4K"
-                    cam.videoWidth >= 1900 || cam.videoHeight >= 1900 -> "1080p"
-                    else -> "HD"
+                // 契约 §3.2 formatSubtitle：{STBY|REC} · {W}×{H}{ · colorSpace}
+                val resText = if (cam.videoWidth > 0 && cam.videoHeight > 0) {
+                    "${cam.videoWidth}×${cam.videoHeight}"
+                } else {
+                    "--"
                 }
+                val colorSpaceText = MediaTelemetryMath.colorSpaceDisplayText(cam.colorSpace)
                 val stateLabel = L10n.string(context, if (cam.isRecording) "hud.status_rec" else "hud.status_stby")
                 formatSubLabel.setTextColor(if (cam.isRecording) CmTheme.RECORD_RED else CmTheme.TEXT_SECONDARY)
-                formatSubLabel.setTextIfChanged("$stateLabel · $resTag $fpsText")
+                formatSubLabel.setTextIfChanged("$stateLabel · $resText · $colorSpaceText")
             }
         }
 
-        // 编解码 / 色彩空间徽章
-        codecTop.setTextIfChanged("HEVC")
-        val colorText = cam.cameraLutName?.takeIf { it.isNotEmpty() }
-            ?: cam.selectedLut?.takeIf { it.isNotEmpty() }
-            ?: "Rec.709"
-        codecBottom.setTextIfChanged(colorText)
+        // 编解码徽章（P2-1 / 契约 §3.3）：第一行真实编码格式，第二行硬解/软解（未连接 "--"）
+        val stats = state.mediaStats
+        val codec = if (stats.activeVideoCodec != MediaVideoCodec.UNKNOWN) {
+            stats.activeVideoCodec
+        } else {
+            stats.supportedVideoCodecs.firstOrNull() ?: cam.supportedVideoCodecs.firstOrNull()?.let {
+                when (it) {
+                    com.dsh.cinemonitor.protocol.RemoteVideoCodec.H264 -> MediaVideoCodec.H264
+                    com.dsh.cinemonitor.protocol.RemoteVideoCodec.H265_MAIN,
+                    com.dsh.cinemonitor.protocol.RemoteVideoCodec.H265_MAIN_10,
+                    com.dsh.cinemonitor.protocol.RemoteVideoCodec.H265_MAIN_422_10 -> MediaVideoCodec.HEVC
+                    else -> MediaVideoCodec.UNKNOWN
+                }
+            } ?: MediaVideoCodec.UNKNOWN
+        }
+        val codecText = MediaTelemetryMath.videoCodecDisplayText(codec, stats.videoProfile)
+        codecTop.setTextIfChanged(if (codec == MediaVideoCodec.UNKNOWN) "" else codecText)
+        codecTop.setTextColor(if (codec == MediaVideoCodec.UNKNOWN) CmTheme.TEXT_SECONDARY else CmTheme.TEXT_PRIMARY)
+        val decodeConnected = status == ConnStatus.CONNECTED && backend != DecodeBackend.NONE
+        val decodeText = when {
+            !decodeConnected -> ""
+            backend == DecodeBackend.HARD -> L10n.string(context, "hud.decode.hw")
+            backend == DecodeBackend.SOFT -> L10n.string(context, "hud.decode.sw")
+            else -> "--"
+        }
+        val decodeColor = when {
+            !decodeConnected -> CmTheme.TEXT_SECONDARY
+            backend == DecodeBackend.HARD -> CmTheme.TEXT_SECONDARY
+            backend == DecodeBackend.SOFT -> CmTheme.TEXT_SECONDARY
+            else -> CmTheme.TEXT_SECONDARY
+        }
+        if (lastDecodeBadgeText != decodeText) {
+            lastDecodeBadgeText = decodeText
+            codecBottom.setTextIfChanged(decodeText)
+        }
+        if (codecBottom.currentTextColor != decodeColor) codecBottom.setTextColor(decodeColor)
+        val colorSpaceDesc = MediaTelemetryMath.colorSpaceDisplayText(cam.colorSpace)
+        val a11y = "$codecText $decodeText $colorSpaceDesc".trim()
+        if (codecTop.contentDescription != a11y) {
+            codecTop.contentDescription = a11y
+            codecBottom.contentDescription = a11y
+        }
     }
+
+    private var lastDecodeBadgeText: String? = null
 
     /** 单个参数槽：上标微标签 + 大号数值 + 副值（Tint）。 */
     private class ParamSlotView(
@@ -476,23 +559,20 @@ class TopBarView @JvmOverloads constructor(
         microKey: String,
     ) : ViewGroup(context) {
 
-        private val microLabel: TextView = makeLabel(context, 9.5f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
+        private val microLabel: TextView = makeLabel(context, 11f, CmTheme.TEXT_SECONDARY, CmTheme.sansBold).apply {
             gravity = Gravity.CENTER
-            letterSpacing = 0.09f
+            letterSpacing = 0.035f
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            text = L10n.string(context, microKey)
+            setAutoSizeTextTypeUniformWithConfiguration(9, 11, 1, TypedValue.COMPLEX_UNIT_SP)
+            text = if (slot == TopParamSlot.FPS) "FPS" else L10n.string(context, microKey)
         }
         private val valueLabel: TextView = makeLabel(context, 18f, CmTheme.TEXT_PRIMARY, CmTheme.sansMedium).apply {
             gravity = Gravity.CENTER
             CmTheme.tabular(this)
             isSingleLine = true
+            setHorizontallyScrolling(false)
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_SP)
-        }
-        private val subLabel: TextView = makeLabel(context, 10f, CmTheme.TEXT_SECONDARY, CmTheme.sans).apply {
-            gravity = Gravity.CENTER
-            CmTheme.tabular(this)
-            isSingleLine = true
         }
         private val activeBar: View = View(context).apply {
             setBackgroundColor(CmTheme.PARAM_AMBER)
@@ -505,7 +585,6 @@ class TopBarView @JvmOverloads constructor(
             isFocusable = true
             addView(microLabel)
             addView(valueLabel)
-            addView(subLabel)
             addView(activeBar)
         }
 
@@ -513,9 +592,8 @@ class TopBarView @JvmOverloads constructor(
             microLabel.setTextIfChanged(text)
         }
 
-        fun setValue(value: String, sub: String) {
+        fun setValue(value: String) {
             valueLabel.setTextIfChanged(value)
-            subLabel.setTextIfChanged(sub)
         }
 
         fun setSlotSelected(selected: Boolean) {
@@ -540,9 +618,9 @@ class TopBarView @JvmOverloads constructor(
             val d = resources.displayMetrics.density
             val ml = (4f * d).toInt()
             val mw = w - ml * 2
-            place(microLabel, ml, (13f * d).toInt(), mw, (13f * d).toInt())
-            place(valueLabel, ml, (28f * d).toInt(), mw, (25f * d).toInt())
-            place(subLabel, ml, (53f * d).toInt(), mw, (13f * d).toInt())
+            val offset = (h - (44f*d).toInt()) / 2
+            place(microLabel, ml, offset, mw, (16f*d).toInt())
+            place(valueLabel, ml, offset + (17f*d).toInt(), mw, (27f*d).toInt())
             val barH = max(2, (2.5f * d).toInt())
             place(activeBar, (12f * d).toInt(), h - barH, w - (24f * d).toInt(), barH)
         }

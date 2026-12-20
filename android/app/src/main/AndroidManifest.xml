@@ -6,14 +6,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- mDNS/NSD 组播发现（不读取定位） -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
-    <!-- mDNS/NSD 与 Wi-Fi 状态读取（Android 10 上部分 ROM 需要定位权限才能拿到 SSID/组播发现） -->
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- 监看期间保持屏幕常亮与前台服务保活 -->
+    <!-- 监看期间保持屏幕常亮与前台服务保活（API 29 起 CONNECTED_DEVICE 合法；targetSdk 34+ 需 FOREGROUND_SERVICE_* 权限） -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 通知：API 33+ 运行时申请；API 29–32 无需运行时权限，通知渠道 API 26+ 安全 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
@@ -22,7 +22,7 @@
     <application
         android:name=".app.CineMonitorApp"
         android:allowBackup="false"
-        android:enableOnBackInvokedCallback="false"
+        android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -32,13 +32,14 @@
         android:usesCleartextTraffic="true"
         tools:targetApi="35">
 
-        <!-- 单 Activity 架构：锁定横屏、沉浸式、全屏监看。 -->
+        <!-- 单 Activity 架构：自适应旋转、沉浸式、全屏监看。 -->
         <activity
             android:name=".app.MonitorActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode|fontScale"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="fullUser"
+            android:resizeableActivity="true"
             android:theme="@style/Theme.CineMonitor"
             android:windowSoftInputMode="adjustNothing|stateHidden">
             <intent-filter>

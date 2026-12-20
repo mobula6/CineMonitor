@@ -2,6 +2,7 @@ package com.dsh.cinemonitor.ui
 
 import android.view.Surface
 import com.dsh.cinemonitor.protocol.PreviewProfile
+import com.dsh.cinemonitor.protocol.WriteFailureInfo
 
 /**
  * 界面层对外契约（实现方：界面工程师；默认占位 [StubMonitorUi]）。
@@ -13,11 +14,10 @@ import com.dsh.cinemonitor.protocol.PreviewProfile
  * - [Listener.onVideoSurfaceChanged]：主线程调用；UI 拥有 SurfaceView，Surface 就绪/变化/销毁时上报，
  *   由 App 转交 [com.dsh.cinemonitor.render.MonitorRenderer.attachSurface] / updateSurfaceSize / detachSurface。
  *
- * 布局基线（MatePad 10.4 横屏 1000×600dp @2x；iPad 常量来自 CMTheme.h：顶栏 28+76=104dp，底栏 104dp，
- * 右轨 88dp，快捷设置面板 368×418dp）：
- * - 顶栏 104dp + 底栏 104dp → 中部视口区高 392dp；无右轨时 16:9 画面 696×392dp 居中；
- * - 右轨展开 88dp 时按 iPad `viewDidLayoutSubviews` 算法仍为 696×392dp 居中（不是按宽等比缩小）；
- * - iOS 18pt 底部防误触带在 Android 可省略或减为 8dp；需处理手势导航/刘海 safe insets。
+ * 布局基线（MatePad 10.4 横屏 1000×600dp @2x，契约 v2：short 档 88/88 顶底栏，中部 424dp，
+ * 16:9 视口 753×424dp 居中）：
+ * - 顶栏/底栏高度与参数行几何由基础层 [ParamStripMetrics.preview] 唯一计算；
+ * - 参数编辑器覆盖顶栏，开合不改变监看视口矩形。
  */
 interface MonitorUi {
 
@@ -26,13 +26,36 @@ interface MonitorUi {
 
         /** 视频输出 Surface 变化；`surface == null` 表示销毁。主线程。 */
         fun onVideoSurfaceChanged(surface: Surface?, widthPx: Int, heightPx: Int)
+
+        /**
+         * 参数写失败（P1-14 / 契约 §4.3 D）：协议层给出结构化失败信息，App 层转交 UI 选择文案并回滚。
+         * 旧 `MonitorUi.notifyParameterWriteFailed(reason: String)` 保留兼容。
+         */
+        fun notifyParameterWriteFailed(info: WriteFailureInfo) {
+            notifyParameterWriteFailed(info.reason)
+        }
+
+        /** 旧字符串失败回调（保留兼容）。 */
+        fun notifyParameterWriteFailed(reason: String) {}
     }
 
     /** 创建并绑定根视图（activity.setContentView）。Activity onCreate 调用一次。 */
     fun attach()
 
+    /** Activity onStart：HUD 回前台后主动重 attach Surface（EXTRA-1：onHostStop 释放瞬态 GPU 后恢复输出）。 */
+    fun onHostStart() {}
+
+    /** Activity onStop：结束进行中的连续变焦/对焦交互（P1-13：onStop 幂等结束交互并提交当前目标）。 */
+    fun onHostStop() {}
+
     /** 推送最新完整状态（主线程；App 保证合并高频更新，≥1Hz 必刷）。 */
     fun render(state: MonitorUiState)
+
+    /**
+     * 系统返回键统一入口（契约 P0-1）：先由浮层协调器 `dismissTop()` 消费；纯净模式退出；
+     * 返回 true 表示 UI 已消费，false 交回 Activity 语义（录制提示 / 退出确认 / moveTaskToBack）。
+     */
+    fun handleBack(): Boolean = false
 
     /** 非阻塞 toast 横幅（isError=true 红色，否则琥珀色）。 */
     fun showToast(message: String, isError: Boolean)
@@ -48,6 +71,11 @@ interface MonitorUi {
 
     /** 参数写失败（已回读真实值）：弹 toast 并刷新 HUD（state 已含真实值）。 */
     fun notifyParameterWriteFailed(reason: String)
+
+    /** 参数写失败（结构化信息，P1-14）：按 errorCode 选择 range/readonly/timeout 文案并回滚编辑器。 */
+    fun notifyParameterWriteFailed(info: WriteFailureInfo) {
+        notifyParameterWriteFailed(info.reason)
+    }
 
     /** 预览档位切换完成（成功/回滚失败），UI 据此更新高亮或弹提示。 */
     fun notifyPreviewSwitchCompleted(profile: PreviewProfile, success: Boolean, reason: String?)

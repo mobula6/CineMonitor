@@ -460,7 +460,7 @@ void cm_h264_depack_get_stats(const CMH264Depacketizer *dep,
 #define CM_H265_AU_CAPACITY          (2 * 1024 * 1024)
 #define CM_H265_NAL_CAPACITY         (1024 * 1024)
 #define CM_H265_PARAM_MAX            512
-#define CM_H265_MAX_REORDER_SLOTS    64
+#define CM_H265_MAX_REORDER_SLOTS    128
 #define CM_H265_DEFAULT_REORDER_SLOTS 32
 #define CM_H265_DEFAULT_REORDER_MS   20
 #define CM_H265_REORDER_PKT_MAX      2048
@@ -489,12 +489,18 @@ struct CMH265Depacketizer {
     bool     fu_corrupted;
 
     CMH265ReorderSlot reorder[CM_H265_MAX_REORDER_SLOTS];
-    uint32_t reorder_slots;       // 16, 32, or 64 (power of 2)
+    uint32_t reorder_slots;       // 16, 32, 64 or 128 (power of 2)
     uint32_t reorder_mask;        // reorder_slots - 1
     uint32_t reorder_max_wait_ms; // default 20ms
     bool     has_expected_seq;
     uint16_t expected_seq;
     uint64_t reorder_wait_start_ms;
+    bool buffered;
+    // Distinguish a late packet in a previously skipped range from a duplicate.
+    uint16_t missed[128];
+    uint64_t missed_until[128];
+    uint64_t late_packets, rescued_runs;
+    bool extended, repair;
 
     uint8_t  vps[CM_H265_PARAM_MAX];
     size_t   vps_len;
@@ -532,15 +538,35 @@ struct CMH265Depacketizer {
     uint64_t recovery_count;
     double   recovery_sum_ms;
     double   recovery_max_ms;
+    // Bounded burst on loss, then at most one new credit per second.
+    uint64_t pli_refill_ms;
+    unsigned pli_credits;
+    unsigned pli_attempt;
+    bool sent_pli;
 };
 
 static void h265_maybe_trigger_pli(CMH265Depacketizer *dep, uint32_t ssrc, uint64_t now_ms) {
     if (!dep->on_request_pli) return;
-    if (dep->last_pli_ms == 0 || (now_ms >= dep->last_pli_ms + CM_PLI_MIN_INTERVAL_MS)) {
-        dep->last_pli_ms = now_ms;
-        dep->pli_requests++;
-        dep->on_request_pli(dep->ctx, ssrc);
+    // A lost IDR or PLI must not blank an entire second. Never continuously
+    // request large keyframes on a congested path, even across short recoveries.
+    const uint64_t spacing = dep->pli_attempt <= 1 ? 250 : dep->pli_attempt == 2 ? 500 : 1000;
+    if (dep->sent_pli && now_ms < dep->last_pli_ms + spacing) return;
+    if (!dep->sent_pli) {
+        dep->sent_pli = true;
+        dep->pli_credits = 3;
+        dep->pli_refill_ms = now_ms;
     }
+    if (now_ms > dep->pli_refill_ms) {
+        uint64_t ticks = (now_ms - dep->pli_refill_ms) / CM_PLI_MIN_INTERVAL_MS;
+        dep->pli_credits = ticks >= 3 - dep->pli_credits ? 3 : dep->pli_credits + (unsigned)ticks;
+        dep->pli_refill_ms += ticks * CM_PLI_MIN_INTERVAL_MS;
+    }
+    if (!dep->pli_credits) return;
+    dep->pli_credits--;
+    if (dep->pli_attempt < 3) dep->pli_attempt++;
+    dep->last_pli_ms = now_ms;
+    dep->pli_requests++;
+    dep->on_request_pli(dep->ctx, ssrc);
 }
 
 static void h265_append_annexb_nal(CMH265Depacketizer *dep, const uint8_t *nal, size_t nal_len) {
@@ -637,6 +663,7 @@ static void h265_flush_current_au(CMH265Depacketizer *dep, uint32_t ssrc, uint64
                     dep->recovery_max_ms = rec_ms;
                 }
             }
+            dep->pli_attempt = 0;
             dep->waiting_for_irap = false;
             dep->irap_wait_start_ms = 0;
         }
@@ -688,12 +715,15 @@ void cm_h265_depack_configure(CMH265Depacketizer *dep,
     uint32_t slots = CM_H265_DEFAULT_REORDER_SLOTS;
     if (reorder_slots <= 16)      slots = 16;
     else if (reorder_slots <= 32) slots = 32;
-    else                          slots = 64;
+    else if (reorder_slots <= 64) slots = 64;
+    else                          slots = 128;
 
     memset(dep->reorder, 0, sizeof(dep->reorder));
+    dep->extended = false;
     dep->reorder_slots = slots;
     dep->reorder_mask  = slots - 1;
     dep->reorder_max_wait_ms = (max_wait_ms > 0 && max_wait_ms <= 200) ? max_wait_ms : CM_H265_DEFAULT_REORDER_MS;
+    dep->buffered = false;
     dep->reorder_wait_start_ms = 0;
 }
 
@@ -720,7 +750,10 @@ void cm_h265_depack_reset(CMH265Depacketizer *dep) {
     dep->fu_corrupted = false;
     memset(dep->reorder, 0, sizeof(dep->reorder));
     dep->has_expected_seq = false;
+    dep->extended = false;
+    memset(dep->missed_until, 0, sizeof(dep->missed_until));
     dep->expected_seq = 0;
+    dep->buffered = false;
     dep->reorder_wait_start_ms = 0;
     dep->has_seq = false;
     dep->has_ts = false;
@@ -736,6 +769,8 @@ void cm_h265_depack_reset_for_renegotiation(CMH265Depacketizer *dep, uint64_t no
     cm_h265_depack_reset(dep);
     // Clear PLI throttle so the newly renegotiated stream can request an IRAP immediately
     dep->last_pli_ms = 0;
+    dep->sent_pli = false;
+    dep->pli_attempt = dep->pli_credits = 0;
     dep->irap_wait_start_ms = now_ms;
 }
 
@@ -778,6 +813,11 @@ static void h265_process_ordered_rtp(CMH265Depacketizer *dep,
         }
         if (delta > 1) {
             dep->packets_lost += (uint64_t)(delta - 1);
+            for (int i = 1; i < delta && i <= 128; ++i) {
+                uint16_t missing = (uint16_t)(hdr.seq - i);
+                dep->missed[missing & 127] = missing;
+                dep->missed_until[missing & 127] = now_ms + 500;
+            }
             dep->current_au_corrupted = true;
             if (!dep->waiting_for_irap) {
                 dep->irap_wait_start_ms = now_ms;
@@ -895,15 +935,16 @@ static void h265_drain_reorder_contiguous(CMH265Depacketizer *dep, uint64_t now_
 }
 
 static void h265_refresh_reorder_timer(CMH265Depacketizer *dep) {
-    uint64_t earliest = 0;
+    uint64_t earliest = UINT64_MAX;
     for (uint32_t i = 0; i < dep->reorder_slots; i++) {
         if (dep->reorder[i].in_use) {
-            if (earliest == 0 || dep->reorder[i].arrival_ms < earliest) {
+            if (dep->reorder[i].arrival_ms < earliest) {
                 earliest = dep->reorder[i].arrival_ms;
             }
         }
     }
-    dep->reorder_wait_start_ms = earliest;
+    dep->buffered = earliest != UINT64_MAX;
+    dep->reorder_wait_start_ms = dep->buffered ? earliest : 0;
 }
 
 static void h265_flush_reorder_past_gap(CMH265Depacketizer *dep, uint64_t now_ms) {
@@ -918,6 +959,7 @@ static void h265_flush_reorder_past_gap(CMH265Depacketizer *dep, uint64_t now_ms
             return;
         }
     }
+    dep->buffered = false;
     dep->reorder_wait_start_ms = 0;
 }
 
@@ -931,7 +973,81 @@ static void h265_drain_all_reorder_slots(CMH265Depacketizer *dep, uint64_t now_m
         }
     }
     memset(dep->reorder, 0, sizeof(dep->reorder));
+    dep->buffered = false;
     dep->reorder_wait_start_ms = 0;
+}
+
+void cm_h265_depack_enable_repair(CMH265Depacketizer *dep, bool enable) {
+    if (dep) dep->repair = enable;
+}
+
+// A lone parameter set, non-IDR aggregation packet or the tail of a
+// fragmented refresh is not a replacement for the current reference chain.
+// Walk in sequence order and require a completed IRAP at the marker.
+static bool h265_refresh_buffered(CMH265Depacketizer *dep) {
+    bool irap = false, fragment = false;
+    uint32_t timestamp = 0;
+    unsigned fragment_type = 0;
+    for (uint32_t i = 1; i < dep->reorder_slots; ++i) {
+        uint16_t seq = (uint16_t)(dep->expected_seq+i);
+        CMH265ReorderSlot *s = &dep->reorder[seq & dep->reorder_mask];
+        CMRTPHeader h;
+        if (!s->in_use || s->seq != seq || !cm_rtp_parse_header(s->data, s->len, &h) || h.payload_len < 2) {
+            irap = fragment = false;
+            continue;
+        }
+        if (timestamp != h.timestamp) {
+            irap = fragment = false;
+            timestamp = h.timestamp;
+        }
+        const uint8_t *p = s->data + h.header_len;
+        uint8_t type = (p[0] >> 1) & 63;
+        if (type == 49) {
+            if (h.payload_len <= 3) { irap = fragment = false; continue; }
+            unsigned original = p[2] & 63;
+            if (p[2] & 0x80) {
+                fragment_type = original;
+                fragment = true;
+            }
+            if (!fragment || original != fragment_type) { irap = fragment = false; continue; }
+            if (p[2] & 0x40) {
+                if (original >= 16 && original <= 21) irap = true;
+                fragment = false;
+            }
+        } else if (type == 48) {
+            size_t offset = 2;
+            while (offset+2 <= h.payload_len) {
+                size_t len = read_be16(p+offset);
+                offset += 2;
+                if (len < 2 || len > h.payload_len-offset) { irap = false; break; }
+                unsigned nested = (p[offset] >> 1) & 63;
+                if (nested >= 16 && nested <= 21) irap = true;
+                offset += len;
+            }
+            if (offset != h.payload_len) irap = false;
+        } else if (type >= 16 && type <= 21) irap = true;
+        if (h.marker) {
+            if (irap && !fragment) return true;
+            irap = fragment = false;
+        }
+    }
+    return false;
+}
+
+// Normal packets never enter this path. At the usual loss deadline request
+// refresh, but keep otherwise undecodable predictive packets in the existing
+// ring while the camera responds. Release on repair, IRAP, capacity or age.
+static void h265_expire_gaps(CMH265Depacketizer *dep, uint32_t ssrc, uint64_t now_ms) {
+    while (dep->buffered && now_ms >= dep->reorder_wait_start_ms + dep->reorder_max_wait_ms) {
+        if (dep->repair &&
+            now_ms - dep->reorder_wait_start_ms < 150 && !h265_refresh_buffered(dep)) {
+            if (!dep->extended) h265_maybe_trigger_pli(dep, ssrc, now_ms);
+            dep->extended = true;
+            break;
+        }
+        dep->extended = false;
+        h265_flush_reorder_past_gap(dep, now_ms);
+    }
 }
 
 void cm_h265_depack_push_rtp(CMH265Depacketizer *dep,
@@ -958,12 +1074,24 @@ void cm_h265_depack_push_rtp(CMH265Depacketizer *dep,
     if (delta == 0) {
         dep->expected_seq = (uint16_t)(hdr.seq + 1);
         h265_process_ordered_rtp(dep, packet, len, now_ms);
-        h265_drain_reorder_contiguous(dep, now_ms);
-        h265_refresh_reorder_timer(dep);
+        if (dep->buffered) {
+            if (dep->extended) {
+                dep->extended = false;
+                dep->rescued_runs++;
+            }
+            h265_drain_reorder_contiguous(dep, now_ms);
+            h265_refresh_reorder_timer(dep);
+            h265_expire_gaps(dep, hdr.ssrc, now_ms);
+        }
         return;
     }
 
     if (delta < 0) {
+        unsigned index = hdr.seq & 127;
+        if (dep->missed_until[index] > now_ms && dep->missed[index] == hdr.seq) {
+            dep->missed_until[index] = 0;
+            dep->late_packets++;
+        }
         // Duplicate or too-old packet already skipped
         dep->packets_duplicates++;
         return;
@@ -982,15 +1110,17 @@ void cm_h265_depack_push_rtp(CMH265Depacketizer *dep,
             memcpy(slot->data, packet, len);
             dep->packets_reordered++;
         }
-        if (dep->reorder_wait_start_ms == 0) {
+        if (!dep->buffered) {
+            dep->buffered = true;
             dep->reorder_wait_start_ms = now_ms;
-        } else if (now_ms >= dep->reorder_wait_start_ms + dep->reorder_max_wait_ms) {
-            h265_flush_reorder_past_gap(dep, now_ms);
+        } else {
+            h265_expire_gaps(dep, hdr.ssrc, now_ms);
         }
         return;
     }
 
     // Forward jump >= reorder_slots: drain all buffered slots in order before resyncing
+    dep->extended = false;
     h265_drain_all_reorder_slots(dep, now_ms);
     dep->expected_seq = (uint16_t)(hdr.seq + 1);
     h265_process_ordered_rtp(dep, packet, len, now_ms);
@@ -1014,6 +1144,8 @@ void cm_h265_depack_get_detailed_stats(const CMH265Depacketizer *dep,
     memset(out_stats, 0, sizeof(*out_stats));
     out_stats->rtp_packets_rx          = dep->packets_rx;
     out_stats->rtp_seq_gaps            = dep->packets_lost;
+    out_stats->late_packets = dep->late_packets;
+    out_stats->rescued_runs = dep->rescued_runs;
     out_stats->rtp_reordered           = dep->packets_reordered;
     out_stats->rtp_duplicates          = dep->packets_duplicates;
     out_stats->rtp_seq_wraps           = dep->seq_wraps;

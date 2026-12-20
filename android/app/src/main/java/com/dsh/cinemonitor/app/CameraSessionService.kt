@@ -12,6 +12,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
 import com.dsh.cinemonitor.R
+import com.dsh.cinemonitor.ui.L10n
 import com.dsh.cinemonitor.ui.UiAction
 
 /**
@@ -28,11 +29,17 @@ class CameraSessionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ensureChannel()
+    }
+
+    /** 通知渠道/标题/操作按钮统一使用应用内语言（L10n，不跟随系统 locale；P1-4）。 */
+    private fun ensureChannel() {
         try {
+            L10n.bind(applicationContext)
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                getString(R.string.app_name),
+                L10n.string(this, "app_name"),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "CineMonitor camera session"
@@ -53,8 +60,10 @@ class CameraSessionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
-            ?: getString(R.string.app_name)
+        L10n.bind(applicationContext)
+        ensureChannel()
+        val appLabel = L10n.string(this, "app_name")
+        val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: appLabel
 
         val openIntent = Intent(this, MonitorActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -69,13 +78,13 @@ class CameraSessionService : Service() {
         )
         val disconnectAction = Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_stat_monitor),
-            getString(R.string.x_disconnect_btn),
+            L10n.string(this, "x_disconnect_btn"),
             stopPi,
         ).build()
 
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_monitor)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(appLabel)
             .setContentText(title)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -94,7 +103,9 @@ class CameraSessionService : Service() {
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+            foregroundMode = "CONNECTED_DEVICE"
         } catch (t: Throwable) {
+            foregroundMode = "fallback"
             try {
                 SessionController.get(application).logAppEvent("Service", "startForeground failed: ${t.message}")
             } catch (_: Throwable) {
@@ -131,17 +142,27 @@ class CameraSessionService : Service() {
         const val ACTION_STOP = "com.dsh.cinemonitor.action.STOP_SESSION"
         const val EXTRA_TITLE = "camera_title"
 
-        /** 启动/更新前台服务通知（已运行时会调用 onStartCommand 刷新标题）。 */
-        fun start(context: Context, cameraTitle: String) {
-            try {
+        /** 诊断字段 `foregroundServiceMode`："CONNECTED_DEVICE" / "fallback"。 */
+        @Volatile
+        var foregroundMode: String = "CONNECTED_DEVICE"
+
+        /** 启动/更新前台服务通知（已运行时会调用 onStartCommand 刷新标题）；失败返回 false 并记录日志（不静默）。 */
+        fun start(context: Context, cameraTitle: String): Boolean {
+            return try {
                 val i = Intent(context, CameraSessionService::class.java).putExtra(EXTRA_TITLE, cameraTitle)
                 context.startForegroundService(i)
-            } catch (_: Throwable) {
-                // 后台启动限制（Android 12+）或权限缺失时忽略：UI 仍由 Activity 前台维持。
+                true
+            } catch (t: Throwable) {
+                try {
+                    val app = context.applicationContext as? android.app.Application
+                    if (app != null) SessionController.get(app).logAppEvent("Service", "startForegroundService failed: ${t.message}")
+                } catch (_: Throwable) {
+                }
+                false
             }
         }
 
-        fun updateTitle(context: Context, cameraTitle: String) = start(context, cameraTitle)
+        fun updateTitle(context: Context, cameraTitle: String): Boolean = start(context, cameraTitle)
 
         fun stop(context: Context) {
             try {

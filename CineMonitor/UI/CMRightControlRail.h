@@ -2,12 +2,7 @@
 //  CMRightControlRail.h
 //  CineMonitor
 //
-//  88pt Collapsible Right High-Frequency Control Rail (v0.4.1):
-//  Clean Feed, Tactile REC button, Dedicated Front/Rear Camera toggle,
-//  Native 120Hz Vertical CMZoomRulerView + Live Readout + Lens Badge +
-//  Dynamic Physical Optical Stops wired to unified CMZoomController,
-//  and Physical Manual Focus Wheel.
-//
+//  Continuous optical zoom with live readout, AF/MF and focus wheel.
 
 #import <UIKit/UIKit.h>
 #import "../Protocol/CMCameraState.h"
@@ -18,15 +13,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 @protocol CMRightControlRailDelegate <NSObject>
 - (void)rightControlRailDidTriggerRecord:(CMRightControlRail *)rail;
-- (void)rightControlRailDidToggleFrontRearCamera:(CMRightControlRail *)rail;
 - (void)rightControlRailDidBeginZoomInteraction:(CMRightControlRail *)rail;
 - (void)rightControlRail:(CMRightControlRail *)rail didUpdateTargetGlobalZoom:(float)globalZoom;
 - (void)rightControlRail:(CMRightControlRail *)rail didEndZoomInteractionWithFinalZoom:(float)globalZoom;
-- (void)rightControlRail:(CMRightControlRail *)rail didJumpToGlobalZoom:(float)globalZoom;
-- (void)rightControlRail:(CMRightControlRail *)rail didChangeFocusNormalized:(float)focusValue;
+- (void)rightControlRail:(CMRightControlRail *)rail didChangeFocusNormalized:(float)focusValue final:(BOOL)isFinal;
 - (void)rightControlRail:(CMRightControlRail *)rail didToggleAutoFocus:(BOOL)autoFocus;
 - (void)rightControlRailDidTapCleanFeed:(CMRightControlRail *)rail;
-- (void)rightControlRail:(CMRightControlRail *)rail didChangeInteractiveGestureActive:(BOOL)active;
 @optional
 - (void)rightControlRailDidRequireHoldToStopHint:(CMRightControlRail *)rail;
 @end
@@ -40,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) float currentZoomFactor;
 @property (nonatomic, assign) float currentFocusNormalized;
 @property (nonatomic, assign, readonly) BOOL isZoomInteracting;
+/// P1-13: when YES, syncWithCameraState skips zoom readback (I4 sets while zoom target is authoritative).
+@property (nonatomic, assign) BOOL suppressZoomReadback;
 
 /// Sync front/rear state, dynamic optical stops, real min/max zoom bounds, and focus from CMCameraState.
 - (void)syncWithCameraState:(CMCameraState *)state;

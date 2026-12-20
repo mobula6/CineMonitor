@@ -67,7 +67,7 @@ extract() { # tarball name -> $SRCS/<extracted>
 cm() { # cm <build_dir> <source_dir> [cmake args...]
   local build="$1"; local src="$2"; shift 2
   "$CMAKE" -S "$src" -B "$build" -G "Unix Makefiles" \
-    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -ffile-prefix-map=$ROOT=." \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$OUT" "$@"
 }
 
@@ -85,7 +85,7 @@ rm -rf "$WORK/build-mbedtls"
 cm "$WORK/build-mbedtls" "$SRCS/mbedtls-2.28.9" \
   -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF \
   -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
-  -DCMAKE_C_FLAGS="-DMBEDTLS_SSL_DTLS_SRTP"
+  -DCMAKE_C_FLAGS="-DMBEDTLS_SSL_DTLS_SRTP -ffile-prefix-map=$ROOT=."
 "$CMAKE" --build "$WORK/build-mbedtls" -j"$JOBS"
 copy_lib "$WORK/build-mbedtls/library/libmbedtls.a" libmbedtls.a
 copy_lib "$WORK/build-mbedtls/library/libmbedx509.a" libmbedx509.a

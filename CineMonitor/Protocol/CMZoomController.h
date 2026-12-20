@@ -21,12 +21,25 @@ typedef NS_ENUM(NSInteger, CMZoomMachineState) {
 
 @class CMZoomController;
 
+/// P1-13 constants (seconds unless noted; shared with tests).
+extern const NSTimeInterval CMZoomThrottleIntervalSec;      // 1/30 s
+extern const NSTimeInterval CMZoomSettleWindowSec;          // 0.600
+extern const NSTimeInterval CMZoomWriteTimeoutSec;          // 0.500
+extern const NSTimeInterval CMZoomPostReleaseCalibrateSec;  // 0.280
+extern const float CMZoomConfirmEpsilon;                    // 0.03
+
 /// Low-level transport hooks implemented by CMRemoteController.
 @protocol CMZoomControllerTransport <NSObject>
 - (BOOL)zoomControllerIsConnected:(CMZoomController *)controller;
 - (void)zoomController:(CMZoomController *)controller sendSelectCameraId:(NSString *)cameraId isAuto:(BOOL)isAuto;
-- (void)zoomController:(CMZoomController *)controller sendZoomFactor:(float)globalZoom;
+/// Returns NO if DC is closed / encoding / send failed. Controller generates `msgId`
+/// and matches the write response by `controller_message_id`.
+- (BOOL)zoomController:(CMZoomController *)controller sendZoomFactor:(float)globalZoom messageId:(uint64_t)msgId;
 - (void)zoomController:(CMZoomController *)controller readLightweightZoomState:(BOOL)includeFullCapabilities;
+@optional
+/// Notifies transport that a zoom write msgId will never be matched (timeout / lens switch abandon)
+/// so stale pending-write mappings can be dropped.
+- (void)zoomController:(CMZoomController *)controller zoomWriteAbandonedWithMessageId:(uint64_t)msgId;
 @end
 
 /// Observable state notifications for UI (always delivered on main queue).
@@ -43,6 +56,17 @@ typedef NS_ENUM(NSInteger, CMZoomMachineState) {
 @property (nonatomic, assign, readonly) CMZoomMachineState machineState;
 @property (nonatomic, assign, readonly) BOOL isInteracting;
 @property (nonatomic, assign, readonly) BOOL isLensLocked;
+/// P1-13: YES after a write ACK until camera readback confirms within 0.03 or 600ms settle timer fires.
+@property (nonatomic, assign, readonly) BOOL isSettling;
+/// P1-13: YES while a latest-wins target is waiting to be sent (throttled / in-flight / lens switch).
+@property (nonatomic, assign, readonly) BOOL hasPendingTarget;
+@property (nonatomic, assign, readonly) float pendingTargetGlobalZoom;
+/// P1-13: YES while UI readback must not overwrite the user target.
+@property (nonatomic, assign, readonly) BOOL isTargetAuthoritative;
+/// Monotonic settlement deadline (CACurrentMediaTime seconds); 0 when not settling.
+@property (nonatomic, assign, readonly) NSTimeInterval settlementDeadline;
+/// YES while a CAM_ZOOM write is awaiting its write response (or 500ms timeout).
+@property (nonatomic, assign, readonly) BOOL hasInFlightZoomWrite;
 
 @property (nonatomic, copy, readonly, nullable) NSString *activeCameraId;
 @property (nonatomic, assign, readonly) BOOL isFrontCamera;
@@ -87,6 +111,12 @@ typedef NS_ENUM(NSInteger, CMZoomMachineState) {
 
 - (void)handleCameraPropertyUpdated:(cm_pb_property_id_t)propId;
 - (void)handleActiveCamWriteCompletedSuccess:(BOOL)success;
+/// P1-13: exact write response match by controller_message_id. Returns YES if the failure was
+/// silently retried (caller should suppress error toast).
+- (BOOL)zoomController:(CMZoomController *)controller
+zoomWriteCompletedWithMessageId:(uint64_t)msgId
+               success:(BOOL)success;
+/// Legacy compatibility wrapper (matches the current in-flight zoom write).
 /// Returns YES if a transient post-switch zoom error was silently retried (caller should suppress error toast).
 - (BOOL)handleZoomWriteCompletedSuccess:(BOOL)success;
 - (void)resetForDisconnect;

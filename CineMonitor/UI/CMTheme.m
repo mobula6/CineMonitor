@@ -4,6 +4,7 @@
 //
 
 #import "CMTheme.h"
+#import "CMAnimation.h"
 
 static inline UIColor *CMHexColor(uint32_t hex, CGFloat alpha) {
     return [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0
@@ -13,23 +14,31 @@ static inline UIColor *CMHexColor(uint32_t hex, CGFloat alpha) {
 }
 
 @implementation CMTheme
+// Existing callers own the layer frame and visibility. Use a single solid fill.
++ (CAGradientLayer *)finish:(CMFinish)kind on:(UIView *)view {
+    CAGradientLayer *layer = [CAGradientLayer layer];
+    layer.backgroundColor = (kind == CMSelected ? self.surfaceHighlightColor : self.chromeBgColor).CGColor;
+    layer.actions = @{@"position": NSNull.null, @"bounds": NSNull.null, @"hidden": NSNull.null};
+    [view.layer insertSublayer:layer atIndex:0];
+    return layer;
+}
 
 + (UIColor *)canvasBlackColor      { return CMHexColor(0x000000, 1.0); }
-+ (UIColor *)chromeBgColor         { return CMHexColor(0x0D0E10, 1.0); }
-+ (UIColor *)surfaceColor          { return CMHexColor(0x16181C, 1.0); }
-+ (UIColor *)surfaceHighlightColor { return CMHexColor(0x1F2229, 1.0); }
-+ (UIColor *)overlayBgColor        { return CMHexColor(0x0D0E10, 0.86); }
-+ (UIColor *)hairlineColor         { return CMHexColor(0x262930, 1.0); }
++ (UIColor *)chromeBgColor         { return CMHexColor(0x181818, 1.0); }
++ (UIColor *)surfaceColor          { return CMHexColor(0x242424, 1.0); }
++ (UIColor *)surfaceHighlightColor { return CMHexColor(0x343434, 1.0); }
++ (UIColor *)overlayBgColor        { return CMHexColor(0x181818, 0.86); }
++ (UIColor *)hairlineColor         { return CMHexColor(0x454545, 1.0); }
 
-+ (UIColor *)textPrimaryColor      { return CMHexColor(0xF2F4F7, 1.0); }
-+ (UIColor *)textSecondaryColor    { return CMHexColor(0x8A909E, 1.0); }
-+ (UIColor *)textDisabledColor     { return CMHexColor(0x4A4F59, 1.0); }
++ (UIColor *)textPrimaryColor      { return CMHexColor(0xEEEEEE, 1.0); }
++ (UIColor *)textSecondaryColor    { return CMHexColor(0xB8B8B8, 1.0); }
++ (UIColor *)textDisabledColor     { return CMHexColor(0x818181, 1.0); }
 
-+ (UIColor *)recordRedColor        { return CMHexColor(0xE52521, 1.0); }
-+ (UIColor *)paramAmberColor       { return CMHexColor(0xF5B800, 1.0); }
-+ (UIColor *)assistCyanColor       { return CMHexColor(0x29C7FF, 1.0); }
-+ (UIColor *)safeGreenColor        { return CMHexColor(0x22C55E, 1.0); }
-+ (UIColor *)warnOrangeColor       { return CMHexColor(0xF59E0B, 1.0); }
++ (UIColor *)recordRedColor        { return CMHexColor(0xFF495A, 1.0); }
++ (UIColor *)paramAmberColor       { return CMHexColor(0xFFB84D, 1.0); }
++ (UIColor *)selectedInkColor       { return CMHexColor(0xFFFFFF, 1.0); }
++ (UIColor *)safeGreenColor        { return CMHexColor(0x53C479, 1.0); }
++ (UIColor *)warnOrangeColor       { return CMHexColor(0xFF9A77, 1.0); }
 
 + (UIFont *)timecodeFont {
     return [UIFont monospacedDigitSystemFontOfSize:24.0 weight:UIFontWeightSemibold];
@@ -40,19 +49,19 @@ static inline UIColor *CMHexColor(uint32_t hex, CGFloat alpha) {
 }
 
 + (UIFont *)paramLabelFont {
-    return [UIFont systemFontOfSize:9.5 weight:UIFontWeightSemibold];
+    return [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
 }
 
 + (UIFont *)telemetryFont {
-    return [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    return [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightMedium];
 }
 
 + (UIFont *)toolLabelFont {
-    return [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
+    return [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
 }
 
 + (UIFont *)scaleTickFont {
-    return [UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightRegular];
+    return [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightMedium];
 }
 
 + (UIFont *)sectionTitleFont {
@@ -63,20 +72,17 @@ static inline UIColor *CMHexColor(uint32_t hex, CGFloat alpha) {
     NSDictionary *attrs = @{
         NSFontAttributeName: [self paramLabelFont],
         NSForegroundColorAttributeName: color,
-        NSKernAttributeName: @(0.9)
+        NSKernAttributeName: @(0.45)
     };
     return [[NSAttributedString alloc] initWithString:(text ?: @"") attributes:attrs];
 }
 
 + (void)animatePressFeedbackOnView:(UIView *)view pressed:(BOOL)pressed {
-    [UIView animateWithDuration:0.06
-                          delay:0.0
-                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-                         view.transform = pressed ? CGAffineTransformMakeScale(0.93, 0.93) : CGAffineTransformIdentity;
-                         view.alpha = pressed ? 0.82 : 1.0;
-                     }
-                     completion:nil];
+    CMAnimatePressFeedback(view, pressed);
+}
+
++ (void)animateReleaseFeedbackOnView:(UIView *)view {
+    CMAnimatePressFeedback(view, NO);
 }
 
 @end

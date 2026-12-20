@@ -14,6 +14,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
 import android.view.Surface
 import androidx.core.content.FileProvider
 import com.dsh.cinemonitor.BuildConfig
@@ -24,24 +27,36 @@ import com.dsh.cinemonitor.diag.DiagnosticSnapshot
 import com.dsh.cinemonitor.diag.ProcessCpuSampler
 import com.dsh.cinemonitor.media.AccessUnit
 import com.dsh.cinemonitor.media.AudioLevels
+import com.dsh.cinemonitor.media.DecodeBackend
 import com.dsh.cinemonitor.media.MediaEngine
 import com.dsh.cinemonitor.media.MediaStats
+import com.dsh.cinemonitor.media.MediaTelemetryMath
 import com.dsh.cinemonitor.media.MediaVideoCodec
 import com.dsh.cinemonitor.media.NativeWebRtc
 import com.dsh.cinemonitor.media.VideoConfig
 import com.dsh.cinemonitor.media.WebRtcState
 import com.dsh.cinemonitor.protocol.CameraDiscovery
 import com.dsh.cinemonitor.protocol.CameraState
+import com.dsh.cinemonitor.protocol.ConnectionPhase
 import com.dsh.cinemonitor.protocol.ConnectionRequest
+import com.dsh.cinemonitor.protocol.ConnectionStep
 import com.dsh.cinemonitor.protocol.DiscoveredCamera
+import com.dsh.cinemonitor.protocol.SharedPrefsLastCameraMemory
 import com.dsh.cinemonitor.protocol.PreviewProfile
 import com.dsh.cinemonitor.protocol.ProtocolEngine
+import com.dsh.cinemonitor.protocol.RemoteControllerEngine
+import com.dsh.cinemonitor.protocol.RemoteVideoCodec
 import com.dsh.cinemonitor.protocol.SessionState
+import com.dsh.cinemonitor.protocol.WriteErrorCode
+import com.dsh.cinemonitor.protocol.WriteFailureInfo
 import com.dsh.cinemonitor.protocol.ZoomState
 import com.dsh.cinemonitor.render.MonitorRenderer
 import com.dsh.cinemonitor.render.RenderConfig
+import com.dsh.cinemonitor.render.RenderMath
 import com.dsh.cinemonitor.settings.AppLanguage
 import com.dsh.cinemonitor.settings.LastCamera
+import com.dsh.cinemonitor.settings.SharedPrefsAppSettings
+import com.dsh.cinemonitor.ui.CmMotion
 import com.dsh.cinemonitor.ui.L10n
 import com.dsh.cinemonitor.ui.MonitorUi
 import com.dsh.cinemonitor.ui.MonitorUiState
@@ -52,6 +67,289 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+
+private const val KEY_LAST_CAMERA_MANUAL = "CM_LastCameraExplicitManual"
+private const val AUTO_CONNECT_DISCOVERY_WAIT_MS = 15_000L
+
+/**
+ * 一次连接目标的来源信息（主线程/协议重连解析共享只读快照）。
+ * manual=true 表示用户手动输入的 host:port（或发现列表中的手动条目），重连/重试不得改写成 SRV 端口。
+ */
+internal data class SessionTarget(
+    val host: String,
+    val port: Int,
+    val deviceName: String?,
+    val modelName: String?,
+    val manual: Boolean,
+    val cameraKey: String?,
+)
+
+/** 纯函数连接目标策略：自动连接资格、发现匹配与手动重试端点选择。 */
+internal object SessionConnectPolicy {
+    fun targetForDiscovered(
+        camera: DiscoveredCamera,
+        cameras: List<DiscoveredCamera> = emptyList(),
+    ): SessionTarget {
+        val key = normalize(camera.cameraKey)
+        val latest = if (key != null) {
+            cameras.lastOrNull {
+                it.isManual == camera.isManual && normalize(it.cameraKey) == key
+            }
+        } else {
+            null
+        }
+        val c = latest ?: camera
+        val host = c.host.trim()
+        val name = c.displayName.trim().takeIf { it.isNotEmpty() }
+            ?: c.slateName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: host
+        return SessionTarget(
+            host = host,
+            port = validPort(c.port),
+            deviceName = name,
+            modelName = c.modelName,
+            manual = c.isManual,
+            cameraKey = c.cameraKey.trim().takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /**
+     * UI 的 ConnectManual 同时承载「手动输入 host/port」和失败卡片的「重试」。
+     * 手动输入始终保留用户端口；发现来源的重试则优先刷新到同一台相机最新的 SRV 端点。
+     */
+    fun targetForManualConnect(
+        host: String,
+        port: Int,
+        deviceName: String?,
+        previous: SessionTarget?,
+        cameras: List<DiscoveredCamera>,
+    ): SessionTarget {
+        val h = host.trim()
+        val name = deviceName?.trim()?.takeIf { it.isNotEmpty() }
+        val typedPort = port.takeIf { it in 1..65535 }
+        val manualForm = name == null || name.equals(h, ignoreCase = true)
+        val prev = previous
+
+        if (prev != null && prev.manual) {
+            if (prev.host.equals(h, ignoreCase = true)) {
+                return prev.copy(
+                    port = typedPort ?: prev.port,
+                    deviceName = if (manualForm) prev.deviceName else name ?: prev.deviceName,
+                )
+            }
+            // 用户在手动表单里改成了另一台 host：按新的显式手动目标处理，不继承旧相机身份。
+            return SessionTarget(
+                host = h,
+                port = typedPort ?: CameraDiscovery.DEFAULT_PORT,
+                deviceName = name ?: h,
+                modelName = null,
+                manual = true,
+                cameraKey = null,
+            )
+        }
+
+        if (prev != null && isRetryOfDiscovered(prev, h, name, typedPort, manualForm)) {
+            val match = matchDiscoveredTarget(
+                host = prev.host,
+                cameraKey = prev.cameraKey,
+                deviceName = prev.deviceName,
+                cameras = cameras,
+                includeManual = false,
+            ) ?: matchDiscoveredTarget(
+                host = h,
+                cameraKey = prev.cameraKey,
+                deviceName = prev.deviceName ?: name,
+                cameras = cameras,
+                includeManual = false,
+            )
+            if (match != null) return targetForDiscovered(match, cameras)
+            // 相机暂时离线：保留内存中已刷新的目标，不能倒退回 UI 失败卡片里的旧端口。
+            return prev.copy(deviceName = prev.deviceName ?: name)
+        }
+
+        if (manualForm) {
+            return SessionTarget(
+                host = h,
+                port = typedPort ?: CameraDiscovery.DEFAULT_PORT,
+                deviceName = name ?: h,
+                modelName = null,
+                manual = true,
+                cameraKey = null,
+            )
+        }
+
+        val match = matchDiscoveredTarget(
+            host = h,
+            cameraKey = null,
+            deviceName = name,
+            cameras = cameras,
+            includeManual = false,
+        )
+        if (match != null) return targetForDiscovered(match, cameras)
+        return SessionTarget(
+            host = h,
+            port = typedPort ?: CameraDiscovery.DEFAULT_PORT,
+            deviceName = name,
+            modelName = null,
+            manual = false,
+            cameraKey = null,
+        )
+    }
+
+    /** 仅刷新同一台发现相机的 endpoint；相机离线或身份不明确时保留旧目标。 */
+    fun refreshDiscoveredTarget(
+        previous: SessionTarget,
+        cameras: List<DiscoveredCamera>,
+    ): SessionTarget {
+        if (previous.manual) return previous
+        val match = matchDiscoveredTarget(
+            host = previous.host,
+            cameraKey = previous.cameraKey,
+            deviceName = previous.deviceName,
+            cameras = cameras,
+            includeManual = false,
+        ) ?: return previous
+        return targetForDiscovered(match, cameras)
+    }
+
+    /**
+     * 匹配同一台相机：
+     * 服务标识存在时只接受相同标识，防止同型号或同名设备误连。
+     * 旧记录没有标识时只接受原地址及兼容的设备名。
+     */
+    fun matchDiscoveredTarget(
+        host: String,
+        cameraKey: String?,
+        deviceName: String?,
+        cameras: List<DiscoveredCamera>,
+        includeManual: Boolean = true,
+    ): DiscoveredCamera? {
+        val candidates = if (includeManual) cameras else cameras.filter { !it.isManual }
+        if (candidates.isEmpty()) return null
+        val cleanHost = normalizeHost(host)
+        val key = normalize(cameraKey)
+        val targetName = normalizeText(deviceName)
+        val isManualKey = key?.startsWith("manual-", ignoreCase = true) == true
+
+        if (key != null && !isManualKey) {
+            return candidates.firstOrNull { normalize(it.cameraKey) == key }
+        }
+        if (key != null && isManualKey && includeManual) {
+            return candidates.firstOrNull { normalize(it.cameraKey) == key }
+        }
+
+        if (cleanHost != null) {
+            val hostMatches = candidates.filter { normalizeHost(it.host) == cleanHost }
+            if (hostMatches.isNotEmpty()) {
+                if (targetName == null || targetName == cleanHost) return hostMatches.first()
+                hostMatches.firstOrNull { cameraMatchesName(it, targetName) }?.let { return it }
+                return null
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * 自动连接资格：
+     * - 明确手动记录：允许按记录里的 host/port 自动连接（即使当前离线/未扫描到）；
+     * - 发现来源记录：必须当前仍在发现列表中匹配到同一台相机，并采用最新 host/SRV 端口；
+     * - 旧版本无来源标记且未发现的记录视为不满足条件，不自动发起连接，也不弹窗阻挡用户选择。
+     */
+    fun targetForAutoConnect(
+        last: LastCamera,
+        manualRecord: Boolean,
+        savedKey: String?,
+        cameras: List<DiscoveredCamera>,
+    ): SessionTarget? {
+        val host = last.host.trim()
+        if (host.isEmpty()) return null
+        val explicitManual = manualRecord || isExplicitManualRecord(false, savedKey)
+        if (explicitManual) {
+            return SessionTarget(
+                host = host,
+                port = validPort(last.port),
+                deviceName = last.deviceName,
+                modelName = last.modelName,
+                manual = true,
+                cameraKey = savedKey?.trim()?.takeIf { it.startsWith("manual-", ignoreCase = true) },
+            )
+        }
+        val match = matchDiscoveredTarget(
+            host = host,
+            cameraKey = savedKey,
+            deviceName = last.deviceName,
+            cameras = cameras,
+            includeManual = false,
+        ) ?: return null
+        return targetForDiscovered(match, cameras)
+    }
+
+    fun isExplicitManualRecord(flag: Boolean, savedKey: String?): Boolean =
+        flag || savedKey?.trim()?.startsWith("manual-", ignoreCase = true) == true
+
+    private fun isRetryOfDiscovered(
+        previous: SessionTarget,
+        host: String,
+        name: String?,
+        typedPort: Int?,
+        manualForm: Boolean,
+    ): Boolean {
+        val prevHost = normalizeHost(previous.host)
+        val newHost = normalizeHost(host)
+        val prevName = normalizeText(previous.deviceName)
+        val newName = normalizeText(name)
+        val sameName = prevName != null && newName != null && prevName == newName
+        if (prevHost != null && prevHost == newHost) {
+            if (!manualForm) return true
+            if (sameName) return true
+            if (prevName != null && prevName == prevHost) {
+                return typedPort == null || typedPort == previous.port
+            }
+            return false
+        }
+        // 失败卡片重试可能仍带着旧 host，但名称仍是上一台已发现相机。
+        return sameName && !manualForm
+    }
+
+    private fun cameraMatchesName(camera: DiscoveredCamera, targetName: String): Boolean {
+        if (cameraExactName(camera, targetName)) return true
+        val base = normalizeText(camera.displayName.substringBefore(" ("))
+        return base != null && base == targetName
+    }
+
+    private fun cameraExactName(camera: DiscoveredCamera, targetName: String): Boolean {
+        val names = listOf(
+            normalizeText(camera.displayName),
+            normalizeText(camera.slateName),
+            normalizeText(camera.modelName),
+        )
+        return names.any { it != null && it == targetName }
+    }
+
+    private fun normalize(value: String?): String? =
+        value?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
+    private fun normalizeHost(value: String?): String? = normalize(value)
+
+    private fun normalizeText(value: String?): String? =
+        normalize(value)?.replace(Regex("""\s+"""), " ")
+
+    private fun validPort(port: Int): Int =
+        if (port in 1..65535) port else CameraDiscovery.DEFAULT_PORT
+}
+
+/** 凭据判定纯函数：新 PIN 仅认证成功后保存；失败只清除确实使用且被拒的已存 PIN。 */
+internal object SessionCredentialPolicy {
+    fun resolvePin(suppliedPin: String?, savedPin: String?): String? =
+        suppliedPin?.takeIf { it.isNotBlank() } ?: savedPin?.takeIf { it.isNotBlank() }
+
+    fun shouldPersistAfterAuth(savePin: Boolean, suppliedPin: String?): Boolean =
+        savePin && !suppliedPin.isNullOrBlank()
+
+    fun shouldDeleteStoredOnAuthFailure(savedPin: String?, attemptedPin: String?): Boolean =
+        !savedPin.isNullOrBlank() && !attemptedPin.isNullOrBlank() && savedPin == attemptedPin
+}
 
 /**
  * 会话编排器（App 层，对齐 iPad 版 `CMSessionCoordinator` + `AppDelegate` 的胶水与生命周期职责）。
@@ -65,7 +363,7 @@ import kotlin.math.roundToInt
  *    指数退避（2s→4s→8s→15s，>30s 健康重置）由协议层执行，App 只读计数与状态；
  *    `DISCONNECTED/ERROR` 清空最后一帧（待机彩条 + 等待相机信号）；PIN 错误（-100）清掉已存错误 PIN 并只提示一次；
  * 4) 优雅退场：通知「断开」/`onTaskRemoved`/`RequestDisconnect` → `protocol.disconnect(clean=true)`
- *    （DisconnectEvent→150ms→关 DC→100ms→关 PC）；进程 SIGTERM/退出钩子 → [shutdownCleanlyForProcessExit]；
+ *    （发送退场消息后异步关闭 DC 和 PC）；进程 SIGTERM/退出钩子 → [shutdownCleanlyForProcessExit]；
  *    `onStop`/`onTrimMemory` 释放 EGL 瞬态 GPU 资源但保留会话（前台服务保活），`lastCamera`/PIN/偏好均不清除（保留可重连状态）；
  * 5) 1Hz 分桶遥测：网络/SRTP/乱序/组装/解码/渲染/音频/CPU/RSS 汇总进 [DiagnosticSnapshot]；
  *    `cm_rec_diag` debug 开关开启时追加 `[PERF]/[DIAG]` 行到 `filesDir/cinemonitor_perf.log`；
@@ -95,13 +393,7 @@ class SessionController private constructor(
     private val cpuSampler = ProcessCpuSampler()
     private val debugHooks = DebugHooks(this, mainHandler)
     private var networkMonitor: NetworkMonitor? = null
-
-    private data class PendingTarget(
-        val host: String,
-        val port: Int,
-        val deviceName: String?,
-        val modelName: String?,
-    )
+    private val metaPrefs = app.getSharedPreferences(SharedPrefsAppSettings.PREFS_NAME, Context.MODE_PRIVATE)
 
     // ---- 跨线程可安全读取的状态（@Volatile 供 buildState / debug hooks 读取） ----
     @Volatile private var ui: MonitorUi? = null
@@ -122,9 +414,68 @@ class SessionController private constructor(
 
     // ---- 主线程状态 ----
     private var renderConfig: RenderConfig = RenderConfig.DEFAULT
-    private var pendingTarget: PendingTarget? = null
+    /** P1-9 纯净模式（会话级，不持久化）：仅渲染器/Scope 使用 clean 配置副本。 */
+    private var cleanFeedActive: Boolean = false
+    private var pendingTarget: SessionTarget? = null
     private var previewRequestedForCurrentSession = false
+    private var retriedMissingStream = false
+    private var previewGeneration = 0
+
+    // A successful control handshake does not prove that a video frame has arrived.
+    private fun watchFirstFrame(generation: Int, baseline: Long, attempt: Int = 0) {
+        mainHandler.postDelayed({
+            if (shuttingDown || generation != previewGeneration ||
+                !previewRequestedForCurrentSession || media.decodedFrameCount != baseline ||
+                (sessionState != SessionState.CONNECTED && sessionState != SessionState.PREVIEWING)
+            ) return@postDelayed
+            if (isSwitchingPreviewProfile || lastAttachedSurface == null) {
+                watchFirstFrame(generation, baseline, attempt)
+            } else if (attempt < 2) {
+                diagnostics.warn("Session", "No decoded frame, preview retry ${attempt + 1}")
+                if (attempt == 0) {
+                    media.requestKeyFrame()
+                } else {
+                    protocol.stopPreview()
+                    // Keep stop/start apart. A queued retry belongs to this stream only.
+                    mainHandler.postDelayed({
+                        if (!shuttingDown && generation == previewGeneration &&
+                            previewRequestedForCurrentSession && media.decodedFrameCount == baseline &&
+                            !isSwitchingPreviewProfile && sessionState == SessionState.CONNECTED
+                        ) protocol.startPreview(fps = 0, audioChannels = 2)
+                    }, 550L)
+                }
+                watchFirstFrame(generation, baseline, attempt + 1)
+            } else {
+                previewGeneration++
+                if (!retriedMissingStream && !cameraState.isRecording && protocol.retryMissingStream()) {
+                    retriedMissingStream = true
+                    diagnostics.warn("Session", "No decoded frame after preview retries, releasing session once")
+                    return@postDelayed
+                }
+                val message = L10n.string(app, "conn.no_video")
+                lastErrorMessage = message
+                pendingTimeoutToError = true
+                protocol.disconnect(clean = true)
+                notifyConnectionFailed(message)
+            }
+        }, if (attempt == 0) 4000L else 5000L)
+    }
     private var autoConnectAttempted = false
+    private var currentConnectIsAuto = false
+    private var pendingAutoConnectLast: LastCamera? = null
+    private var pendingAutoConnectDeadline: Runnable? = null
+    /** 新输入的 PIN 仅保存在内存，待本会话认证成功（CONNECTED）后才写入 PinStore。 */
+    private var pendingPinToSave: String? = null
+    private var pendingPinHost: String? = null
+    /** 本次协议尝试实际使用的凭据，用于认证失败时只清除被拒的已存 PIN，不误删旧有效凭据。 */
+    private var attemptedPinHost: String? = null
+    private var attemptedPin: String? = null
+    /** 抢占自动连接时主动 disconnect(clean=true) 产生的 DISCONNECTED 不得覆盖随后新连接的本地状态。 */
+    private var ignoreNextDisconnectedFromAbort = false
+    /** 供协议线程重连解析使用：显式手动连接不改写端口；发现来源按 cameraKey/名称刷新 SRV 端口。 */
+    @Volatile private var activeTargetManual: Boolean = false
+    @Volatile private var activeTargetCameraKey: String? = null
+    @Volatile private var activeTargetDeviceName: String? = null
     private var lastRendererRecording = false
     private var lastRendererSignalLost = false
     private val stateScheduled = AtomicBoolean(false)
@@ -136,13 +487,34 @@ class SessionController private constructor(
     private var lastPinFailNotifyMs = 0L
     private var serviceRunning = false
     private var lastServiceTitle: String? = null
+    private var lastServiceStartWarned = false
     private var writeFailCount: Int = 0
     private val sessionObservers = CopyOnWriteArrayList<(SessionState) -> Unit>()
+
+    // ---- P1-1 连接阶段 / 步骤 / 超时 / 取消（主线程写，@Volatile 供 buildState 读取） ----
+    @Volatile private var connectionPhase: ConnectionPhase = ConnectionPhase.IDLE
+    @Volatile private var connectionStep: ConnectionStep = ConnectionStep.NONE
+    @Volatile private var connectionStartedAtMs: Long = 0L
+    @Volatile private var connectionTargetHost: String? = null
+    @Volatile private var connectionTargetPort: Int = CameraDiscovery.DEFAULT_PORT
+    @Volatile private var connectionTargetDeviceName: String? = null
+    private var pendingConnecting = false
+    private var pendingCancelToIdle = false
+    /** 20s 连接超时后主动 clean disconnect：把随之而来的 DISCONNECTED 折算回 ERROR（保持错误横幅/重试）。 */
+    private var pendingTimeoutToError = false
+    private var connectTimeoutRunnable: Runnable? = null
+    private var connectToken = 0
+    /** 协议 status=3 标记的相机端只读属性（P1-14 / P2-4）。 */
+    @Volatile private var readOnlyProps: Set<Int> = emptySet()
+    private var lastInfoWriteFailureAtMs = -1L
+    private var legacyWriteFailToken = 0
 
     private val ticker = object : Runnable {
         override fun run() {
             if (shuttingDown) return
             try {
+                // P2-3：状态里的 audioLevels 仅 1Hz 供诊断/初始同步；音频表由 UI 15Hz 拉取 media.latestAudioLevels()
+                audioLevels = media.latestAudioLevels()
                 sampleDiagnostics()
             } catch (_: Throwable) {
             }
@@ -159,6 +531,9 @@ class SessionController private constructor(
         media.frameSink = renderer
         renderer.listener = this
         discovery.listener = this
+        (protocol as? RemoteControllerEngine)?.reconnectEndpointResolver = { host, currentPort ->
+            resolveReconnectEndpoint(host, currentPort)
+        }
 
         val snap = prefs.snapshot()
         renderConfig = snap.renderConfig
@@ -167,9 +542,16 @@ class SessionController private constructor(
         media.setAudioMuted(snap.audioMuted)
         media.setMonitorVolume(snap.monitorVolume)
         diagnostics.info(
+            "Diag",
+            "app=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) android=${Build.VERSION.RELEASE} " +
+                "sdk=${Build.VERSION.SDK_INT} page=${pageSizeBytes()} targetSdk=${BuildConfig.TARGET_SDK} " +
+                "back=${if (Build.VERSION.SDK_INT >= 33) "OnBackInvokedDispatcher(API33+)" else "onBackPressed(legacy)"}",
+        )
+        diagnostics.info(
             "App",
             "SessionController init (version=${BuildConfig.VERSION_NAME}, debug=${BuildConfig.DEBUG}, native=$nativeEngineVersion, " +
-                "lang=${snap.language}, autoConnect=${snap.autoConnect}, autoReconnect=${snap.autoReconnect}, profile=${snap.previewProfile})",
+                "lang=${snap.language}, autoConnect=${snap.autoConnect}, autoReconnect=${snap.autoReconnect}, profile=${snap.previewProfile}, " +
+                "brightnessPref=${snap.screenBrightness}, volume=${snap.monitorVolume}, muted=${snap.audioMuted})",
         )
 
         // 网络状态监听（诊断 + 切网记录；恢复由协议层退避重连/媒体失败检测负责）
@@ -219,27 +601,28 @@ class SessionController private constructor(
             newUi.render(buildState())
         }
 
-        // 启动即开始发现（对齐 CMSessionCoordinator.start；扫描期持有 MulticastLock，CONNECTED 时停止释放）
-        startDiscoveryNow()
+        // 启动/待机/连接/重连时需要扫描（连接与重连依赖发现刷新小米相机 SRV 端口）；
+        // 已连接会话重建 UI 时不再重复占锁扫描。
+        if (shouldKeepDiscoveryRunning()) {
+            ensureDiscoveryRunning()
+        } else {
+            isDiscovering = discovery.isSearching
+            localWifiIp = discovery.localWifiIp()
+        }
+        tryCompletePendingAutoConnect()
 
         if (!autoConnectAttempted) {
             if (dbg?.hasDebugConnect == true) {
                 // CM_DEBUG_HOST / CM_DEBUG_PIN / CM_DEBUG_PORT（debug-only）
                 autoConnectAttempted = true
                 diagnostics.info("Session", "[AUTO] Connecting via debug extras to ${dbg.debugHost}:${dbg.debugPort}")
-                startConnectInternal(dbg.debugHost!!, dbg.debugPort, dbg.debugHost, null, dbg.debugPin, savePin = false, auto = true)
+                startConnectInternal(
+                    dbg.debugHost!!, dbg.debugPort, dbg.debugHost, null, dbg.debugPin,
+                    savePin = false, auto = true, manual = true, cameraKey = null,
+                )
             } else if (snap.autoConnect) {
                 autoConnectAttempted = true
-                snap.lastCamera?.let { last ->
-                    val pin = pinStore.getPin(last.host)
-                    if (pin != null) {
-                        diagnostics.info("Session", "autoConnect to ${last.host}:${last.port}")
-                        startConnectInternal(last.host, last.port, last.deviceName, last.modelName, pin, savePin = false, auto = true)
-                    } else {
-                        diagnostics.warn("Session", "autoConnect skipped: no saved PIN for ${last.host}")
-                        newUi.showPinPrompt(last.host, last.port, last.deviceName, null)
-                    }
-                }
+                snap.lastCamera?.let { last -> beginStartupAutoConnect(last) }
             }
         }
         notifySessionObservers(sessionState)
@@ -256,6 +639,22 @@ class SessionController private constructor(
 
     /** Activity onStart：恢复渲染输出并刷新 UI 状态（语言/亮度/叠加层）。 */
     fun onHostStart() {
+        lastGpuTrimReleaseAtMs = 0L
+        // EXTRA-1：onHostStop 释放瞬态 GPU 资源后，回前台主动让 UI 重发 Surface → attachSurface + applyConfig。
+        try {
+            ui?.onHostStart()
+        } catch (_: Throwable) {
+        }
+        if (shouldKeepDiscoveryRunning()) ensureDiscoveryRunning()
+        tryCompletePendingAutoConnect()
+        if (sessionState == SessionState.RECONNECTING) syncCurrentTargetFromDiscovery()
+        if (sessionState == SessionState.CONNECTED || sessionState == SessionState.PREVIEWING) {
+            try {
+                media.requestKeyFrame()
+            } catch (_: Throwable) {
+            }
+        }
+        applyRendererConfig(forceRedraw = false)
         renderer.renderCurrentFrame()
         schedulePush()
         diagnostics.info("App", "host start (session=$sessionState)")
@@ -264,8 +663,15 @@ class SessionController private constructor(
     /** Activity onStop：释放 EGL 瞬态 GPU 资源但保留会话（协议/媒体/前台服务继续运行）。 */
     fun onHostStop() {
         renderer.releaseTransientResources()
+        lastAttachedSurface = null
+        lastAttachedW = -1
+        lastAttachedH = -1
         diagnostics.info("App", "host stop: released transient render resources (session=$sessionState)")
     }
+
+    private var lastAttachedSurface: Surface? = null
+    private var lastAttachedW = -1
+    private var lastAttachedH = -1
 
     private var lastGpuTrimReleaseAtMs = 0L
 
@@ -313,6 +719,9 @@ class SessionController private constructor(
         }
     }
 
+    /** P2-3：供 UI 音频表 15Hz 时钟拉取最新引擎电平快照（不再每包 post 主线程）。 */
+    fun latestAudioLevels(): AudioLevels = media.latestAudioLevels()
+
     /** Activity 记录生命周期/权限等应用级事件到诊断日志。 */
     fun logAppEvent(category: String, message: String) {
         diagnostics.info(category, message)
@@ -329,7 +738,7 @@ class SessionController private constructor(
         debugHooks.configure(opts.verifyLensZoom, opts.verifyV042, opts.recordDiag)
         if (opts.recDiag || opts.recordDiag) setMediaDiagEnabled(true)
         if (opts.reorderSlots != null || opts.reorderMs != null) {
-            val slots = opts.reorderSlots ?: 64
+            val slots = opts.reorderSlots ?: 128
             val ms = opts.reorderMs ?: 40
             if (NativeWebRtc.isLoaded) {
                 try {
@@ -361,7 +770,10 @@ class SessionController private constructor(
         }
         if (opts.hasDebugConnect && autoConnectAttempted && ui != null && sessionState == SessionState.IDLE) {
             diagnostics.info("Session", "[AUTO] Connecting via debug extras (onNewIntent) to ${opts.debugHost}:${opts.debugPort}")
-            startConnectInternal(opts.debugHost!!, opts.debugPort, opts.debugHost, null, opts.debugPin, savePin = false, auto = true)
+            startConnectInternal(
+                opts.debugHost!!, opts.debugPort, opts.debugHost, null, opts.debugPin,
+                savePin = false, auto = true, manual = true, cameraKey = null,
+            )
         }
     }
 
@@ -393,18 +805,36 @@ class SessionController private constructor(
 
     override fun onVideoSurfaceChanged(surface: Surface?, widthPx: Int, heightPx: Int) {
         if (surface == null) {
+            lastAttachedSurface = null
+            lastAttachedW = -1
+            lastAttachedH = -1
             renderer.detachSurface()
-        } else {
-            renderer.applyConfig(effectiveRenderConfig())
-            renderer.attachSurface(surface, widthPx, heightPx)
-            renderer.renderCurrentFrame()
+            return
         }
+        val sameSurface = surface === lastAttachedSurface
+        if (sameSurface && widthPx == lastAttachedW && heightPx == lastAttachedH) {
+            return
+        }
+        if (sameSurface && widthPx > 0 && heightPx > 0) {
+            // 同一 Surface 尺寸变化（右轨展开/纯净模式视口动画/窗口尺寸变化）：仅更新 drawable 尺寸，避免重建 EGLSurface。
+            lastAttachedW = widthPx
+            lastAttachedH = heightPx
+            renderer.updateSurfaceSize(widthPx, heightPx)
+            return
+        }
+        renderer.applyConfig(effectiveRenderConfig())
+        lastAttachedSurface = surface
+        lastAttachedW = widthPx
+        lastAttachedH = heightPx
+        renderer.attachSurface(surface, widthPx, heightPx)
+        renderer.renderCurrentFrame()
     }
 
     override fun onUiAction(action: UiAction) {
         when (action) {
             // ---- 连接 / 发现 ----
             is UiAction.RequestRefreshDiscovery -> {
+                cancelPendingAutoConnect()
                 localWifiIp = discovery.localWifiIp()
                 discovery.stopDiscovery()
                 discovery.startDiscovery()
@@ -414,41 +844,96 @@ class SessionController private constructor(
             }
             is UiAction.Connect -> {
                 val c = action.camera
-                val name = c.displayName.ifBlank { c.slateName?.takeIf { it.isNotBlank() } ?: c.host }
-                startConnectInternal(c.host, c.port, name, c.modelName, action.pin, savePin = !action.pin.isNullOrBlank(), auto = false)
+                val target = SessionConnectPolicy.targetForDiscovered(c, discoveredCameras)
+                startConnectInternal(
+                    target.host, target.port, target.deviceName, target.modelName, action.pin,
+                    savePin = !action.pin.isNullOrBlank(), auto = false,
+                    manual = target.manual, cameraKey = target.cameraKey,
+                )
             }
             is UiAction.ConnectManual -> {
                 val host = action.host.trim()
                 if (host.isEmpty()) {
                     ui?.showToast("请输入相机 IP 地址", true)
                 } else {
-                    val port = if (action.port > 0) action.port else CameraDiscovery.DEFAULT_PORT
-                    startConnectInternal(host, port, action.deviceName, null, action.pin, savePin = !action.pin.isNullOrBlank(), auto = false)
+                    val previous = pendingTarget
+                    val target = SessionConnectPolicy.targetForManualConnect(
+                        host, action.port, action.deviceName, previous, discoveredCameras,
+                    )
+                    startConnectInternal(
+                        target.host, target.port, target.deviceName, target.modelName, action.pin,
+                        savePin = !action.pin.isNullOrBlank(), auto = false,
+                        manual = target.manual, cameraKey = target.cameraKey,
+                    )
                 }
             }
             is UiAction.ForgetPin -> {
+                cancelPendingAutoConnect()
+                clearPendingPinToSave()
+                clearAttemptedPin()
+                val previous = pendingTarget
+                val match = SessionConnectPolicy.matchDiscoveredTarget(action.host, previous?.cameraKey, action.deviceName, discoveredCameras)
+                val target = when {
+                    previous != null && !previous.manual && (previous.host.equals(action.host, true) || match != null) ->
+                        SessionConnectPolicy.refreshDiscoveredTarget(previous, discoveredCameras)
+                    match != null -> SessionConnectPolicy.targetForDiscovered(match, discoveredCameras)
+                    previous != null && previous.host.equals(action.host, true) -> previous
+                    else -> SessionTarget(
+                        host = action.host.trim(),
+                        port = if (action.port > 0) action.port else CameraDiscovery.DEFAULT_PORT,
+                        deviceName = action.deviceName,
+                        modelName = null,
+                        manual = true,
+                        cameraKey = null,
+                    )
+                }
                 pinStore.deletePin(action.host)
-                pendingTarget = PendingTarget(action.host, action.port, action.deviceName, null)
+                if (!target.host.equals(action.host, ignoreCase = true)) pinStore.deletePin(target.host)
+                setPendingTarget(target)
                 diagnostics.info("Session", "forget PIN for ${action.host}")
-                ui?.showPinPrompt(action.host, action.port, action.deviceName, null)
+                ui?.showPinPrompt(target.host, target.port, target.deviceName, null)
             }
             is UiAction.RequestRetryConnect -> {
-                val t = pendingTarget ?: prefs.lastCamera?.let { PendingTarget(it.host, it.port, it.deviceName, it.modelName) }
+                cancelPendingAutoConnect()
+                clearPendingPinToSave()
+                clearAttemptedPin()
+                val previous = pendingTarget
+                val t = if (previous != null) {
+                    if (previous.manual) previous else SessionConnectPolicy.refreshDiscoveredTarget(previous, discoveredCameras)
+                } else {
+                    prefs.lastCamera?.let { lc ->
+                        val savedKey = metaPrefs.getString(SharedPrefsLastCameraMemory.KEY_LAST_CAMERA_KEY, null)
+                        val manualRecord = SessionConnectPolicy.isExplicitManualRecord(
+                            metaPrefs.getBoolean(KEY_LAST_CAMERA_MANUAL, false), savedKey,
+                        )
+                        SessionConnectPolicy.targetForAutoConnect(lc, manualRecord, savedKey, discoveredCameras)
+                            ?: SessionTarget(
+                                host = lc.host,
+                                port = if (lc.port > 0) lc.port else CameraDiscovery.DEFAULT_PORT,
+                                deviceName = lc.deviceName,
+                                modelName = lc.modelName,
+                                manual = false,
+                                cameraKey = savedKey?.takeIf { !it.startsWith("manual-", ignoreCase = true) },
+                            )
+                    }
+                }
                 if (t == null) {
                     ui?.showToast("没有可重试的连接", true)
                 } else {
-                    val pin = pinStore.getPin(t.host)
-                    if (pin == null) ui?.showPinPrompt(t.host, t.port, t.deviceName, null)
-                    else startConnectInternal(t.host, t.port, t.deviceName, t.modelName, pin, savePin = false, auto = false)
+                    setPendingTarget(t)
+                    val pin = pinStore.getPin(t.host)?.takeIf { it.isNotBlank() }
+                    if (pin == null) {
+                        ui?.showPinPrompt(t.host, t.port, t.deviceName, null)
+                    } else {
+                        startConnectInternal(
+                            t.host, t.port, t.deviceName, t.modelName, pin,
+                            savePin = false, auto = false, manual = t.manual, cameraKey = t.cameraKey,
+                        )
+                    }
                 }
             }
-            is UiAction.RequestDisconnect -> {
-                diagnostics.info("Session", "user requested disconnect")
-                previewRequestedForCurrentSession = false
-                lastErrorMessage = null
-                protocol.disconnect(clean = true)
-                stopSessionService()
-            }
+            is UiAction.RequestDisconnect -> disconnectUser()
+            is UiAction.CancelConnect -> cancelConnecting()
 
             // ---- 会话 / 偏好 ----
             is UiAction.SelectPreviewProfile -> {
@@ -461,6 +946,7 @@ class SessionController private constructor(
             }
             is UiAction.SetAutoConnect -> {
                 prefs.autoConnect = action.enabled
+                if (!action.enabled) cancelPendingAutoConnect()
                 diagnostics.info("Settings", "autoConnect=${action.enabled}")
                 schedulePush()
             }
@@ -473,6 +959,8 @@ class SessionController private constructor(
             is UiAction.SetLanguage -> {
                 prefs.language = action.language
                 diagnostics.info("App", "language=${action.language}")
+                // 前台服务通知使用应用内语言（P1-4）：刷新标题/操作按钮文案
+                if (serviceRunning) startSessionService(lastServiceTitle ?: cameraTitle(pendingTarget))
                 schedulePush()
             }
             is UiAction.SetRecordSafetyLock -> {
@@ -483,9 +971,13 @@ class SessionController private constructor(
                 prefs.rightRailExpanded = action.expanded
                 schedulePush()
             }
-            is UiAction.SetScreenBrightness -> {
-                prefs.screenBrightness = action.value
-                schedulePush()
+            is UiAction.SetCleanFeed -> {
+                if (cleanFeedActive != action.enabled) {
+                    cleanFeedActive = action.enabled
+                    diagnostics.info("Render", "cleanFeed=${action.enabled} (renderer clean config, persisted prefs untouched)")
+                    applyRendererConfig(forceRedraw = true)
+                    schedulePush()
+                }
             }
 
             // ---- 录制 ----
@@ -497,14 +989,15 @@ class SessionController private constructor(
             is UiAction.PauseRecording -> protocol.pauseRecording()
 
             // ---- 曝光 / 色彩 / 对焦 / 格式 ----
-            is UiAction.SetIso -> protocol.setIso(action.iso, action.isAuto)
+            // 连续参数携带 final（P1-14）：拖动中 false（写合并器节流），松手/预设/点击 final=true（立即补发最终值）。
+            is UiAction.SetIso -> protocol.setIso(action.iso, action.isAuto, action.final)
             is UiAction.SetShutterDisplayMode -> protocol.setShutterDisplayMode(action.mode)
-            is UiAction.SetShutterSpeedDen -> protocol.setShutterSpeedDenominator(action.den, action.isAuto)
-            is UiAction.SetShutterAngle -> protocol.setShutterAngle(action.angleDegrees, action.isAuto)
-            is UiAction.SetWhiteBalance -> protocol.setWhiteBalanceKelvin(action.kelvin, action.isAuto)
-            is UiAction.SetTint -> protocol.setTint(action.tint, action.isAuto)
-            is UiAction.SetExposureComp -> protocol.setExposureCompensation(action.stops)
-            is UiAction.SetFocus -> protocol.setFocusValue(action.value, action.isAuto)
+            is UiAction.SetShutterSpeedDen -> protocol.setShutterSpeedDenominator(action.den, action.isAuto, action.final)
+            is UiAction.SetShutterAngle -> protocol.setShutterAngle(action.angleDegrees, action.isAuto, action.final)
+            is UiAction.SetWhiteBalance -> protocol.setWhiteBalanceKelvin(action.kelvin, action.isAuto, action.final)
+            is UiAction.SetTint -> protocol.setTint(action.tint, action.isAuto, action.final)
+            is UiAction.SetExposureComp -> protocol.setExposureCompensation(action.stops, action.final)
+            is UiAction.SetFocus -> protocol.setFocusValue(action.value, action.isAuto, action.final)
             is UiAction.SetFocusLocked -> protocol.setFocusLocked(action.locked)
             is UiAction.SetShootingFrameRate -> {
                 if (cameraState.isRecording) {
@@ -515,6 +1008,8 @@ class SessionController private constructor(
             }
             is UiAction.SetStabilization -> protocol.setStabilizationLevel(action.level)
             is UiAction.SetTorch -> protocol.setTorchEnabled(action.enabled, action.level)
+            is UiAction.SetAperture -> protocol.setAperture(action.aperture)
+            is UiAction.SetAutoExposurePreference -> protocol.setAutoExposurePreference(action.pref)
             is UiAction.SetCameraLut -> protocol.setLutName(action.name, action.display, action.record)
 
             // ---- 视口点测 ----
@@ -535,24 +1030,34 @@ class SessionController private constructor(
 
             // ---- 音频 ----
             is UiAction.SetAudioMuted -> {
+                val before = prefs.audioMuted
                 prefs.audioMuted = action.muted
                 media.setAudioMuted(action.muted)
+                diagnostics.info("Audio", "muted $before -> ${action.muted} (UI)")
+                ui?.showToast(L10n.string(app, if (action.muted) "x.audio_muted_toast" else "x.audio_unmuted_toast"), false)
                 schedulePush()
             }
             is UiAction.SetMonitorVolume -> {
+                val wasMuted = prefs.audioMuted
                 prefs.monitorVolume = action.volume
                 media.setMonitorVolume(action.volume)
+                // 任意来源音量 > 0 自动解除静音（契约 §1.2）；AppSettings 已置 audioMuted=false，这里同步引擎。
+                if (wasMuted && !prefs.audioMuted) {
+                    media.setAudioMuted(false)
+                    diagnostics.info("Audio", "auto-unmuted because monitor volume set > 0 (${prefs.monitorVolume})")
+                }
                 schedulePush()
             }
 
             // ---- 渲染辅助 / LUT ----
             is UiAction.UpdateRenderConfig -> {
-                renderConfig = action.config.copy(
+                val sanitized = action.config.sanitized()
+                renderConfig = sanitized.copy(
                     isRecording = cameraState.isRecording,
                     isSignalLost = isSignalLost(),
                     isFullRangeYuv = false,
                 )
-                prefs.renderConfig = action.config
+                prefs.renderConfig = sanitized
                 applyRendererConfig(forceRedraw = true)
                 schedulePush()
             }
@@ -590,26 +1095,75 @@ class SessionController private constructor(
 
     override fun onSessionStateChanged(state: SessionState, detail: String?) {
         val prev = sessionState
-        sessionState = state
-        sessionDetail = detail
-        diagnostics.log(DiagLogLevel.INFO, "Session", "state=$state detail=${detail ?: ""}")
+        if (state == SessionState.DISCONNECTED && ignoreNextDisconnectedFromAbort) {
+            ignoreNextDisconnectedFromAbort = false
+            diagnostics.info("Session", "ignored stale DISCONNECTED from aborted automatic attempt")
+            return
+        }
+        // 20s 超时路径：超时已按 ERROR 上报并主动 clean disconnect，这里把 DISCONNECTED 折算回 ERROR（契约 P1-1：超时 → ERROR）。
+        val wasTimeoutDisconnect = state == SessionState.DISCONNECTED && pendingTimeoutToError
+        if (wasTimeoutDisconnect) pendingTimeoutToError = false
+        // 用户主动取消/断开后协议 clean disconnect 会回调 DISCONNECTED：统一折算回 IDLE（契约 P1-1：用户主动回 IDLE）。
+        var effective = state
+        if (wasTimeoutDisconnect) {
+            effective = SessionState.ERROR
+        } else if (pendingCancelToIdle && (state == SessionState.DISCONNECTED || state == SessionState.ERROR)) {
+            pendingCancelToIdle = false
+            effective = SessionState.IDLE
+        }
+        val effectiveDetail = if (wasTimeoutDisconnect) lastErrorMessage else detail
+        if (effective != SessionState.CONNECTED && effective != SessionState.PREVIEWING) previewGeneration++
+        sessionState = effective
+        sessionDetail = if (effective == SessionState.IDLE) null else effectiveDetail
+        diagnostics.log(
+            DiagLogLevel.INFO,
+            "Session",
+            "state=$effective detail=${effectiveDetail ?: ""}${if (effective != state) " (derived from $state)" else ""}",
+        )
+        if (BuildConfig.DEBUG) {
+            Log.i(LOG_TAG_SESSION, "state=$effective detail=${effectiveDetail ?: ""}${if (effective != state) " (derived from $state)" else ""}")
+        }
 
-        when (state) {
+        when (effective) {
             SessionState.CONNECTING, SessionState.AUTHENTICATING, SessionState.NEGOTIATING -> {
                 // 连接尝试中：不清空画面（重连尝试期间保留冻结帧，等待 UI「正在连接相机...」叠层）
+                if (effective == SessionState.CONNECTING) {
+                    ignoreNextDisconnectedFromAbort = false
+                    syncTargetFromConnectingDetail(detail)
+                }
+                if (connectionStartedAtMs == 0L) connectionStartedAtMs = SystemClock.elapsedRealtime()
+                connectionPhase = when (effective) {
+                    SessionState.CONNECTING -> ConnectionPhase.CONNECTING
+                    SessionState.AUTHENTICATING -> ConnectionPhase.AUTHENTICATING
+                    else -> ConnectionPhase.NEGOTIATING
+                }
             }
             SessionState.CONNECTED -> {
                 reconnectAttempt = 0
+                currentConnectIsAuto = false
                 lastErrorMessage = null
+                clearConnectingState(clearTarget = false)
                 val t = pendingTarget
                 if (t != null) {
+                    commitPendingPinAfterAuth(t.host)
+                    clearAttemptedPin()
                     val title = cameraTitle(t)
+                    // 重连/错误卡片使用真实设备名（调试直连时 t.deviceName 可能只是 host）：优先发现/手动名称，
+                    // 否则用相机上报的 deviceName/modelName。
+                    val resolvedDeviceName = t.deviceName?.takeIf { it.isNotBlank() && it != t.host }
+                        ?: cameraState.deviceName?.takeIf { it.isNotBlank() }
+                        ?: cameraState.modelName?.takeIf { it.isNotBlank() }
+                        ?: t.deviceName
+                    connectionTargetHost = t.host
+                    connectionTargetPort = t.port
+                    connectionTargetDeviceName = resolvedDeviceName
                     prefs.lastCamera = LastCamera(
                         host = t.host,
                         port = t.port,
-                        deviceName = t.deviceName ?: cameraState.deviceName ?: cameraState.modelName ?: t.host,
+                        deviceName = resolvedDeviceName ?: cameraState.deviceName ?: cameraState.modelName ?: t.host,
                         modelName = t.modelName ?: cameraState.modelName,
                     )
+                    persistLastCameraSource(t)
                     startSessionService(title)
                 }
                 // 已连上：停止扫描并释放 MulticastLock（省电；连接页再次刷新时会重启）
@@ -621,12 +1175,15 @@ class SessionController private constructor(
                 if (!previewRequestedForCurrentSession) {
                     previewRequestedForCurrentSession = true
                     diagnostics.info("Session", "Connected -> requesting preview stream per profile (${protocol.previewProfile})")
+                    val baseline = media.decodedFrameCount
                     protocol.startPreview(fps = 0, audioChannels = 2)
+                    if (baseline != null) watchFirstFrame(++previewGeneration, baseline)
                 }
                 debugHooks.onConnected()
             }
             SessionState.PREVIEWING -> {
                 previewRequestedForCurrentSession = true
+                clearConnectingState(clearTarget = false)
                 debugHooks.maybeStartRecordDiagOnPreviewing()
             }
             SessionState.RECONNECTING -> {
@@ -634,45 +1191,126 @@ class SessionController private constructor(
                 previewRequestedForCurrentSession = false
                 isSwitchingPreviewProfile = false
                 switchingTarget = null
-                // 冻结：保留最后一帧，isSignalLost=true → 着色器 0.65 压暗 + UI 冻结横幅/重连胶囊
-                diagnostics.warn("Session", "reconnecting attempt=$reconnectAttempt detail=${detail ?: ""}")
+                // 小米相机 SRV 端口随会话变化：重连期间保持发现运行，并用最新发现结果刷新目标端口。
+                // Some Android NSD versions report an old SRV port until browsing restarts.
+                // Refresh once per outage, before the first backoff expires.
+                if (reconnectAttempt == 1 && pendingTarget?.manual == false && discovery.isSearching) {
+                    discovery.stopDiscovery()
+                }
+                ensureDiscoveryRunning()
+                syncCurrentTargetFromDiscovery()
+                if (pendingConnecting && connectionStartedAtMs > 0L) {
+                    // 首次连接尝试中的协议自动重试（TCP 失败/退避）：保持连接加载卡片、目标信息与 20s 超时计时（P1-1）
+                    if (connectionPhase == ConnectionPhase.IDLE) connectionPhase = ConnectionPhase.CONNECTING
+                } else {
+                    cancelConnectTimeout()
+                    pendingConnecting = false
+                    connectionPhase = ConnectionPhase.IDLE
+                    connectionStartedAtMs = 0L
+                }
+                // 冻结：保留最后一帧，isSignalLost=true → 着色器 0.65 压暗 + UI 冻结横幅/重连胶囊（仅已连接后的重连）
+                diagnostics.warn("Session", "reconnecting attempt=$reconnectAttempt detail=${detail ?: ""} pendingInitial=$pendingConnecting")
             }
             SessionState.DISCONNECTED, SessionState.ERROR -> {
                 previewRequestedForCurrentSession = false
                 reconnectAttempt = 0
+                currentConnectIsAuto = false
                 isSwitchingPreviewProfile = false
                 switchingTarget = null
+                clearPendingPinToSave()
+                cancelConnectTimeout()
+                pendingConnecting = false
                 renderer.resetVideoFrame()
                 stopSessionService()
                 val wasConnecting = prev == SessionState.CONNECTING || prev == SessionState.AUTHENTICATING ||
                     prev == SessionState.NEGOTIATING
-                if (state == SessionState.ERROR) {
-                    val msg = detail ?: "连接失败"
-                    if (isPinAuthError(msg)) {
-                        handlePinAuthFailure(msg)
-                    } else {
-                        notifyConnectionFailed(msg)
+                if (effective == SessionState.ERROR) {
+                    connectionPhase = ConnectionPhase.ERROR
+                    connectionStartedAtMs = 0L
+                    val msg = effectiveDetail ?: "连接失败"
+                    if (!wasTimeoutDisconnect) {
+                        if (isPinAuthError(msg)) {
+                            handlePinAuthFailure(msg)
+                        } else {
+                            notifyConnectionFailed(msg)
+                        }
                     }
                 } else if (wasConnecting) {
+                    connectionPhase = ConnectionPhase.ERROR
+                    connectionStartedAtMs = 0L
                     notifyConnectionFailed(lastErrorMessage ?: detail ?: "连接失败")
+                } else {
+                    connectionPhase = ConnectionPhase.IDLE
+                    connectionStep = ConnectionStep.NONE
+                    connectionStartedAtMs = 0L
+                    clearAttemptedPin()
                 }
+                if (!shuttingDown) ensureDiscoveryRunning()
             }
             SessionState.IDLE -> {
                 reconnectAttempt = 0
+                currentConnectIsAuto = false
                 isSwitchingPreviewProfile = false
                 switchingTarget = null
+                clearPendingPinToSave()
+                clearAttemptedPin()
+                cancelConnectTimeout()
+                pendingConnecting = false
+                pendingCancelToIdle = false
+                pendingTimeoutToError = false
+                connectionPhase = ConnectionPhase.IDLE
+                connectionStep = ConnectionStep.NONE
+                connectionStartedAtMs = 0L
+                connectionTargetHost = null
+                connectionTargetPort = CameraDiscovery.DEFAULT_PORT
+                connectionTargetDeviceName = null
                 renderer.resetVideoFrame()
                 stopSessionService()
+                if (!shuttingDown) ensureDiscoveryRunning()
             }
         }
         applyRendererConfig(forceRedraw = true)
-        notifySessionObservers(state)
+        notifySessionObservers(effective)
+        schedulePush()
+    }
+
+    /** P1-1：协议层连接步骤回调（WS/HELLO/PIN/SDP/ICE/DTLS/DATA_CHANNEL/PROTO_HELLO/PREVIEW）。 */
+    override fun onConnectionStep(step: ConnectionStep) {
+        connectionStep = step
+        connectionPhase = when (step) {
+            ConnectionStep.NONE -> connectionPhase
+            ConnectionStep.WS, ConnectionStep.HELLO -> ConnectionPhase.CONNECTING
+            ConnectionStep.PIN -> ConnectionPhase.AUTHENTICATING
+            ConnectionStep.SDP, ConnectionStep.ICE, ConnectionStep.DTLS,
+            ConnectionStep.DATA_CHANNEL, ConnectionStep.PROTO_HELLO, ConnectionStep.PREVIEW -> ConnectionPhase.NEGOTIATING
+        }
+        if (connectionStartedAtMs == 0L) connectionStartedAtMs = SystemClock.elapsedRealtime()
+        diagnostics.info("Session", "connection step=$step phase=$connectionPhase")
+        if (BuildConfig.DEBUG) {
+            Log.i(LOG_TAG_SESSION, "connection step=$step phase=$connectionPhase target=${connectionTargetHost ?: "--"}:$connectionTargetPort")
+        }
         schedulePush()
     }
 
     override fun onCameraStateChanged(state: CameraState, propertyId: Int) {
         cameraState = state
-        // 相机名称在 Hello/属性同步后才有：更新前台服务通知标题
+        // 相机名称在 Hello/属性同步后才有：补齐连接目标/重连卡片的设备名，并更新前台服务通知标题
+        val camName = state.deviceName?.takeIf { it.isNotBlank() } ?: state.modelName?.takeIf { it.isNotBlank() }
+        if (camName != null) {
+            val curName = connectionTargetDeviceName
+            if (curName.isNullOrBlank() || curName == connectionTargetHost) {
+                connectionTargetDeviceName = camName
+                val lc = prefs.lastCamera
+                if (lc != null && lc.host == connectionTargetHost && lc.port == connectionTargetPort &&
+                    (lc.deviceName.isNullOrBlank() || lc.deviceName == lc.host)
+                ) {
+                    prefs.lastCamera = lc.copy(
+                        deviceName = camName,
+                        modelName = lc.modelName?.takeIf { it.isNotBlank() } ?: state.modelName,
+                    )
+                }
+            }
+        }
         if (serviceRunning && !state.deviceName.isNullOrBlank()) {
             val t = pendingTarget
             val title = cameraTitle(t)
@@ -684,6 +1322,12 @@ class SessionController private constructor(
 
     override fun onError(errorCode: Int, message: String) {
         diagnostics.warn("Protocol", "error=$errorCode message=$message")
+        if (errorCode == -101) {
+            val busy = L10n.string(app, "conn.camera_busy")
+            if (lastErrorMessage != busy) ui?.showToast(busy, true)
+            lastErrorMessage = busy
+            return
+        }
         lastErrorMessage = message
         if (errorCode == -100) {
             handlePinAuthFailure(message)
@@ -698,11 +1342,45 @@ class SessionController private constructor(
         }
     }
 
-    override fun onWritePropertyFailed(propertyId: Int, statusCode: Int, reason: String) {
+    /**
+     * P1-14：结构化写失败回调（协议 status=2 越界 / 3 只读 / TTL 超时 / 断开 / 发送失败）。
+     * 记录 status=3 的属性为只读（供扩展面板/参数编辑器置灰），转交 UI 按 errorCode 选文案并回滚；绝不改 sessionState。
+     */
+    override fun onParameterWriteFailed(info: WriteFailureInfo) {
+        lastInfoWriteFailureAtMs = SystemClock.elapsedRealtime()
+        legacyWriteFailToken++
         writeFailCount++
-        diagnostics.warn("Protocol", "write property $propertyId failed status=$statusCode reason=$reason")
-        ui?.notifyParameterWriteFailed(reason)
+        diagnostics.warn(
+            "Protocol",
+            "parameter write failed prop=${info.propertyId} key=${info.paramKey} target=${info.targetValue} " +
+                "range=[${info.rangeMin},${info.rangeMax}] auto=${info.isAuto} code=${info.errorCode} status=${info.statusCode} " +
+                "reason=${info.reason}",
+        )
+        if (info.errorCode == WriteErrorCode.READ_ONLY || info.statusCode == 3) {
+            readOnlyProps = readOnlyProps + info.propertyId
+        }
+        ui?.notifyParameterWriteFailed(info)
         schedulePush()
+    }
+
+    /**
+     * 旧写失败回调（保留兼容）：若同一失败已通过 [onParameterWriteFailed] 上报（80ms 内）则只记日志不重复弹 Toast；
+     * 旧协议实现仅回调本方法时仍按旧路径弹字符串 Toast。绝不修改 sessionState。
+     */
+    override fun onWritePropertyFailed(propertyId: Int, statusCode: Int, reason: String) {
+        diagnostics.warn("Protocol", "write property $propertyId failed status=$statusCode reason=$reason")
+        if (statusCode == 3) {
+            readOnlyProps = readOnlyProps + propertyId
+        }
+        val token = ++legacyWriteFailToken
+        mainHandler.postDelayed({
+            if (token != legacyWriteFailToken) return@postDelayed
+            val now = SystemClock.elapsedRealtime()
+            if (lastInfoWriteFailureAtMs >= 0 && now - lastInfoWriteFailureAtMs < 200L) return@postDelayed
+            writeFailCount++
+            ui?.notifyParameterWriteFailed(reason)
+            schedulePush()
+        }, 80L)
     }
 
     override fun onRecordingCommandFailed(isStart: Boolean, statusCode: Int, reason: String) {
@@ -740,6 +1418,9 @@ class SessionController private constructor(
     override fun onProtocolDiagEvent(message: String) {
         diagnostics.log(DiagLogLevel.INFO, "ProtocolDiag", message)
         if (perfLog.enabled) perfLog.line(message)
+        // 真机取证可观测性：协议诊断事件（[ZOOM] ACTIVE_CAM/CAM_ZOOM、[WRITE]、[READ]、[DIAG_EVT] 等）
+        // 同步输出到 logcat（tag=CineMonitorDiag），避免仅存于 500 行环形日志而难以抓取。
+        if (BuildConfig.DEBUG) Log.i(LOG_TAG_DIAG, message)
     }
 
     // =====================================================================
@@ -763,10 +1444,7 @@ class SessionController private constructor(
     }
 
     override fun onAudioLevels(levels: AudioLevels) {
-        mainHandler.post {
-            audioLevels = levels
-            schedulePush()
-        }
+        // P2-3：不再每包 post 主线程触发整页 render；UI 音频表 15Hz 通过 media.latestAudioLevels() 拉取。
     }
 
     override fun onMediaStats(stats: MediaStats) {
@@ -822,13 +1500,18 @@ class SessionController private constructor(
         discoveredCameras = cameras
         isDiscovering = discovery.isSearching
         localWifiIp = discovery.localWifiIp()
+        tryCompletePendingAutoConnect()
+        syncCurrentTargetFromDiscovery()
         schedulePush()
     }
 
     override fun onDiscoveryError(message: String) {
         diagnostics.warn("Discovery", message)
         isDiscovering = discovery.isSearching
-        ui?.showToast(message, true)
+        // NSD→组播回退属于自动降级提示（已切组播发现仍可正常寻找相机），仅记日志避免冷启动红色 Toast 遮挡连接页标题
+        val fallbackNotice = message.contains("组播") || message.contains("Bonjour", ignoreCase = true) ||
+            message.contains("multicast", ignoreCase = true)
+        if (!fallbackNotice) ui?.showToast(message, true)
         schedulePush()
     }
 
@@ -836,12 +1519,16 @@ class SessionController private constructor(
     // 音量键 / 静音（Activity 硬件按键回调；主线程）
     // =====================================================================
 
-    /** 音量键调节独立监听音量（0..1）；上调时如处于静音则自动取消静音。返回新音量。 */
+    /** 音量键调节独立监听音量（0..1）；音量 > 0 时自动取消静音（契约 §1.2）。返回新音量。 */
     fun adjustMonitorVolume(delta: Float): Float {
+        val wasMuted = prefs.audioMuted
         val next = (prefs.monitorVolume + delta).coerceIn(0f, 1f)
         prefs.monitorVolume = next
         media.setMonitorVolume(next)
-        if (prefs.audioMuted && delta > 0f) {
+        if (wasMuted && !prefs.audioMuted) {
+            media.setAudioMuted(false)
+            diagnostics.info("Audio", "auto-unmuted via volume key (volume=${next})")
+        } else if (wasMuted && delta > 0f && next > 0f) {
             prefs.audioMuted = false
             media.setAudioMuted(false)
         }
@@ -866,11 +1553,198 @@ class SessionController private constructor(
     // 内部实现
     // =====================================================================
 
-    private fun startDiscoveryNow() {
+    private fun ensureDiscoveryRunning() {
         localWifiIp = discovery.localWifiIp()
-        discovery.startDiscovery()
+        if (!discovery.isSearching) {
+            discovery.startDiscovery()
+            diagnostics.info("Discovery", "discovery started (searching=${discovery.isSearching}, localIp=${localWifiIp ?: "--"})")
+        }
         isDiscovering = discovery.isSearching
-        diagnostics.info("Discovery", "startup discovery started (searching=$isDiscovering, localIp=${localWifiIp ?: "--"})")
+    }
+
+    private fun shouldKeepDiscoveryRunning(): Boolean =
+        pendingAutoConnectLast != null ||
+            (sessionState != SessionState.CONNECTED && sessionState != SessionState.PREVIEWING)
+
+    private fun setPendingTarget(target: SessionTarget?) {
+        pendingTarget = target
+        activeTargetManual = target?.manual ?: false
+        activeTargetCameraKey = target?.cameraKey
+        activeTargetDeviceName = target?.deviceName
+    }
+
+    private fun clearPendingPinToSave() {
+        pendingPinToSave = null
+        pendingPinHost = null
+    }
+
+    private fun clearAttemptedPin() {
+        attemptedPinHost = null
+        attemptedPin = null
+    }
+
+    private fun commitPendingPinAfterAuth(host: String) {
+        val pin = pendingPinToSave
+        val pinHost = pendingPinHost
+        clearPendingPinToSave()
+        if (pin.isNullOrBlank() || pinHost.isNullOrBlank()) return
+        if (!pinHost.equals(host, ignoreCase = true)) return
+        pinStore.savePin(host, pin)
+        diagnostics.info("Session", "PIN saved after successful auth for $host")
+    }
+
+    private fun persistLastCameraSource(target: SessionTarget) {
+        val key = target.cameraKey?.takeIf { it.isNotBlank() }
+            ?: if (target.manual) "manual-${target.host.lowercase(Locale.ROOT)}:${target.port}" else null
+        val editor = metaPrefs.edit()
+            .putBoolean(KEY_LAST_CAMERA_MANUAL, target.manual)
+        if (key != null) editor.putString(SharedPrefsLastCameraMemory.KEY_LAST_CAMERA_KEY, key)
+        else editor.remove(SharedPrefsLastCameraMemory.KEY_LAST_CAMERA_KEY)
+        editor.apply()
+    }
+
+    private fun cancelPendingAutoConnect() {
+        pendingAutoConnectDeadline?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoConnectDeadline = null
+        pendingAutoConnectLast = null
+    }
+
+    private fun beginStartupAutoConnect(last: LastCamera) {
+        cancelPendingAutoConnect()
+        val savedKey = metaPrefs.getString(SharedPrefsLastCameraMemory.KEY_LAST_CAMERA_KEY, null)
+        val manualRecord = SessionConnectPolicy.isExplicitManualRecord(
+            metaPrefs.getBoolean(KEY_LAST_CAMERA_MANUAL, false), savedKey,
+        )
+        if (manualRecord) {
+            val target = SessionConnectPolicy.targetForAutoConnect(last, manualRecord = true, savedKey = savedKey, cameras = discoveredCameras)
+            if (target != null) launchAutoConnectForTarget(target)
+            return
+        }
+        val match = SessionConnectPolicy.targetForAutoConnect(last, manualRecord = false, savedKey = savedKey, cameras = discoveredCameras)
+        if (match != null) {
+            launchAutoConnectForTarget(match)
+            return
+        }
+        // 上次是发现来源：必须等发现列表确认同一台相机（拿到最新 SRV 端口/地址）后才自动连接；
+        // 等待期间不进入 CONNECTING，不遮挡用户手动选择其它新发现的相机。
+        pendingAutoConnectLast = last
+        diagnostics.info("Session", "autoConnect deferred: waiting for discovered camera ${last.deviceName ?: last.host}")
+        val deadline = Runnable {
+            if (pendingAutoConnectLast !== last) return@Runnable
+            pendingAutoConnectLast = null
+            pendingAutoConnectDeadline = null
+            diagnostics.info("Session", "autoConnect skipped: last camera not discovered within ${AUTO_CONNECT_DISCOVERY_WAIT_MS}ms")
+            schedulePush()
+        }
+        pendingAutoConnectDeadline = deadline
+        mainHandler.postDelayed(deadline, AUTO_CONNECT_DISCOVERY_WAIT_MS)
+    }
+
+    private fun tryCompletePendingAutoConnect() {
+        val last = pendingAutoConnectLast ?: return
+        if (!prefs.autoConnect || sessionState != SessionState.IDLE) {
+            cancelPendingAutoConnect()
+            return
+        }
+        val savedKey = metaPrefs.getString(SharedPrefsLastCameraMemory.KEY_LAST_CAMERA_KEY, null)
+        val target = SessionConnectPolicy.targetForAutoConnect(
+            last, manualRecord = false, savedKey = savedKey, cameras = discoveredCameras,
+        ) ?: return
+        cancelPendingAutoConnect()
+        launchAutoConnectForTarget(target)
+    }
+
+    private fun launchAutoConnectForTarget(target: SessionTarget) {
+        val pin = pinStore.getPin(target.host)?.takeIf { it.isNotBlank() }
+        if (pin != null) {
+            diagnostics.info("Session", "autoConnect to ${target.host}:${target.port} (manual=${target.manual})")
+            startConnectInternal(
+                target.host, target.port, target.deviceName, target.modelName, pin,
+                savePin = false, auto = true, manual = target.manual, cameraKey = target.cameraKey,
+            )
+        } else {
+            setPendingTarget(target)
+            clearPendingPinToSave()
+            diagnostics.warn("Session", "autoConnect skipped: no saved PIN for ${target.host}")
+            schedulePush()
+        }
+    }
+
+    private fun syncCurrentTargetFromDiscovery() {
+        if (sessionState == SessionState.CONNECTING || sessionState == SessionState.AUTHENTICATING ||
+            sessionState == SessionState.NEGOTIATING
+        ) {
+            return
+        }
+        val t = pendingTarget ?: return
+        if (t.manual) return
+        val updated = SessionConnectPolicy.refreshDiscoveredTarget(t, discoveredCameras)
+        if (updated == t) return
+        setPendingTarget(updated)
+        if (sessionState == SessionState.RECONNECTING && updated.host == t.host && updated.port != t.port) {
+            (protocol as? RemoteControllerEngine)?.onDiscoveredPortChanged(updated.host, updated.port)
+        }
+        connectionTargetHost = updated.host
+        connectionTargetPort = updated.port
+        if (!updated.deviceName.isNullOrBlank()) connectionTargetDeviceName = updated.deviceName
+        val lc = prefs.lastCamera
+        if (lc != null && (lc.host.equals(t.host, true) || lc.host.equals(updated.host, true))) {
+            prefs.lastCamera = lc.copy(host = updated.host, port = updated.port)
+        }
+        diagnostics.info("Session", "target endpoint refreshed ${t.host}:${t.port} -> ${updated.host}:${updated.port}")
+    }
+
+    private fun syncTargetFromConnectingDetail(detail: String?) {
+        val d = detail?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val idx = d.lastIndexOf(':')
+        if (idx <= 0 || idx >= d.length - 1) return
+        val host = d.substring(0, idx).trim()
+        val port = d.substring(idx + 1).toIntOrNull() ?: return
+        if (host.isEmpty() || port !in 1..65535) return
+        val t = pendingTarget ?: return
+        if (t.manual) return
+        if (t.host.equals(host, ignoreCase = true) && t.port == port) return
+        val oldHost = t.host
+        val updated = t.copy(host = host, port = port)
+        setPendingTarget(updated)
+        connectionTargetHost = host
+        connectionTargetPort = port
+        if (!pendingPinToSave.isNullOrBlank() && pendingPinHost.equals(oldHost, ignoreCase = true)) {
+            pendingPinHost = host
+        }
+        val lc = prefs.lastCamera
+        if (lc != null && (lc.host.equals(oldHost, ignoreCase = true) || lc.host.equals(host, ignoreCase = true))) {
+            prefs.lastCamera = lc.copy(host = host, port = port)
+        }
+    }
+
+    private fun resolveReconnectEndpoint(host: String, currentPort: Int): Pair<String, Int>? {
+        if (activeTargetManual) return null
+        val match = SessionConnectPolicy.matchDiscoveredTarget(
+            host, activeTargetCameraKey, activeTargetDeviceName, discoveredCameras, includeManual = false,
+        ) ?: return null
+        val port = if (match.port > 0) match.port else currentPort
+        if (port !in 1..65535) return null
+        return match.host to port
+    }
+
+    private fun abortAutomaticAttemptForUser() {
+        clearConnectingState(clearTarget = false)
+        clearPendingPinToSave()
+        clearAttemptedPin()
+        pendingCancelToIdle = false
+        previewRequestedForCurrentSession = false
+        reconnectAttempt = 0
+        lastErrorMessage = null
+        currentConnectIsAuto = false
+        ignoreNextDisconnectedFromAbort = true
+        sessionState = SessionState.IDLE
+        sessionDetail = null
+        protocol.disconnect(clean = true)
+        stopSessionService()
+        renderer.resetVideoFrame()
+        applyRendererConfig(forceRedraw = true)
+        notifySessionObservers(SessionState.IDLE)
     }
 
     private fun startConnectInternal(
@@ -881,34 +1755,208 @@ class SessionController private constructor(
         pin: String?,
         savePin: Boolean,
         auto: Boolean,
+        manual: Boolean = true,
+        cameraKey: String? = null,
     ) {
         val h = host.trim()
         if (h.isEmpty()) return
         val p = if (port > 0) port else CameraDiscovery.DEFAULT_PORT
-        pendingTarget = PendingTarget(h, p, deviceName, modelName)
-        val resolvedPin = pin?.takeIf { it.isNotBlank() } ?: pinStore.getPin(h)
+        if (!auto) cancelPendingAutoConnect()
+        // P1-1 幂等：用户发起的连接中忽略重复 Connect；但用户主动选择新目标时可抢占自动连接，避免离线上次设备挡住选择。
+        val connectingBusy = pendingConnecting || sessionState == SessionState.CONNECTING ||
+            sessionState == SessionState.AUTHENTICATING || sessionState == SessionState.NEGOTIATING
+        if (connectingBusy) {
+            if (auto || !currentConnectIsAuto) {
+                diagnostics.info("Session", "connect ignored (already connecting state=$sessionState pending=$pendingConnecting) -> $h:$p")
+                return
+            }
+            diagnostics.info("Session", "user connect supersedes automatic attempt -> $h:$p")
+            abortAutomaticAttemptForUser()
+        }
+        val target = SessionTarget(
+            host = h,
+            port = p,
+            deviceName = deviceName,
+            modelName = modelName,
+            manual = manual,
+            cameraKey = cameraKey?.takeIf { it.isNotBlank() },
+        )
+        setPendingTarget(target)
+        val suppliedPin = pin?.takeIf { it.isNotBlank() }
+        val existingPin = pinStore.getPin(h)
+        val resolvedPin = SessionCredentialPolicy.resolvePin(suppliedPin, existingPin)
         if (resolvedPin == null) {
-            ui?.showPinPrompt(h, p, deviceName, null)
+            clearPendingPinToSave()
+            clearAttemptedPin()
+            currentConnectIsAuto = false
+            if (!auto) ui?.showPinPrompt(h, p, deviceName, null)
+            schedulePush()
             return
         }
-        if (savePin && !pin.isNullOrBlank()) pinStore.savePin(h, resolvedPin)
+        // 新 PIN 仅在内存暂存，待认证成功（CONNECTED）后再落盘。
+        clearPendingPinToSave()
+        if (SessionCredentialPolicy.shouldPersistAfterAuth(savePin, suppliedPin)) {
+            pendingPinToSave = resolvedPin
+            pendingPinHost = h
+        }
+        attemptedPinHost = h
+        attemptedPin = resolvedPin
         lastErrorMessage = null
+        pendingCancelToIdle = false
+        pendingTimeoutToError = false
         previewRequestedForCurrentSession = false
         reconnectAttempt = 0
+        currentConnectIsAuto = auto
+        readOnlyProps = emptySet()
+        connectionTargetHost = h
+        connectionTargetPort = p
+        connectionTargetDeviceName = deviceName
+        connectionStartedAtMs = SystemClock.elapsedRealtime()
+        connectionStep = ConnectionStep.WS
+        connectionPhase = ConnectionPhase.CONNECTING
+        pendingConnecting = true
+        val token = ++connectToken
+        retriedMissingStream = false
+        scheduleConnectTimeout(token, h, p)
         protocol.autoReconnect = prefs.autoReconnect
         protocol.previewProfile = prefs.previewProfile
         renderer.resetVideoFrame()
-        diagnostics.info("Session", "connect -> $h:$p (auto=$auto, savedPin=${pinStore.hasPin(h)})")
+        ensureDiscoveryRunning()
+        diagnostics.info(
+            "Session",
+            "connect -> $h:$p (auto=$auto, manual=$manual, savedPin=${pinStore.hasPin(h)}, timeoutMs=${CmMotion.CONNECT_TIMEOUT_MS})",
+        )
         protocol.connect(ConnectionRequest(host = h, port = p, pin = resolvedPin, deviceName = deviceName, modelName = modelName))
+        schedulePush()
+    }
+
+    // ---- P1-1 连接阶段 / 超时 / 取消 ----
+
+    private fun scheduleConnectTimeout(token: Int, host: String, port: Int) {
+        cancelConnectTimeout()
+        // mDNS may publish after the 14s retry. Leave room for the 29s attempt.
+        val timeoutMs = if (pendingTarget?.manual == false) 35_000L else CmMotion.CONNECT_TIMEOUT_MS
+        val runnable = Runnable {
+            if (token != connectToken || !pendingConnecting) return@Runnable
+            if (sessionState == SessionState.CONNECTED || sessionState == SessionState.PREVIEWING ||
+                sessionState == SessionState.IDLE
+            ) return@Runnable
+            val msg = lastErrorMessage?.takeIf { it == L10n.string(app, "conn.camera_busy") } ?: L10n.string(app, "conn.timeout")
+            diagnostics.warn(
+                "Session",
+                "connect timeout after ${timeoutMs}ms ($host:$port step=$connectionStep state=$sessionState)",
+            )
+            pendingConnecting = false
+            connectTimeoutRunnable = null
+            clearPendingPinToSave()
+            clearAttemptedPin()
+            currentConnectIsAuto = false
+            connectionPhase = ConnectionPhase.ERROR
+            connectionStartedAtMs = 0L // 保持最后步骤 connectionStep（契约 P1-1）
+            lastErrorMessage = msg
+            pendingTimeoutToError = true
+            mainHandler.postDelayed({ pendingTimeoutToError = false }, 1500L)
+            sessionState = SessionState.ERROR
+            sessionDetail = msg
+            reconnectAttempt = 0
+            protocol.disconnect(clean = true)
+            stopSessionService()
+            renderer.resetVideoFrame()
+            notifyConnectionFailed(msg)
+            applyRendererConfig(forceRedraw = true)
+            notifySessionObservers(SessionState.ERROR)
+            schedulePush()
+        }
+        connectTimeoutRunnable = runnable
+        mainHandler.postDelayed(runnable, timeoutMs)
+    }
+
+    private fun cancelConnectTimeout() {
+        connectTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        connectTimeoutRunnable = null
+    }
+
+    private fun clearConnectingState(clearTarget: Boolean = true) {
+        cancelConnectTimeout()
+        connectToken++
+        pendingConnecting = false
+        pendingCancelToIdle = false
+        pendingTimeoutToError = false
+        connectionPhase = ConnectionPhase.IDLE
+        connectionStep = ConnectionStep.NONE
+        connectionStartedAtMs = 0L
+        if (clearTarget) {
+            connectionTargetHost = null
+            connectionTargetPort = CameraDiscovery.DEFAULT_PORT
+            connectionTargetDeviceName = null
+        }
+    }
+
+    /** 连接取消（P1-1 CancelConnect）：取消定时器、清 pending、clean disconnect、回 IDLE、Toast conn.cancelled。 */
+    private fun cancelConnecting() {
+        diagnostics.info("Session", "user cancelled connect (state=$sessionState step=$connectionStep)")
+        clearConnectingState()
+        cancelPendingAutoConnect()
+        clearPendingPinToSave()
+        clearAttemptedPin()
+        setPendingTarget(null)
+        currentConnectIsAuto = false
+        lastErrorMessage = null
+        lastErrorToastMsg = null
+        previewRequestedForCurrentSession = false
+        reconnectAttempt = 0
+        pendingCancelToIdle = true
+        mainHandler.postDelayed({ pendingCancelToIdle = false }, 1500L)
+        sessionState = SessionState.IDLE
+        sessionDetail = null
+        renderer.resetVideoFrame()
+        protocol.disconnect(clean = true)
+        stopSessionService()
+        ui?.showToast(L10n.string(app, "conn.cancelled"), false)
+        applyRendererConfig(forceRedraw = true)
+        notifySessionObservers(SessionState.IDLE)
+        schedulePush()
+    }
+
+    /** 用户主动断开（P1-1：回 IDLE，不动连接页）。 */
+    private fun disconnectUser() {
+        diagnostics.info("Session", "user requested disconnect (state=$sessionState)")
+        clearConnectingState()
+        cancelPendingAutoConnect()
+        clearPendingPinToSave()
+        clearAttemptedPin()
+        currentConnectIsAuto = false
+        pendingCancelToIdle = true
+        mainHandler.postDelayed({ pendingCancelToIdle = false }, 1500L)
+        previewRequestedForCurrentSession = false
+        lastErrorMessage = null
+        sessionState = SessionState.IDLE
+        sessionDetail = null
+        renderer.resetVideoFrame()
+        protocol.disconnect(clean = true)
+        stopSessionService()
+        applyRendererConfig(forceRedraw = true)
+        notifySessionObservers(SessionState.IDLE)
+        schedulePush()
+    }
+
+    private fun pageSizeBytes(): Long = try {
+        Os.sysconf(OsConstants._SC_PAGESIZE)
+    } catch (_: Throwable) {
+        0L
     }
 
     private fun isSignalLost(): Boolean = sessionState == SessionState.RECONNECTING
 
-    private fun effectiveRenderConfig(): RenderConfig = renderConfig.copy(
-        isRecording = cameraState.isRecording,
-        isSignalLost = isSignalLost(),
-        isFullRangeYuv = false,
-    )
+    private fun effectiveRenderConfig(): RenderConfig {
+        // P1-9：纯模式使用 clean 配置副本（关闭峰值/斑马/伪色/画幅/辅助线/示波器；保留 LUT/transform/zoom/pan）。
+        val base = if (cleanFeedActive) RenderMath.cleanConfig(renderConfig) else renderConfig
+        return base.copy(
+            isRecording = cameraState.isRecording,
+            isSignalLost = isSignalLost(),
+            isFullRangeYuv = false,
+        )
+    }
 
     private fun applyRendererConfig(forceRedraw: Boolean) {
         val cfg = effectiveRenderConfig()
@@ -919,7 +1967,7 @@ class SessionController private constructor(
         renderer.renderCurrentFrame()
     }
 
-    private fun cameraTitle(t: PendingTarget?): String {
+    private fun cameraTitle(t: SessionTarget?): String {
         val name = cameraState.slateName?.takeIf { it.isNotBlank() }
             ?: t?.deviceName?.takeIf { it.isNotBlank() }
             ?: cameraState.deviceName?.takeIf { it.isNotBlank() }
@@ -932,7 +1980,12 @@ class SessionController private constructor(
     private fun startSessionService(title: String) {
         lastServiceTitle = title
         serviceRunning = true
-        CameraSessionService.start(app, title)
+        val ok = CameraSessionService.start(app, title)
+        if (!ok && !lastServiceStartWarned) {
+            lastServiceStartWarned = true
+            diagnostics.warn("Service", "startForegroundService failed (background restriction/permission?); monitoring continues in Activity")
+            ui?.showToast(L10n.string(app, "x_fgs_failed"), true)
+        }
     }
 
     private fun stopSessionService() {
@@ -950,15 +2003,18 @@ class SessionController private constructor(
 
     /** PIN 认证失败（-100）：协议最终状态 ERROR("PIN 认证失败") 与 onError(-100) 可能先后到达，去重只提示一次。 */
     private fun handlePinAuthFailure(message: String) {
+        clearPendingPinToSave()
         val now = SystemClock.elapsedRealtime()
-        if (now - lastPinFailNotifyMs < 1500L) return
+        if (lastPinFailNotifyMs != 0L && now - lastPinFailNotifyMs < 1500L) return
         lastPinFailNotifyMs = now
-        val host = pendingTarget?.host ?: prefs.lastCamera?.host
+        val host = attemptedPinHost ?: pendingTarget?.host ?: prefs.lastCamera?.host
         if (host != null) {
-            // 清除已保存的错误 PIN，避免自动连接/重试反复使用错误凭据（Android 侧安全改进，iPad 保留旧 PIN）
-            val had = pinStore.hasPin(host)
-            pinStore.deletePin(host)
-            diagnostics.warn("Session", "PIN auth failed for $host (clearedSavedPin=$had)")
+            // 只清除本次确实使用且被拒的已存 PIN；用户临时输入的新 PIN 认证失败时，
+            // 不能删除 PinStore 里原本可能仍然有效的旧凭据。
+            val saved = pinStore.getPin(host)
+            val cleared = SessionCredentialPolicy.shouldDeleteStoredOnAuthFailure(saved, attemptedPin)
+            if (cleared) pinStore.deletePin(host)
+            diagnostics.warn("Session", "PIN auth failed for $host (clearedSavedPin=$cleared)")
         }
         ui?.notifyPinAuthFailed(message)
         schedulePush()
@@ -1104,16 +2160,80 @@ class SessionController private constructor(
         val rs = renderer.stats()
         val base = diagnostics.currentSnapshot()
         val t = pendingTarget
+        val pageBytes = pageSizeBytes()
+        val is16kPage = pageBytes >= 16384L
+        val effectiveCodec = if (ms.activeVideoCodec != MediaVideoCodec.UNKNOWN) {
+            ms.activeVideoCodec
+        } else {
+            ms.supportedVideoCodecs.firstOrNull() ?: MediaVideoCodec.UNKNOWN
+        }
+        val videoCodec = MediaTelemetryMath.videoCodecDisplayText(effectiveCodec, ms.videoProfile)
+        val supportedCodecs: List<String> = if (ms.supportedVideoCodecs.isNotEmpty()) {
+            ms.supportedVideoCodecs.map { MediaTelemetryMath.videoCodecDisplayText(it, ms.videoProfile) }.distinct()
+        } else {
+            cameraState.supportedVideoCodecs.map {
+                when (it) {
+                    RemoteVideoCodec.H264 -> "H.264"
+                    RemoteVideoCodec.UNSPECIFIED -> "--"
+                    else -> "HEVC"
+                }
+            }.distinct()
+        }
+        val audioCh = if (ms.audioChannels > 0) ms.audioChannels else cameraState.audioChannels
+        val audioSr = if (ms.audioSampleRate > 0) ms.audioSampleRate else 48000
+        val audioCodec = ms.audioCodecName.ifBlank { "Opus" }
+        val decoderName = ms.decoderName
+        val decodeBackend = ms.decodeBackend
+        val colorText = MediaTelemetryMath.colorSpaceDisplayText(cameraState.colorSpace)
+        val backPath = if (Build.VERSION.SDK_INT >= 33) "OnBackInvokedDispatcher(API33+)" else "onBackPressed(legacy)"
+        val capabilities = buildString {
+            append("insets=").append(if (Build.VERSION.SDK_INT >= 30) "API30+" else "systemWindowInsets")
+            append(";back=").append(if (Build.VERSION.SDK_INT >= 33) "API33+" else "legacy")
+            append(";page=").append(if (is16kPage) "16K" else "4K")
+            append(";localNetwork=NSD")
+            append(";insetsRaw=").append(MonitorActivity.lastInsetsSummary.ifBlank { "0,0,0,0" })
+        }
+        val codecPath = if (effectiveCodec == MediaVideoCodec.UNKNOWN) "" else {
+            "$videoCodec (${decoderName.ifBlank { "MediaCodec" }}) + $audioCodec ${audioSr / 1000}kHz ${audioCh}ch"
+        }
         val snap: DiagnosticSnapshot = base.copy(
             protocolPath = "Blackmagic Remote v5.0 (WS + WebRTC)",
-            codecPath = when (ms.activeVideoCodec) {
-                MediaVideoCodec.HEVC -> "HEVC Main (MediaCodec) + Opus 48kHz Stereo"
-                MediaVideoCodec.H264 -> "H.264 (MediaCodec) + Opus 48kHz Stereo"
-                MediaVideoCodec.UNKNOWN -> ""
-            },
+            codecPath = codecPath,
             cameraName = cameraState.deviceName ?: cameraState.slateName ?: t?.deviceName ?: "--",
             cameraHost = t?.host ?: prefs.lastCamera?.host ?: "--",
             sessionStateText = sessionStateLabel(sessionState),
+
+            // ---- P2-1 / §3 遥测新字段 ----
+            cameraModel = cameraState.modelName ?: "",
+            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            videoCodec = videoCodec,
+            decodeBackend = decodeBackend,
+            videoDecoderName = decoderName,
+            videoDecoderSoftware = decodeBackend == DecodeBackend.SOFT,
+            videoDecoderHardwareAccelerated = decodeBackend == DecodeBackend.HARD,
+            videoProfile = ms.videoProfile,
+            audioCodecName = audioCodec,
+            audioSampleRate = audioSr,
+            audioChannels = audioCh,
+            supportedVideoCodecs = supportedCodecs,
+            colorSpace = cameraState.colorSpace,
+            colorSpaceText = colorText,
+            isOpenGate = cameraState.isOpenGate,
+
+            // ---- P1-15 平台自检 ----
+            osVersion = Build.VERSION.RELEASE ?: "",
+            osBuild = Build.DISPLAY ?: "",
+            deviceModel = Build.MODEL ?: "",
+            sdkInt = Build.VERSION.SDK_INT,
+            pageSizeBytes = pageBytes.toInt(),
+            is16KbPageDevice = is16kPage,
+            targetSdk = BuildConfig.TARGET_SDK,
+            backNavigationPath = backPath,
+            foregroundServiceMode = CameraSessionService.foregroundMode,
+            lifecyclePath = "Legacy Activity + OnBackInvokedDispatcher(onBackPressed)",
+            safeAreaActive = MonitorActivity.lastSafeAreaActive,
+            capabilities = capabilities,
+
             videoWidth = if (ms.videoWidth > 0) ms.videoWidth else cameraState.videoWidth,
             videoHeight = if (ms.videoHeight > 0) ms.videoHeight else cameraState.videoHeight,
             effectiveFps = ms.videoFps,
@@ -1201,7 +2321,8 @@ class SessionController private constructor(
                 md.auCount, avgAu, md.maxAuBytes, md.maxPending, md.lastSsrc, md.lastSeq, md.lastVideoPt,
             )
             perfLog.line(diag)
-            diagnostics.info("Diag", diag)
+            // 1Hz 的 [DIAG] 分桶行只落 perf 文件（cmd 诊断开启时），不再灌入 500 条诊断环形日志，
+            // 避免把 [ZOOM]/[WRITE] 等关键事件在约 1 分钟内覆盖掉（真机取证可观测性修复）。
         } catch (_: Throwable) {
         }
     }
@@ -1226,6 +2347,13 @@ class SessionController private constructor(
         diagnosticLogLines = logLines,
         appVersionName = BuildConfig.VERSION_NAME,
         nativeEngineVersion = nativeEngineVersion,
+        connectionPhase = connectionPhase,
+        connectionStep = connectionStep,
+        connectionTargetHost = connectionTargetHost,
+        connectionTargetPort = connectionTargetPort,
+        connectionTargetDeviceName = connectionTargetDeviceName,
+        connectionStartedAtMs = connectionStartedAtMs,
+        readOnlyProps = readOnlyProps,
     )
 
     private fun schedulePush() {
@@ -1243,7 +2371,7 @@ class SessionController private constructor(
     /**
      * 进程退出钩子（`Runtime.addShutdownHook` / SIGTERM 尽力而为路径；对齐 iPad AppDelegate SIGTERM 处理）。
      * 可在任意线程调用：停止发现 → 若调试自动录制在录则停录 → `protocol.disconnect(clean=true)`
-     * （DisconnectEvent → 150ms → 关 DC → 100ms → 关 PC）→ 等待 350ms → 释放 GPU/媒体/协议。
+     * （按相机保留信令或 DC 发送窗口）→ 仅退出线程等待清理 → 释放 GPU/媒体/协议。
      * **不清理** `lastCamera` / PIN / 偏好（保留可重连状态）。
      */
     fun shutdownCleanlyForProcessExit() {
@@ -1277,9 +2405,9 @@ class SessionController private constructor(
             CameraSessionService.stop(app)
         } catch (_: Throwable) {
         }
-        // 给协议层 150ms 关 DC + 100ms 关 PC 的时间窗
+        // 仅在 JVM shutdown hook 等待最长 3.2 秒的协议清理及调度余量
         try {
-            Thread.sleep(350L)
+            Thread.sleep(3550L)
         } catch (_: Throwable) {
         }
         try {
@@ -1329,6 +2457,9 @@ class SessionController private constructor(
     }
 
     companion object {
+        private const val LOG_TAG_DIAG = "CineMonitorDiag"
+        private const val LOG_TAG_SESSION = "CineMonitorSession"
+
         @Volatile
         private var instance: SessionController? = null
 

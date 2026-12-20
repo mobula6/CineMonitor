@@ -38,6 +38,7 @@ typedef struct {
     uint64_t mediaQueueSamples;
     double   mediaQueueWaitAvgMs;
     double   mediaQueueWaitMaxMs;
+    double   videoArrivalGapMaxMs;
     uint32_t lastSsrc;
     int      lastSeq;
     int      lastVideoPt;

@@ -46,6 +46,8 @@ class StubMediaEngine(
 
     override fun currentStats(): MediaStats = MediaStats.EMPTY
 
+    override fun latestAudioLevels(): AudioLevels = AudioLevels.SILENCE
+
     override fun consumeMediaDiagSnapshot(): MediaDiagSnapshot = MediaDiagSnapshot()
 
     override fun release() = Unit

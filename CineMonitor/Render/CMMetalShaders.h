@@ -13,24 +13,32 @@
 #import <simd/simd.h>
 
 // Shared uniform layout between Objective-C and MSL 1.2 (iOS 10.3 simd types)
+// Total size 160 bytes, 16-byte aligned; offsets must stay identical to the MSL
+// struct declared inside kCMMonitorMetalShaderSource (verified by
+// tools/test_render_anim.m).
 typedef struct {
-    matrix_float4x4 uvTransform;   // Rotation, mirror, flip, zoom, pan, aspect fit
-    vector_float3 peakingColor;
-    float peakingThreshold;
+    matrix_float4x4 uvTransform;   // Rotation, mirror, flip, zoom, pan, aspect fit (0..63)
+    vector_float3 peakingColor;    // 64..79
+    float peakingThreshold;        // 80
 
-    float zebraHighThreshold;
-    float zebraMidThreshold;
-    float frameMatteOpacity;
-    float targetAspectRatio;       // 0 if disabled
+    float zebraHighThreshold;      // 84
+    float zebraMidThreshold;       // 88
+    float frameMatteOpacity;       // 92
+    float targetAspectRatio;       // 96 0 if disabled
 
-    float viewportAspectRatio;     // e.g. 16.0 / 9.0
-    float lutSize;                 // e.g. 33.0, 0 if no LUT loaded
-    uint32_t flags;                // Bitmask of CMShaderFlags
-    uint32_t frameCounter;         // Animated zebra phase
+    float viewportAspectRatio;     // 100 e.g. 16.0 / 9.0
+    float lutSize;                 // 104 e.g. 33.0, 0 if no LUT loaded
+    uint32_t flags;                // 108 Bitmask of CMShaderFlags
+    uint32_t frameCounter;         // 112 Animated zebra phase
 
-    vector_float2 texelSize;       // 1.0 / videoWidth, 1.0 / videoHeight
-    uint32_t pixelFormat;          // 0 = NV12 (2-plane), 1 = YUV420P (3-plane R8Unorm)
-    uint32_t padding;
+    vector_float2 texelSize;       // 120 (8-byte aligned) 1.0 / videoWidth, 1.0 / videoHeight
+    uint32_t pixelFormat;          // 128 0 = NV12 (2-plane), 1 = YUV420P (3-plane R8Unorm)
+
+    // P2-2 shader mix / reveal animation uniforms (contract §7 P2-2), offsets 132..147
+    float peakingMix;              // 132 0..1 animated peaking strength (target = cfg.peakingMix)
+    float reveal;                  // 136 0..1 center radial reveal
+    float falseColorMix;           // 140 0..1 false color fade
+    float zebraMix;                // 144 0..1 zebra fade
 } CMRenderUniforms;
 
 typedef NS_OPTIONS(uint32_t, CMShaderFlags) {
@@ -63,7 +71,10 @@ static NSString * const kCMMonitorMetalShaderSource = @""
 "    uint frameCounter;\n"
 "    float2 texelSize;\n"
 "    uint pixelFormat;\n"
-"    uint padding;\n"
+"    float peakingMix;\n"
+"    float reveal;\n"
+"    float falseColorMix;\n"
+"    float zebraMix;\n"
 "};\n"
 "\n"
 "constant uint FLAG_HAS_VIDEO    = 1u << 0;\n"
@@ -194,23 +205,30 @@ static NSString * const kCMMonitorMetalShaderSource = @""
 "    // Step 3: Rec.709 Luma\n"
 "    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));\n"
 "\n"
-"    // Step 4: False Color (overrides zebra)\n"
+"    // P2-2 radial reveal mask: center dist=0 -> corners dist=1\n"
+"    float2 centeredUV = in.screenUV - 0.5;\n"
+"    float revealDist = length(centeredUV) / 0.70710678;\n"
+"    float revealMask = clamp((u.reveal * 1.35 - revealDist) * 10.0, 0.0, 1.0);\n"
+"\n"
+"    // Step 4: False Color (overrides zebra; 160ms mix fade from center reveal)\n"
 "    if ((u.flags & FLAG_FALSE_COLOR) != 0) {\n"
-"        rgb = cm_false_color(luma);\n"
+"        float3 fc = cm_false_color(luma);\n"
+"        rgb = mix(rgb, fc, clamp(u.falseColorMix, 0.0, 1.0) * revealMask);\n"
 "    } else {\n"
-"        // Step 5: Zebra stripes\n"
+"        // Step 5: Zebra stripes (high + optional mid/skin tone; 160ms mix fade)\n"
 "        bool hitHigh = ((u.flags & FLAG_ZEBRA_HIGH) != 0) && (luma >= u.zebraHighThreshold);\n"
 "        bool hitMid  = ((u.flags & FLAG_ZEBRA_MID)  != 0) && (abs(luma - u.zebraMidThreshold) <= 0.025);\n"
 "        if (hitHigh || hitMid) {\n"
 "            int coord = int(in.position.x + in.position.y) + int(u.frameCounter & 15u);\n"
 "            int stripe = coord & 15;\n"
 "            if (stripe < 5) {\n"
-"                rgb = hitHigh ? mix(rgb, float3(0.04), 0.82) : mix(rgb, float3(0.95, 0.85, 0.2), 0.65);\n"
+"                float3 stripeResult = hitHigh ? mix(rgb, float3(0.04), 0.82) : mix(rgb, float3(0.95, 0.85, 0.2), 0.65);\n"
+"                rgb = mix(rgb, stripeResult, clamp(u.zebraMix, 0.0, 1.0) * revealMask);\n"
 "            }\n"
 "        }\n"
 "    }\n"
 "\n"
-"    // Step 6: Focus Peaking (8-tap Sobel on raw Y channel)\n"
+"    // Step 6: Focus Peaking (8-tap Sobel on raw Y channel; P2-2 mix + radial reveal)\n"
 "    if ((u.flags & FLAG_PEAKING) != 0 && hasVideo) {\n"
 "        float2 t = u.texelSize;\n"
 "        float tl = yTex.sample(linSampler, uv + float2(-t.x, -t.y)).r;\n"
@@ -224,12 +242,13 @@ static NSString * const kCMMonitorMetalShaderSource = @""
 "        float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;\n"
 "        float gy = -tl - 2.0 * tm - tr + bl + 2.0 * bm + br;\n"
 "        float edge = abs(gx) + abs(gy);\n"
+"        float pMix = clamp(u.peakingMix, 0.0, 1.0);\n"
 "        if ((u.flags & FLAG_PEAKING_MONO) != 0) {\n"
-"            rgb = float3(luma * 0.42);\n"
+"            rgb = mix(rgb, float3(luma * 0.42), pMix);\n"
 "        }\n"
 "        if (edge > u.peakingThreshold) {\n"
 "            float strength = clamp((edge - u.peakingThreshold) * 3.0, 0.0, 1.0);\n"
-"            rgb = mix(rgb, u.peakingColor, strength);\n"
+"            rgb = mix(rgb, u.peakingColor, strength * pMix * revealMask);\n"
 "        }\n"
 "    }\n"
 "\n"

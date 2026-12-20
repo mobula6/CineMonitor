@@ -200,36 +200,35 @@
             break;
         }
         case CMVectorIconControlRail: {
-            // Vertical sidebar with slider ticks
-            CGRect box = CGRectInset(CGRectMake(0, 0, w, h), pad + 0.5, pad + 2.0);
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:box];
-            CGFloat splitX = box.origin.x + box.size.width * 0.62;
-            [p moveToPoint:CGPointMake(splitX, box.origin.y)];
-            [p addLineToPoint:CGPointMake(splitX, CGRectGetMaxY(box))];
-            [p moveToPoint:CGPointMake(splitX + 2.5, box.origin.y + 4)];
-            [p addLineToPoint:CGPointMake(CGRectGetMaxX(box) - 2.5, box.origin.y + 4)];
-            [p moveToPoint:CGPointMake(splitX + 2.5, CGRectGetMidY(box))];
-            [p addLineToPoint:CGPointMake(CGRectGetMaxX(box) - 2.5, CGRectGetMidY(box))];
-            [p moveToPoint:CGPointMake(splitX + 2.5, CGRectGetMaxY(box) - 4)];
-            [p addLineToPoint:CGPointMake(CGRectGetMaxX(box) - 2.5, CGRectGetMaxY(box) - 4)];
-            p.lineWidth = 1.4;
+            UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(2,3,20,18) cornerRadius:2];
+            [p moveToPoint:CGPointMake(13,3)];
+            [p addLineToPoint:CGPointMake(13,21)];
+            for (NSInteger y=8; y<=16; y+=4) {
+                [p moveToPoint:CGPointMake(16,y)];
+                [p addLineToPoint:CGPointMake(19,y)];
+            }
+            p.lineWidth = 1.6;
             [p stroke];
             break;
         }
         case CMVectorIconSettings: {
-            CGPoint c = CGPointMake(w * 0.5, h * 0.5);
-            CGFloat rOuter = MIN(w, h) * 0.34;
-            CGFloat rInner = MIN(w, h) * 0.16;
-            UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:c radius:rOuter startAngle:0 endAngle:M_PI * 2 clockwise:YES];
-            [p moveToPoint:CGPointMake(c.x + rInner, c.y)];
-            [p addArcWithCenter:c radius:rInner startAngle:0 endAngle:M_PI * 2 clockwise:YES];
-            for (int i = 0; i < 6; i++) {
-                CGFloat ang = i * M_PI / 3.0;
-                [p moveToPoint:CGPointMake(c.x + cos(ang) * rOuter, c.y + sin(ang) * rOuter)];
-                [p addLineToPoint:CGPointMake(c.x + cos(ang) * (rOuter + 2.5), c.y + sin(ang) * (rOuter + 2.5))];
+            // Eight short teeth with rounded joins, on the same 24pt grid as the link.
+            CGFloat unit = MIN(w,h);
+            UIBezierPath *ring = [UIBezierPath bezierPath];
+            for (int i=0; i<8; i++) {
+                const CGFloat offsets[] = {-.39, -.20, -.12, .12, .20};
+                const CGFloat radii[] = {.344, .344, .433, .433, .344};
+                for (int j=0; j<5; j++) {
+                    CGFloat a = i*M_PI_4+offsets[j];
+                    CGPoint q = CGPointMake(w/2+cos(a)*unit*radii[j], h/2+sin(a)*unit*radii[j]);
+                    if (i == 0 && j == 0) [ring moveToPoint:q]; else [ring addLineToPoint:q];
+                }
             }
-            p.lineWidth = 1.5;
-            [p stroke];
+            [ring closePath];
+            [ring appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*.355,h*.355,w*.29,h*.29)]];
+            ring.lineJoinStyle = kCGLineJoinRound;
+            ring.lineWidth = 1.65;
+            [ring stroke];
             break;
         }
         case CMVectorIconAudioOn:
@@ -265,38 +264,40 @@
             break;
         }
         case CMVectorIconBattery: {
-            CGRect body = CGRectMake(pad, h * 0.26, w - pad * 2 - 2.5, h * 0.48);
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:body];
-            p.lineWidth = 1.3;
-            [p stroke];
-            UIRectFill(CGRectMake(CGRectGetMaxX(body) + 0.5, h * 0.38, 2.0, h * 0.24));
+            UIBezierPath *shell = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1,h*.25,w-5,h*.5) cornerRadius:2.7];
+            shell.lineWidth = 1.55;
+            [shell stroke];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(w-2,h*.4,1.8,h*.2) cornerRadius:.9] fill];
             break;
         }
         case CMVectorIconStorage: {
-            CGRect body = CGRectMake(pad + 1, h * 0.24, w - pad * 2 - 2, h * 0.52);
-            UIBezierPath *p = [UIBezierPath bezierPathWithRect:body];
-            [p moveToPoint:CGPointMake(body.origin.x + 3, CGRectGetMaxY(body) - 3)];
-            [p addLineToPoint:CGPointMake(CGRectGetMaxX(body) - 3, CGRectGetMaxY(body) - 3)];
-            p.lineWidth = 1.3;
+            UIBezierPath *p = [UIBezierPath bezierPath];
+            [p moveToPoint:CGPointMake(w*.19,h*.34)];
+            [p addLineToPoint:CGPointMake(w*.42,h*.11)];
+            [p addLineToPoint:CGPointMake(w*.81,h*.11)];
+            [p addLineToPoint:CGPointMake(w*.81,h*.89)];
+            [p addLineToPoint:CGPointMake(w*.19,h*.89)];
+            [p closePath];
+            [p moveToPoint:CGPointMake(w*.36,h*.68)];
+            [p addLineToPoint:CGPointMake(w*.64,h*.68)];
+            p.lineJoinStyle = kCGLineJoinRound;
+            p.lineCapStyle = kCGLineCapRound;
+            p.lineWidth = 1.65;
             [p stroke];
             break;
         }
         case CMVectorIconLink: {
-            UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:CGPointMake(w * 0.5, h * 0.72)
-                                                             radius:w * 0.38
-                                                         startAngle:-M_PI * 0.78
-                                                           endAngle:-M_PI * 0.22
-                                                          clockwise:YES];
-            [p moveToPoint:CGPointMake(w * 0.5 - w * 0.22 * cos(M_PI * 0.22), h * 0.72 - w * 0.22 * sin(M_PI * 0.22))];
-            [p addArcWithCenter:CGPointMake(w * 0.5, h * 0.72)
-                         radius:w * 0.22
-                     startAngle:-M_PI * 0.78
-                       endAngle:-M_PI * 0.22
-                      clockwise:YES];
-            p.lineWidth = 1.5;
-            [p stroke];
-            UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(w * 0.5 - 1.5, h * 0.70, 3, 3)];
-            [dot fill];
+            // The centroid of the arcs sits above their bounding box center.
+            CGPoint origin = CGPointMake(w*.5,h*.83);
+            for (int i=0;i<3;i++) {
+                CGFloat radius = w*(.625-i*.165);
+                UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:origin radius:radius
+                    startAngle:-M_PI*.747 endAngle:-M_PI*.253 clockwise:YES];
+                arc.lineWidth = 1.85;
+                arc.lineCapStyle = kCGLineCapRound;
+                [arc stroke];
+            }
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*.5-1.85,h*.72,3.7,3.7)] fill];
             break;
         }
         case CMVectorIconLock: {

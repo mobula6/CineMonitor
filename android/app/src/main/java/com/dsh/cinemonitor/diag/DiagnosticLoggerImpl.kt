@@ -2,6 +2,8 @@ package com.dsh.cinemonitor.diag
 
 import android.content.Context
 import android.os.SystemClock
+import com.dsh.cinemonitor.media.DecodeBackend
+import com.dsh.cinemonitor.media.MediaTelemetryMath
 import com.dsh.cinemonitor.settings.AppLanguage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -82,6 +84,13 @@ class DiagnosticLoggerImpl(context: Context?) : DiagnosticLogger {
         val cpu = if (s.cpuPercent > 0.001) s.cpuPercent else synchronized(cpuLock) { cpuFallbackPercent() }
         val crash = appContext?.let { CrashReporter.readLastCrash(it, 4000) }
         val sb = StringBuilder(8192)
+        val videoCodec = s.videoCodec.ifBlank { "--" }
+        val backend = decodeBackendText(s.decodeBackend)
+        val colorText = s.colorSpaceText.ifBlank { MediaTelemetryMath.colorSpaceDisplayText(s.colorSpace) }
+        val supported = if (s.supportedVideoCodecs.isEmpty()) "--" else s.supportedVideoCodecs.joinToString(",")
+        val appVer = s.appVersion.ifBlank { "v$version" }
+        val pageText = if (s.pageSizeBytes > 0) "${s.pageSizeBytes}B${if (s.is16KbPageDevice) "(16K)" else "(4K)"}" else "--"
+        val caps = s.capabilities.ifBlank { "--" }
 
         if (zh) {
             sb.appendLine("=== CineMonitor 专业监看诊断报告 ===")
@@ -91,6 +100,10 @@ class DiagnosticLoggerImpl(context: Context?) : DiagnosticLogger {
             sb.appendLine("连接状态：${s.sessionStateText} · 相机：${s.cameraName} (${s.cameraHost})")
             sb.appendLine("协议与编解码：${s.protocolPath} | ${s.codecPath}")
             sb.appendLine("视频流：${s.videoWidth}x${s.videoHeight} · 有效帧率 ${fmt1(s.effectiveFps)} fps · 码率 ${fmt2(s.bitrateMbps)} Mbps · RTT ${s.rttMs} ms")
+            sb.appendLine("解码路径：videoCodec=$videoCodec · decodeBackend=$backend · decoder=${s.videoDecoderName.ifBlank { "--" }} · software=${s.videoDecoderSoftware} · hardwareAccelerated=${s.videoDecoderHardwareAccelerated} · profile=${s.videoProfile.ifBlank { "--" }} · colorSpace=${s.colorSpace}/${colorText} · openGate=${s.isOpenGate} · supported=$supported")
+            sb.appendLine("音频与相机：cameraModel=${s.cameraModel.ifBlank { "--" }} · audioCodec=${s.audioCodecName.ifBlank { "--" }} · sampleRate=${s.audioSampleRate}Hz · channels=${s.audioChannels}")
+            sb.appendLine("平台：osVersion=${s.osVersion.ifBlank { "--" }} · osBuild=${s.osBuild.ifBlank { "--" }} · deviceModel=${s.deviceModel.ifBlank { "--" }} · sdkInt=${s.sdkInt} · targetSdk=${s.targetSdk} · appVersion=$appVer · pageSize=$pageText")
+            sb.appendLine("兼容路径：backNavigationPath=${s.backNavigationPath.ifBlank { "--" }} · foregroundServiceMode=${s.foregroundServiceMode.ifBlank { "--" }} · lifecyclePath=${s.lifecyclePath.ifBlank { "--" }} · safeAreaActive=${s.safeAreaActive} · capabilities=$caps")
             sb.appendLine("")
             sb.appendLine("--- 全链路分桶统计 ---")
             sb.appendLine("网络/SRTP：UDP收包=${s.udpPacketsRx} | SRTP成功=${s.srtpOk} 失败=${s.srtpFail} | 视频RTP=${s.rtpVideoRx}")
@@ -108,6 +121,10 @@ class DiagnosticLoggerImpl(context: Context?) : DiagnosticLogger {
             sb.appendLine("Session: ${s.sessionStateText} | Camera: ${s.cameraName} (${s.cameraHost})")
             sb.appendLine("Pipeline: ${s.protocolPath} | ${s.codecPath}")
             sb.appendLine("Video: ${s.videoWidth}x${s.videoHeight} | ${fmt1(s.effectiveFps)} fps | ${fmt2(s.bitrateMbps)} Mbps | RTT ${s.rttMs} ms")
+            sb.appendLine("Decode Path: videoCodec=$videoCodec | decodeBackend=$backend | decoder=${s.videoDecoderName.ifBlank { "--" }} | software=${s.videoDecoderSoftware} | hardwareAccelerated=${s.videoDecoderHardwareAccelerated} | profile=${s.videoProfile.ifBlank { "--" }} | colorSpace=${s.colorSpace}/${colorText} | openGate=${s.isOpenGate} | supported=$supported")
+            sb.appendLine("Audio & Camera: cameraModel=${s.cameraModel.ifBlank { "--" }} | audioCodec=${s.audioCodecName.ifBlank { "--" }} | sampleRate=${s.audioSampleRate}Hz | channels=${s.audioChannels}")
+            sb.appendLine("Platform: osVersion=${s.osVersion.ifBlank { "--" }} | osBuild=${s.osBuild.ifBlank { "--" }} | deviceModel=${s.deviceModel.ifBlank { "--" }} | sdkInt=${s.sdkInt} | targetSdk=${s.targetSdk} | appVersion=$appVer | pageSize=$pageText")
+            sb.appendLine("Compatibility: backNavigationPath=${s.backNavigationPath.ifBlank { "--" }} | foregroundServiceMode=${s.foregroundServiceMode.ifBlank { "--" }} | lifecyclePath=${s.lifecyclePath.ifBlank { "--" }} | safeAreaActive=${s.safeAreaActive} | capabilities=$caps")
             sb.appendLine("")
             sb.appendLine("--- Full Pipeline Buckets ---")
             sb.appendLine("Network/SRTP: udp=${s.udpPacketsRx} | srtpOk=${s.srtpOk} fail=${s.srtpFail} | rtpVideo=${s.rtpVideoRx}")
@@ -148,6 +165,13 @@ class DiagnosticLoggerImpl(context: Context?) : DiagnosticLogger {
 
     private fun fmt1(v: Double): String = String.format(Locale.US, "%.1f", v)
     private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)
+
+    /** 与 iPad `CMDecodeBackend` 统一文本：None / Hard / Soft。 */
+    private fun decodeBackendText(b: DecodeBackend): String = when (b) {
+        DecodeBackend.NONE -> "None"
+        DecodeBackend.HARD -> "Hard"
+        DecodeBackend.SOFT -> "Soft"
+    }
 
     private val cpuLock = Any()
     private var cpuLastTicks = -1L

@@ -22,13 +22,13 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.4</string>
+  <string>0.5.14</string>
   <key>CFBundleVersion</key>
-  <string>8</string>
+  <string>25</string>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>MinimumOSVersion</key>
-  <string>10.3</string>
+  <string>10.0</string>
   <key>UIDeviceFamily</key>
   <array>
     <integer>2</integer>
@@ -42,11 +42,15 @@
   <true/>
   <key>UISupportedInterfaceOrientations</key>
   <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
   <key>UISupportedInterfaceOrientations~ipad</key>
   <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
@@ -92,11 +96,171 @@
       <key>UILaunchImageMinimumOSVersion</key>
       <string>10.0</string>
       <key>UILaunchImageName</key>
+      <string>LaunchImage-768x1024-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{768, 1024}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-768x1024-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{768, 1024}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-810x1080-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{810, 1080}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-810x1080-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{810, 1080}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-820x1180-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{820, 1180}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-820x1180-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{820, 1180}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-820x1180-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{1180, 820}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
       <string>LaunchImage-Landscape</string>
       <key>UILaunchImageOrientation</key>
       <string>Landscape</string>
       <key>UILaunchImageSize</key>
       <string>{834, 1112}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-834x1112-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{834, 1112}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-834x1194-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{834, 1194}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-834x1194-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{834, 1194}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-834x1194-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{1194, 834}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-1024x1366-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{1024, 1366}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-1024x1366-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{1024, 1366}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-1024x1366-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{1366, 1024}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-744x1133-Portrait</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Portrait</string>
+      <key>UILaunchImageSize</key>
+      <string>{744, 1133}</string>
+    </dict>
+    <dict>
+      <key>UILaunchImageMinimumOSVersion</key>
+      <string>10.0</string>
+      <key>UILaunchImageName</key>
+      <string>LaunchImage-744x1133-Landscape</string>
+      <key>UILaunchImageOrientation</key>
+      <string>Landscape</string>
+      <key>UILaunchImageSize</key>
+      <string>{744, 1133}</string>
     </dict>
   </array>
   <key>CADisableMinimumFrameDuration</key>
@@ -112,5 +276,15 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>用于发现并连接局域网内的 Blackmagic Camera 遥控相机并传输监看画面。Discovers and connects to Blackmagic Camera remote cameras on the local network to stream monitoring video.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_bmd-cam-control._tcp</string>
+  </array>
+  <key>UIFileSharingEnabled</key>
+  <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
 </dict>
 </plist>

@@ -131,6 +131,7 @@ class MediaLogicTest {
         assertFalse(engine.preparePeerConnection())
         assertFalse(engine.sendDataChannelData(byteArrayOf(1, 2, 3)))
         assertEquals(MediaStats.EMPTY, engine.currentStats())
+        assertEquals(AudioLevels.SILENCE, engine.latestAudioLevels())
         engine.release()
     }
 

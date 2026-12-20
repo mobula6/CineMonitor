@@ -5,8 +5,42 @@
 
 #import "CMCameraState.h"
 #import <QuartzCore/QuartzCore.h>
+#if __has_include(<UIKit/UIKit.h>)
+#import "CMCompatibility.h"
+#endif
 
 static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutter_display_mode";
+
+NSString *CMRemoteVideoCodecDisplayText(CMRemoteVideoCodec codec) {
+    const char *text = cm_pb_video_codec_display_name((cm_pb_video_codec_t)codec);
+    return text ? [NSString stringWithUTF8String:text] : @"--";
+}
+
+NSInteger CMDecodeBackendValueForRemoteVideoCodec(CMRemoteVideoCodec codec) {
+    switch (codec) {
+        case CMRemoteVideoCodecH264:
+            return 1; // CMDecodeBackendHard (VideoToolbox)
+        case CMRemoteVideoCodecH265Main:
+        case CMRemoteVideoCodecH265Main10:
+        case CMRemoteVideoCodecH265Main422_10:
+            return 2; // CMDecodeBackendSoft (FFmpeg NEON)
+        default:
+            return 0; // CMDecodeBackendNone
+    }
+}
+
+NSString *CMDecoderNameForRemoteVideoCodec(CMRemoteVideoCodec codec) {
+    switch (codec) {
+        case CMRemoteVideoCodecH264:
+            return @"VideoToolbox H.264";
+        case CMRemoteVideoCodecH265Main:
+        case CMRemoteVideoCodecH265Main10:
+        case CMRemoteVideoCodecH265Main422_10:
+            return @"FFmpeg HEVC NEON";
+        default:
+            return @"";
+    }
+}
 
 @implementation CMShootingFrameRateOption
 
@@ -71,14 +105,70 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
     return self.focalLengthMM;
 }
 
+- (float)opticalZoomMappingBase {
+    if (self.opticalZoomFactor > 0.05f) return self.opticalZoomFactor;
+    if (self.zoomMin > 0.0f && self.zoomMin < 0.9f) return self.zoomMin;
+    return 1.0f;
+}
+
+- (BOOL)usesLocalZoomScale {
+    // LensAuto reports the camera's overall global range directly (e.g. Xiaomi 0.6..10).
+    if (self.isAutoLens) return NO;
+    if (self.zoomMin <= 0.0f || self.zoomMax <= 0.0f) return NO; // no metadata -> identity/global
+    float opt = [self opticalZoomMappingBase];
+    if (fabsf(self.zoomMin - opt) <= 0.05f) return NO; // zoom_min equals optical base -> global metadata
+    if (self.zoomMin < 0.9f) return NO;                // sub-1x lower bound -> global metadata
+    // Xiaomi-style: zoom_min == 1.0 on every physical lens while optical base differs (0.6 / 2.0).
+    return YES;
+}
+
+- (float)localMinZoomFactor {
+    if (self.zoomMin <= 0.0f) return 1.0f;
+    if ([self usesLocalZoomScale]) return self.zoomMin;
+    return MAX(0.01f, self.zoomMin / [self opticalZoomMappingBase]);
+}
+
+- (float)localMaxZoomFactor {
+    float lmin = [self localMinZoomFactor];
+    if (self.zoomMax <= 0.0f) return lmin;
+    if ([self usesLocalZoomScale]) return MAX(lmin, self.zoomMax);
+    return MAX(lmin, self.zoomMax / [self opticalZoomMappingBase]);
+}
+
+- (float)globalMinZoomFactor {
+    float opt = [self opticalZoomMappingBase];
+    if (self.zoomMin <= 0.0f) return opt;
+    if ([self usesLocalZoomScale]) return opt * self.zoomMin;
+    return self.zoomMin;
+}
+
+- (float)globalMaxZoomFactor {
+    float gmin = [self globalMinZoomFactor];
+    float opt = [self opticalZoomMappingBase];
+    if (self.zoomMax <= 0.0f) return gmin;
+    if ([self usesLocalZoomScale]) return MAX(gmin, opt * self.zoomMax);
+    return MAX(gmin, self.zoomMax);
+}
+
 - (float)minZoomFactor {
-    if (self.zoomMin > 0.0f) return self.zoomMin;
-    return (self.opticalZoomFactor > 0.0f) ? self.opticalZoomFactor : 1.0f;
+    return [self globalMinZoomFactor];
 }
 
 - (float)maxZoomFactor {
-    if (self.zoomMax >= self.minZoomFactor && self.zoomMax > 0.0f) return self.zoomMax;
-    return self.minZoomFactor;
+    return [self globalMaxZoomFactor];
+}
+
+- (float)protocolZoomForGlobalZoom:(float)globalZoom {
+    if (![self usesLocalZoomScale]) return globalZoom;
+    float opt = [self opticalZoomMappingBase];
+    if (opt <= 0.01f) return globalZoom;
+    return globalZoom / opt;
+}
+
+- (float)globalZoomForProtocolZoom:(float)protocolZoom {
+    if (![self usesLocalZoomScale]) return protocolZoom;
+    float opt = [self opticalZoomMappingBase];
+    return protocolZoom * opt;
 }
 
 - (BOOL)supportsContinuousZoom {
@@ -142,8 +232,13 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
     self = [super init];
     if (self) {
         _supportedVideoCodecs = @[];
+        _activeVideoCodec = CMRemoteVideoCodecUnspecified;
         _availableLenses = @[];
         _availableLUTs = @[];
+        _availableApertures = @[];
+        _availableStabilizationLevels = @[];
+        _availableSettingsPresets = @[];
+        _availableAutoExposurePreferences = @[];
         _protocolFrameRates = @[];
         _fpsNum = 30;
         _fpsDen = 1;
@@ -154,20 +249,76 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
         NSInteger savedShutterMode = [[NSUserDefaults standardUserDefaults] integerForKey:kShutterDisplayModeDefaultsKey];
         _shutterDisplayMode = (savedShutterMode == CMShutterDisplayModeAngle) ? CMShutterDisplayModeAngle : CMShutterDisplayModeSpeed;
         _shutterIsAngle = (_shutterDisplayMode == CMShutterDisplayModeAngle);
-        _isoMin = 32;
-        _isoMax = 6400;
-        _wbMin = 2500;
-        _wbMax = 10000;
-        _tintMin = -50;
-        _tintMax = 50;
-        _evMin = -2.0f;
-        _evMax = 2.0f;
+        // Ranges are only valid once reported by the camera (properties 25/26/27/30/34).
+        // Never expose hard-coded fallback ranges to the UI or protocol validation.
+        _isoMin = 0;
+        _isoMax = 0;
+        _wbMin = 0;
+        _wbMax = 0;
+        _tintMin = 0;
+        _tintMax = 0;
+        _evMin = 0.0f;
+        _evMax = 0.0f;
         _focusMin = 0.0f;
-        _focusMax = 1.0f;
+        _focusMax = 0.0f;
         _zoomFactor = 1.0f;
         _batteryPercentage = -1.0f;
     }
     return self;
+}
+
+- (NSString *)videoCodecText {
+    return CMRemoteVideoCodecDisplayText(self.activeVideoCodec);
+}
+
+- (NSInteger)decodeBackendValue {
+    return CMDecodeBackendValueForRemoteVideoCodec(self.activeVideoCodec);
+}
+
+#if __has_include(<UIKit/UIKit.h>)
+- (CMDecodeBackend)decodeBackend {
+    return (CMDecodeBackend)self.decodeBackendValue;
+}
+#endif
+
+- (NSString *)decoderName {
+    return CMDecoderNameForRemoteVideoCodec(self.activeVideoCodec);
+}
+
+- (BOOL)videoDecoderSoftware {
+    return self.decodeBackendValue == 2;
+}
+
+- (BOOL)videoDecoderHardwareAccelerated {
+    return self.decodeBackendValue == 1;
+}
+
+- (NSArray<NSString *> *)supportedVideoCodecNames {
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:self.supportedVideoCodecs.count];
+    for (NSNumber *n in self.supportedVideoCodecs) {
+        [out addObject:CMRemoteVideoCodecDisplayText((CMRemoteVideoCodec)n.integerValue)];
+    }
+    return [out copy];
+}
+
+- (BOOL)hasIsoRange {
+    return self.isoMin > 0 && self.isoMax >= self.isoMin;
+}
+
+- (BOOL)hasWBRange {
+    return self.wbMin > 0 && self.wbMax >= self.wbMin;
+}
+
+- (BOOL)hasTintRange {
+    return self.tintMax > self.tintMin || self.tintMin != 0 || self.tintMax != 0;
+}
+
+- (BOOL)hasEVRange {
+    return self.evMax > self.evMin || self.evMin != 0.0f || self.evMax != 0.0f;
+}
+
+- (BOOL)hasFocusRange {
+    return self.focusMax > self.focusMin || self.focusMin != 0.0f || self.focusMax != 0.0f;
 }
 
 - (double)frameRate {
@@ -216,7 +367,7 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
 }
 
 - (NSArray<NSNumber *> *)availableShutterAngles {
-    static const float kStdAngles[] = {11.2f, 22.5f, 45.0f, 90.0f, 120.0f, 144.0f, 172.8f, 180.0f, 270.0f, 360.0f};
+        static const float kStdAngles[] = {11.25f, 22.5f, 45.0f, 90.0f, 120.0f, 144.0f, 172.8f, 180.0f, 270.0f, 360.0f};
     double fps = MAX(self.frameRate, 1.0);
     uint32_t maxD = self.shutterMaxDen > 0 ? MAX(self.shutterMinDen ?: 8000, self.shutterMaxDen) : 8000;
     NSMutableArray<NSNumber *> *res = [NSMutableArray array];
@@ -302,41 +453,72 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
     return NO;
 }
 
+- (float)globalZoomForProtocolZoom:(float)protocolZoom {
+    CMCameraLens *active = self.activeLens;
+    if (!active) return protocolZoom;
+    return [active globalZoomForProtocolZoom:protocolZoom];
+}
+
+- (float)protocolZoomForGlobalZoom:(float)globalZoom {
+    CMCameraLens *active = self.activeLens;
+    if (!active) return globalZoom;
+    return [active protocolZoomForGlobalZoom:globalZoom];
+}
+
+- (float)globalZoomFactor {
+    float raw = self.zoomFactor;
+    if (!(raw > 0.0f)) raw = 1.0f;
+    float g = [self globalZoomForProtocolZoom:raw];
+    return (g > 0.0f) ? g : raw;
+}
+
 - (float)currentZoomMin {
     CMCameraLens *active = self.activeLens;
     if (active && active.isFront) {
-        return active.minZoomFactor;
+        return active.globalMinZoomFactor;
     }
-    // For rear camera, expose the full rear physical range (e.g. 0.5x..15x on iPhone 13)
-    // so dragging below 1.0x seamlessly hands off to the rear ultra-wide lens.
+    // Prefer the camera's LensAuto global lower bound when advertised (e.g. Xiaomi 0.6x),
+    // otherwise expose the widest rear physical lens global lower bound (e.g. iPhone 0.5x).
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (lens.isAutoLens && !lens.isFront && !lens.isDisabled && !lens.isUnavailable) {
+            float gmin = lens.globalMinZoomFactor;
+            if (gmin > 0.0f) return gmin;
+        }
+    }
     float rearMin = 0.0f;
     for (CMCameraLens *lens in self.availableLenses) {
         if (!lens.isFront && !lens.isAutoLens && !lens.isDisabled && !lens.isUnavailable) {
-            float m = lens.minZoomFactor;
+            float m = lens.globalMinZoomFactor;
             if (m > 0.0f && (rearMin <= 0.0f || m < rearMin)) {
                 rearMin = m;
             }
         }
     }
     if (rearMin > 0.0f) return rearMin;
-    return active ? active.minZoomFactor : 1.0f;
+    return active ? active.globalMinZoomFactor : 1.0f;
 }
 
 - (float)currentZoomMax {
     CMCameraLens *active = self.activeLens;
     if (active && active.isFront) {
-        return active.maxZoomFactor;
+        return active.globalMaxZoomFactor;
+    }
+    for (CMCameraLens *lens in self.availableLenses) {
+        if (lens.isAutoLens && !lens.isFront && !lens.isDisabled && !lens.isUnavailable) {
+            float gmax = lens.globalMaxZoomFactor;
+            if (gmax > 0.0f) return gmax;
+        }
     }
     float rearMax = 0.0f;
     for (CMCameraLens *lens in self.availableLenses) {
         if (!lens.isFront && !lens.isAutoLens && !lens.isDisabled && !lens.isUnavailable) {
-            if (lens.maxZoomFactor > rearMax) {
-                rearMax = lens.maxZoomFactor;
+            if (lens.globalMaxZoomFactor > rearMax) {
+                rearMax = lens.globalMaxZoomFactor;
             }
         }
     }
     if (rearMax > 0.0f) return rearMax;
-    return active ? active.maxZoomFactor : 1.0f;
+    return active ? active.globalMaxZoomFactor : 1.0f;
 }
 
 - (NSArray<NSNumber *> *)rearOpticalZoomStops {
@@ -356,7 +538,9 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
 }
 
 - (void)applyDecodedProperty:(const cm_pb_property_t *)prop {
-    if (!prop || !prop->has_value) return;
+    if (!prop) return;
+    // CLOUD_STATE (21) may arrive as an empty property (no value field); presence itself is the signal.
+    if (!prop->has_value && prop->id != CM_PB_PROP_CLOUD_STATE) return;
 
     switch (prop->id) {
         case CM_PB_PROP_BATTERY:
@@ -435,6 +619,19 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
         case CM_PB_PROP_CAM_ORIENTATION:
             self.orientation = prop->orientation;
             self.isVerticalVideo = prop->is_vertical_video;
+            break;
+
+        case CM_PB_PROP_CAM_FOCUS_MARKERS:
+            self.focusMarkerPos = prop->focus_marker_pos;
+            self.focusMarkerState = prop->focus_marker_state;
+            break;
+
+        case CM_PB_PROP_STATE:
+            self.cameraStateCode = prop->camera_state_code;
+            break;
+
+        case CM_PB_PROP_CLOUD_STATE:
+            self.cloudStateRawPresent = YES;
             break;
 
         case CM_PB_PROP_CAM_STABILIZATION:
@@ -558,6 +755,74 @@ static NSString * const kShutterDisplayModeDefaultsKey = @"com.cinemonitor.shutt
 
         case CM_PB_PROP_CAM_APERTURE:
             if (prop->aperture > 0.0f) self.aperture = prop->aperture;
+            break;
+
+        case CM_PB_PROP_CAM_APERTURE_VALUES: {
+            if (prop->aperture_lens_name[0]) {
+                self.apertureLensName = [NSString stringWithUTF8String:prop->aperture_lens_name];
+            }
+            NSMutableArray<NSNumber *> *vals = [NSMutableArray arrayWithCapacity:prop->aperture_value_count];
+            for (size_t i = 0; i < prop->aperture_value_count; i++) {
+                [vals addObject:@(prop->aperture_values[i])];
+            }
+            self.availableApertures = vals;
+            break;
+        }
+
+        case CM_PB_PROP_CAM_STABILIZATION_VALUES: {
+            if (prop->stabilization_lens_name[0]) {
+                self.stabilizationLensName = [NSString stringWithUTF8String:prop->stabilization_lens_name];
+            }
+            NSMutableArray<NSNumber *> *levels = [NSMutableArray arrayWithCapacity:prop->stabilization_value_count];
+            for (size_t i = 0; i < prop->stabilization_value_count; i++) {
+                [levels addObject:@(prop->stabilization_values[i])];
+            }
+            self.availableStabilizationLevels = levels;
+            break;
+        }
+
+        case CM_PB_PROP_AVAILABLE_SETTINGS_PRESETS: {
+            NSMutableArray<NSString *> *presets = [NSMutableArray arrayWithCapacity:prop->available_settings_preset_count];
+            for (size_t i = 0; i < prop->available_settings_preset_count; i++) {
+                if (prop->available_settings_presets[i][0]) {
+                    [presets addObject:[NSString stringWithUTF8String:prop->available_settings_presets[i]]];
+                }
+            }
+            self.availableSettingsPresets = presets;
+            break;
+        }
+
+        case CM_PB_PROP_SETTINGS_PRESET:
+            if (prop->has_settings_preset && prop->settings_preset[0]) {
+                self.settingsPreset = [NSString stringWithUTF8String:prop->settings_preset];
+            } else {
+                self.settingsPreset = nil;
+            }
+            break;
+
+        case CM_PB_PROP_CAM_ZOOM_TRANSITION:
+            self.zoomTransition = prop->zoom_transition;
+            break;
+
+        case CM_PB_PROP_AVAILABLE_AUTO_EXPOSURE_PREFERENCES: {
+            NSMutableArray<NSNumber *> *prefs = [NSMutableArray arrayWithCapacity:prop->auto_exposure_preference_count];
+            for (size_t i = 0; i < prop->auto_exposure_preference_count; i++) {
+                [prefs addObject:@(prop->auto_exposure_preferences[i])];
+            }
+            self.availableAutoExposurePreferences = prefs;
+            break;
+        }
+
+        case CM_PB_PROP_CAM_AUTO_EXPOSURE_PREFERENCE:
+            self.autoExposurePreference = prop->auto_exposure_preference;
+            break;
+
+        case CM_PB_PROP_CONTINUOUS_RECORDING:
+            self.continuousRecordingUnsupported = NO;
+            break;
+
+        case CM_PB_PROP_FLICKER_FREE_SHUTTER:
+            self.flickerFreeShutterUnsupported = NO;
             break;
 
         case CM_PB_PROP_CAM_FOCUS_RANGE:

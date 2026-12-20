@@ -15,7 +15,7 @@
     <string name="hud_status_stby">STBY</string>
     <string name="hud_status_rec">REC</string>
     <string name="hud_status_waiting_camera">WAITING FOR CAMERA</string>
-    <string name="hud_status_waiting_hint">Tap CAM to connect or enable Remote Camera on iPhone</string>
+    <string name="hud_status_waiting_hint">Tap CAM to select a camera</string>
     <string name="hud_status_reconnecting_banner">FROZEN · RECONNECTING (%1$d)</string>
     <string name="hud_status_connecting">CONNECTING...</string>
     <!-- Bottom Assist Tools -->
@@ -26,7 +26,7 @@
     <string name="tool_waveform">WAVE</string>
     <string name="tool_frame">FRAME</string>
     <string name="tool_lut">LUT</string>
-    <string name="tool_transform">XFORM</string>
+    <string name="tool_transform">MIRROR</string>
     <string name="tool_clean">CLEAN</string>
     <string name="tool_rail">RAIL</string>
     <!-- Tool Long-Press Mini Config -->
@@ -42,7 +42,7 @@
     <string name="tool_cfg_hist_rgb">RGB</string>
     <string name="tool_cfg_frame_title">FRAME GUIDES</string>
     <string name="tool_cfg_off">OFF</string>
-    <string name="tool_cfg_transform_title">TRANSFORM</string>
+    <string name="tool_cfg_transform_title">MIRROR</string>
     <string name="tool_cfg_mirror">MIRROR</string>
     <string name="tool_cfg_flip">FLIP</string>
     <string name="tool_cfg_rot180">ROT 180°</string>
@@ -75,7 +75,7 @@
     <string name="conn_scan">SCAN LAN</string>
     <string name="conn_close">CLOSE</string>
     <string name="conn_discovered_header">DISCOVERED CAMERAS (_bmd-cam-control._tcp)</string>
-    <string name="conn_scanning_empty">Scanning local network...\nEnsure Blackmagic Camera Remote Control is ON.</string>
+    <string name="conn_scanning_empty">Searching for cameras…\nEnable Remote Camera in Blackmagic Camera\non a device on the same network.</string>
     <string name="conn_manual_header">MANUAL IP CONNECTION</string>
     <string name="conn_host_placeholder">Camera IP (e.g. 192.168.0.101)</string>
     <string name="conn_port_placeholder">Port (default 2222)</string>
@@ -99,7 +99,6 @@
     <string name="settings_profile_30">Std 30P</string>
     <string name="settings_profile_60">Smooth 60P</string>
     <string name="settings_monitor_volume">Monitor Volume</string>
-    <string name="settings_screen_brightness">Screen Brightness</string>
     <string name="settings_mute">Mute</string>
     <string name="settings_unmute">Unmute</string>
     <string name="settings_rec_safety_lock">Record Safety Lock (Hold 0.35s to Stop)</string>
@@ -195,4 +194,70 @@
     <string name="x_monitor_volume">Monitor volume %1$d%%</string>
     <string name="x_audio_muted_toast">Monitor muted</string>
     <string name="x_audio_unmuted_toast">Monitor unmuted</string>
+
+    <!-- ================= Contract v1 additions: decode suffix / guides & safe area / camera extras / connection steps / QS ================= -->
+    <string name="hud_decode_hw">HW</string>
+    <string name="hud_decode_sw">SW</string>
+    <string name="tool_guide_title">Guides &amp; Safe Area</string>
+    <string name="tool_guide_done">Done</string>
+    <string name="tool_guide_section_aspect">Frame Reference</string>
+    <string name="tool_guide_section_overlay">Overlays</string>
+    <string name="tool_guide_section_matte">Matte Density</string>
+    <string name="tool_guide_section_safe_area">Safe Area</string>
+    <string name="guide_thirds">Thirds</string>
+    <string name="guide_center_cross">Center Cross</string>
+    <string name="guide_safe_area">Safe Area</string>
+    <string name="guide_matte_light">Light</string>
+    <string name="guide_matte_medium">Medium</string>
+    <string name="guide_matte_deep">Deep</string>
+    <string name="guide_matte_hint">Dimming outside the frame</string>
+    <string name="guide_safe_follow">Follow Picture</string>
+    <string name="guide_safe_custom">Custom</string>
+    <string name="guide_safe_width">Width</string>
+    <string name="guide_safe_ratio_wh">Ratio</string>
+    <string name="settings_camera_ext">Camera Extras</string>
+    <string name="settings_camera_ops">Camera Actions</string>
+    <string name="cam_ext_readonly">Read-only on camera</string>
+    <string name="cam_ext_unsupported">Not provided by camera</string>
+    <string name="cam_ext_stabilization">Stabilization</string>
+    <string name="cam_ext_aperture">Aperture</string>
+    <string name="cam_ext_light">Camera Light</string>
+    <string name="cam_ext_light_level">Level</string>
+    <string name="cam_ext_ae_pref">AE Preference</string>
+    <string name="cam_ext_zoom_transition">Zoom Transition</string>
+    <string name="cam_ext_presets">Presets</string>
+    <string name="cam_ext_format">Recording format</string>
+    <string name="cam_ext_audio_source">Audio source</string>
+    <string name="cam_stab_level1">Standard</string>
+    <string name="cam_stab_level2">Enhanced</string>
+    <string name="cam_stab_level_unknown">Level %1$d</string>
+    <string name="cam_ae_speed">Speed</string>
+    <string name="cam_ae_balanced">Balanced</string>
+    <string name="cam_ae_quality">Quality</string>
+    <string name="cam_ae_unknown">Pref #%1$d</string>
+    <string name="conn_step_ws">Connecting socket</string>
+    <string name="conn_step_hello">Authenticating</string>
+    <string name="conn_step_pin">Pairing PIN</string>
+    <string name="conn_step_sdp">Negotiating media</string>
+    <string name="conn_step_ice">Connecting path</string>
+    <string name="conn_step_dtls">Securing channel</string>
+    <string name="conn_step_data_channel">Control channel</string>
+    <string name="conn_step_proto_hello">Remote handshake</string>
+    <string name="conn_step_preview">Waiting for first frame</string>
+    <string name="conn_slow_hint">Still connecting — check camera</string>
+    <string name="conn_cancel">Cancel</string>
+    <string name="x_conn_connecting">Connecting to %1$s</string>
+    <string name="x_conn_preparing">Preparing connection…</string>
+    <string name="x_wheel_wb_temp">Temp</string>
+    <string name="x_wheel_wb_tint">Tint</string>
+    <string name="x_cam_disconnected">Camera not connected</string>
+    <string name="x_cam_open_gate_on">OpenGate On</string>
+    <string name="x_cam_open_gate_off">OpenGate Off</string>
+    <string name="x_cam_flicker_free">Flicker-free shutter</string>
+    <string name="x_cam_continuous_recording">Continuous recording</string>
+    <string name="x_cam_readonly_section">Read-only info (format / audio / other)</string>
+    <string name="conn_local_network_hint">Allow CineMonitor in Settings &gt; Privacy &amp; Security &gt; Local Network</string>
+    <string name="tool_palette">Tools</string>
+    <string name="settings_clean_info">Camera info in clean view</string>
+    <string name="clean_record_hint">Tap to exit. Hold 0.35 s with one finger to focus or three to start or stop recording.</string>
 </resources>

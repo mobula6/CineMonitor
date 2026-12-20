@@ -3,7 +3,7 @@
 //  CineMonitor - Pure C99 RTP Depacketizer (RFC 6184 H.264, RFC 7798 H.265/HEVC, RFC 7587 Opus) + RTCP PLI
 //
 //  v0.3.0 enhancements:
-//  - Runtime-configurable H.265 reorder buffer (16 / 32 / 64 slots) and wait window (ms).
+//  - Runtime-configurable H.265 reorder buffer (16 / 32 / 64 / 128 slots) and wait window (ms).
 //  - Strict bucketed statistics (network gaps, reordered, duplicates, seq wraps,
 //    AU assembled, AU incomplete, AU waiting IRAP, PLI count, keyframe recovery latency).
 //  - Explicit force_wait_irap() API so downstream backpressure never feeds orphaned P-frames.
@@ -39,6 +39,8 @@ typedef struct {
 typedef struct {
     uint64_t rtp_packets_rx;
     uint64_t rtp_seq_gaps;
+    uint64_t late_packets;
+    uint64_t rescued_runs;
     uint64_t rtp_reordered;
     uint64_t rtp_duplicates;
     uint64_t rtp_seq_wraps;
@@ -122,6 +124,9 @@ CMH265Depacketizer *cm_h265_depack_create(void *ctx,
                                           CMH265FrameCallback on_frame,
                                           CMRequestPLICallback on_request_pli);
 
+/// After signaling loss, allow blocked predictive frames to be repaired
+/// until the next refresh picture or at most 150ms from the oldest arrival.
+void cm_h265_depack_enable_repair(CMH265Depacketizer *dep, bool enable);
 void cm_h265_depack_destroy(CMH265Depacketizer *dep);
 void cm_h265_depack_reset(CMH265Depacketizer *dep);
 
@@ -129,7 +134,7 @@ void cm_h265_depack_reset(CMH265Depacketizer *dep);
 /// Clears reorder buffer, seq/ts tracking, and PLI cooldown while preserving cumulative stats.
 void cm_h265_depack_reset_for_renegotiation(CMH265Depacketizer *dep, uint64_t now_ms);
 
-/// Configure reorder buffer capacity (clamped to 16, 32, or 64) and max wait window in ms (default 32 slots, 20ms).
+/// Configure reorder buffer capacity (clamped to 16, 32, 64, or 128) and max wait window in ms (default 32 slots, 20ms).
 void cm_h265_depack_configure(CMH265Depacketizer *dep,
                               uint32_t reorder_slots,
                               uint32_t max_wait_ms);

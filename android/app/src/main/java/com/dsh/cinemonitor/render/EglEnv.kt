@@ -109,12 +109,31 @@ internal class EglEnv {
         hasWindow = true
         width = w.coerceAtLeast(1)
         height = h.coerceAtLeast(1)
+        refreshWindowSize()
         return null
     }
 
-    fun updateSize(w: Int, h: Int) {
-        width = w.coerceAtLeast(1)
-        height = h.coerceAtLeast(1)
+    /**
+     * 从当前窗口 EGLSurface 查询实际 drawable 尺寸。
+     *
+     * SurfaceView 尺寸回调可能早于驱动切换 back buffer：此时不能把回调宽高直接当成
+     * 当前 framebuffer 尺寸，否则 glViewport 与真实 buffer 不一致，内容只落在旧 buffer
+     * 的一角/一条。查询失败时保留最近一次有效尺寸。
+     */
+    fun refreshWindowSize(): Boolean {
+        if (!hasWindow || display == EGL14.EGL_NO_DISPLAY || windowSurface == EGL14.EGL_NO_SURFACE) {
+            return false
+        }
+        val w = IntArray(1)
+        val h = IntArray(1)
+        val okW = EGL14.eglQuerySurface(display, windowSurface, EGL14.EGL_WIDTH, w, 0)
+        val okH = EGL14.eglQuerySurface(display, windowSurface, EGL14.EGL_HEIGHT, h, 0)
+        if (okW && okH && w[0] > 0 && h[0] > 0) {
+            width = w[0]
+            height = h[0]
+            return true
+        }
+        return false
     }
 
     /** 销毁窗口 EGLSurface（先切回 pbuffer 保持上下文 current）。 */

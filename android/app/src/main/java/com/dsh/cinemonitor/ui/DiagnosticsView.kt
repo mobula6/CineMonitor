@@ -1,4 +1,5 @@
 package com.dsh.cinemonitor.ui
+import kotlin.math.min
 
 import com.dsh.cinemonitor.R
 
@@ -114,12 +115,12 @@ class DiagnosticsView @JvmOverloads constructor(
         id = R.id.diag_title
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
     }
-    private val copyButton = makeLabel(context, 11f, CmTheme.PARAM_AMBER, CmTheme.sansMedium).apply {
+    private val copyButton = makeLabel(context, 11f, CmTheme.TEXT_PRIMARY, CmTheme.sansMedium).apply {
         id = R.id.diag_copy_btn
         gravity = Gravity.CENTER
         CmTheme.tabular(this)
     }
-    private val exportButton = makeLabel(context, 11f, CmTheme.ASSIST_CYAN, CmTheme.sansMedium).apply {
+    private val exportButton = makeLabel(context, 11f, CmTheme.SELECTED_INK, CmTheme.sansMedium).apply {
         id = R.id.diag_export_btn
         gravity = Gravity.CENTER
         CmTheme.tabular(this)
@@ -171,10 +172,10 @@ class DiagnosticsView @JvmOverloads constructor(
         setLineSpacing(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 2f, resources.displayMetrics), 1f)
         setTextIsSelectable(true)
     }
-    private val toastLabel = makeLabel(context, 11f, CmTheme.CANVAS_BLACK, CmTheme.sansBold).apply {
+    private val toastLabel = makeLabel(context, 11f, CmTheme.TEXT_PRIMARY, CmTheme.sansBold).apply {
         id = R.id.diag_toast
         gravity = Gravity.CENTER
-        background = roundedBox(CmTheme.SAFE_GREEN, radiusPx = CmTheme.dp(context, 3f))
+        background = roundedBox(CmTheme.SURFACE_HIGHLIGHT, radiusPx = CmTheme.dp(context, 3f))
         visibility = GONE
         elevation = CmTheme.dp(context, 6f)
     }
@@ -247,8 +248,8 @@ class DiagnosticsView @JvmOverloads constructor(
 
     fun showToast(message: String, isError: Boolean) {
         toastLabel.text = message
-        toastLabel.background = roundedBox(if (isError) CmTheme.RECORD_RED else CmTheme.SAFE_GREEN, radiusPx = CmTheme.dp(context, 3f))
-        toastLabel.setTextColor(if (isError) CmTheme.TEXT_PRIMARY else CmTheme.CANVAS_BLACK)
+        toastLabel.background = roundedBox(if (isError) CmTheme.RECORD_RED else CmTheme.SURFACE_HIGHLIGHT, radiusPx = CmTheme.dp(context, 3f))
+        toastLabel.setTextColor(if (isError) CmTheme.TEXT_PRIMARY else CmTheme.TEXT_PRIMARY)
         toastLabel.alpha = 1f
         toastLabel.visibility = View.VISIBLE
         toastHide?.let { handler.removeCallbacks(it) }
@@ -358,26 +359,56 @@ class DiagnosticsView @JvmOverloads constructor(
         val W = right - left
         val H = bottom - top
         val hairline = max(1, (0.5f * density).toInt())
-        place(headerBar, 0, 0, W, dp(56f))
-        place(titleLabel, dp(20f), dp(16f), dp(260f), dp(24f))
+        // 窄屏（320dp 级）改为两行头部：标题/关闭一行，复制/导出/清空一行；按钮不再向左溢出。
+        val narrow = W < dp(700f)
+        val headerH = dp(if (narrow) 72f else 56f)
+        place(headerBar, 0, 0, W, headerH)
+        if (narrow) {
+            val pad = dp(12f)
+            val closeW = dp(58f)
+            val closeH = dp(30f)
+            val closeX = W - pad - closeW
+            place(titleLabel, pad, dp(4f), max(0, closeX - pad - dp(8f)), dp(26f))
+            place(closeButton, closeX, dp(4f), closeW, closeH)
+            val gap = dp(6f)
+            val btnW = max(0, (W - pad * 2 - gap * 2) / 3)
+            val actionY = dp(38f)
+            val actionH = dp(30f)
+            place(copyButton, pad, actionY, btnW, actionH)
+            place(exportButton, pad + btnW + gap, actionY, btnW, actionH)
+            place(clearButton, pad + (btnW + gap) * 2, actionY, max(0, W - pad - (pad + (btnW + gap) * 2)), actionH)
+        } else {
+            place(titleLabel, dp(20f), dp(16f), dp(260f), dp(24f))
+            var rx = W - dp(16f)
+            place(closeButton, rx - dp(76f), dp(12f), dp(76f), dp(32f)); rx -= dp(84f)
+            place(clearButton, rx - dp(86f), dp(12f), dp(86f), dp(32f)); rx -= dp(94f)
+            place(exportButton, rx - dp(96f), dp(12f), dp(96f), dp(32f)); rx -= dp(104f)
+            place(copyButton, rx - dp(96f), dp(12f), dp(96f), dp(32f))
+        }
+        place(headerDivider, 0, headerH - hairline, W, hairline)
 
-        var rx = W - dp(16f)
-        place(closeButton, rx - dp(76f), dp(12f), dp(76f), dp(32f)); rx -= dp(84f)
-        place(clearButton, rx - dp(86f), dp(12f), dp(86f), dp(32f)); rx -= dp(94f)
-        place(exportButton, rx - dp(96f), dp(12f), dp(96f), dp(32f)); rx -= dp(104f)
-        place(copyButton, rx - dp(96f), dp(12f), dp(96f), dp(32f))
-        place(headerDivider, 0, dp(56f), W, hairline)
+        val pad = dp(if (narrow) 12f else 20f)
+        val bottomPad = dp(8f)
+        var y = headerH + dp(if (narrow) 8f else 12f)
+        place(summaryLabel, pad, y, W - pad * 2, dp(14f))
+        y += dp(if (narrow) 18f else 20f)
 
-        val pad = dp(20f)
-        var y = dp(68f)
-        place(summaryLabel, pad, y, W - pad * 2, dp(16f))
-        y += dp(22f)
-        val sumH = dp(196f)
+        // 矮屏按剩余高度给摘要分配空间，日志区始终保留可见高度，不再用 120dp 下限把内容顶出屏幕。
+        val summaryTarget = if (H < dp(480f)) dp(88f) else dp(196f)
+        val logsLabelH = dp(14f)
+        val between = dp(6f)
+        val logsLabelAdvance = dp(18f)
+        val minLogsH = dp(if (narrow || H < dp(480f)) 48f else 72f)
+        val maxSummaryH = H - y - bottomPad - logsLabelH - between - logsLabelAdvance - minLogsH
+        val sumH = max(dp(40f), min(summaryTarget, maxSummaryH))
         place(summaryScroll, pad, y, W - pad * 2, sumH)
-        y += sumH + dp(14f)
-        place(logsLabel, pad, y, W - pad * 2, dp(16f))
-        y += dp(22f)
-        place(logsScroll, pad, y, W - pad * 2, max(dp(120f), H - y - dp(24f)))
-        place(toastLabel, ((W - dp(260f)) * 0.5f).roundToInt(), dp(64f), dp(260f), dp(30f))
+        y += sumH + between
+        place(logsLabel, pad, y, W - pad * 2, logsLabelH)
+        y += logsLabelAdvance
+        val logsH = max(dp(28f), H - y - bottomPad)
+        place(logsScroll, pad, y, W - pad * 2, logsH)
+
+        val toastW = min(dp(260f), max(0, W - dp(24f)))
+        place(toastLabel, (W - toastW) / 2, headerH + dp(4f), toastW, dp(30f))
     }
 }

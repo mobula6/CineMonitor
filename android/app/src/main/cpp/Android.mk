@@ -92,7 +92,8 @@ LOCAL_C_INCLUDES := \
 
 LOCAL_CFLAGS := -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter
 LOCAL_STATIC_LIBRARIES := $(CM_PREBUILT)
-LOCAL_LDFLAGS += -Wl,--gc-sections -Wl,--exclude-libs,ALL
+LOCAL_LDFLAGS += -Wl,--gc-sections -Wl,--exclude-libs,ALL \
+    -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
 LOCAL_LDLIBS := -llog -laaudio -lm
 
 include $(BUILD_SHARED_LIBRARY)
